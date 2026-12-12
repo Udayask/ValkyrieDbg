@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.Sockets;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Text;
+using System.Threading.Tasks;
+
+namespace ValkyrieDbg
+{
+    [DataContract]
+    public sealed class LaunchConfig
+    {
+        [DataMember] public string ExecutablePath { get; set; } = @"C:\Learning\wine-dll-debugger\build\bin\Debug\test_launcher.exe";
+        [DataMember] public string WorkingDirectory { get; set; } = @"C:\Learning\wine-dll-debugger\build\bin\Debug";
+        [DataMember] public string Arguments { get; set; } = "--loops 10 --workers 2";
+        [DataMember] public string TargetDlls { get; set; } = "test_host.exe,fake_d3d12.dll,d3d12.dll";
+        [DataMember] public string SymbolPaths { get; set; } = @"C:\Learning\wine-dll-debugger\build\bin\Debug";
+        [DataMember] public string Host { get; set; } = "127.0.0.1";
+        [DataMember] public int Port { get; set; } = 47110;
+        [DataMember] public bool AutoStartAgent { get; set; } = true;
+        [DataMember] public bool FollowChildren { get; set; } = true;
+        [DataMember] public bool StopOnEntry { get; set; } = true;
+        [DataMember] public bool EnableDapLog { get; set; } = false;
+
+        public static string SettingsDir => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "ValkyrieDbg");
+
+        public static string SettingsFilePath => Path.Combine(SettingsDir, "last_launch.json");
+
+        public static LaunchConfig Load()
+        {
+            try
+            {
+                if (File.Exists(SettingsFilePath))
+                {
+                    using (var fs = File.OpenRead(SettingsFilePath))
+                    {
+                        var ser = new DataContractJsonSerializer(typeof(LaunchConfig));
+                        if (ser.ReadObject(fs) is LaunchConfig cfg)
+                            return cfg;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return new LaunchConfig();
+        }
+
+        public void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(SettingsDir);
+                using (var fs = File.Create(SettingsFilePath))
+                {
+                    var ser = new DataContractJsonSerializer(typeof(LaunchConfig));
+                    ser.WriteObject(fs, this);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static List<string> SplitCommandLineArgs(string commandLine)
+        {
+            var result = new List<string>();
+            if (string.IsNullOrWhiteSpace(commandLine))
+                return result;
+
+            var current = new StringBuilder();
+            bool inQuotes = false;
+            for (int i = 0; i < commandLine.Length; i++)
+            {
+                char c = commandLine[i];
+                if (c == '"')
+                {
+                    inQuotes = !inQuotes;
+                }
+                else if (char.IsWhiteSpace(c) && !inQuotes)
+                {
+                    if (current.Length > 0)
+                    {
+                        result.Add(current.ToString());
+                        current.Clear();
+                    }
+                }
+                else
+                {
+                    current.Append(c);
+                }
+            }
+            if (current.Length > 0)
+                result.Add(current.ToString());
+            return result;
+        }
+
+        public static string ConvertWindowsPathToWslWinePath(string winPath)
+        {
+            if (string.IsNullOrWhiteSpace(winPath))
+                return winPath;
+            string p = winPath.Trim();
+            if (p.StartsWith("Z:\\mnt\\", StringComparison.OrdinalIgnoreCase))
+                return p;
+            if (p.Length >= 3 && char.IsLetter(p[0]) && p[1] == ':' && (p[2] == '\\' || p[2] == '/'))
+            {
+                char drive = char.ToLowerInvariant(p[0]);
+                string rest = p.Substring(3).Replace('/', '\\');
+                return $"Z:\\mnt\\{drive}\\{rest}";
+            }
+            return p;
+        }
+
+        public static async Task<bool> PingAgentAsync(string host, int port, int timeoutMs = 600)
+        {
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    var connectTask = client.ConnectAsync(host, port);
+                    var completed = await Task.WhenAny(connectTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
+                    return completed == connectTask && client.Connected;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string JsonEscape(string s)
+        {
+            if (string.IsNullOrEmpty(s))
+                return string.Empty;
+            var sb = new StringBuilder(s.Length + 8);
+            foreach (char c in s)
+            {
+                switch (c)
+                {
+                    case '\\': sb.Append("\\\\"); break;
+                    case '"': sb.Append("\\\""); break;
+                    case '\r': sb.Append("\\r"); break;
+                    case '\n': sb.Append("\\n"); break;
+                    case '\t': sb.Append("\\t"); break;
+                    default: sb.Append(c); break;
+                }
+            }
+            return sb.ToString();
+        }
+
+        public string WriteDebugAdapterLaunchJson(string adapterExePath, string bundledAgentPath)
+        {
+            Directory.CreateDirectory(SettingsDir);
+            string launchJsonPath = Path.Combine(SettingsDir, "active_launch.json");
+            string logPath = Path.Combine(SettingsDir, "dap.log");
+            string adapterArgs = EnableDapLog ? $"--log \\\"{JsonEscape(logPath)}\\\"" : "";
+
+            var argList = SplitCommandLineArgs(Arguments);
+            var argsJson = new StringBuilder("[");
+            for (int i = 0; i < argList.Count; i++)
+            {
+                if (i > 0) argsJson.Append(", ");
+                argsJson.Append('"').Append(JsonEscape(argList[i])).Append('"');
+            }
+            argsJson.Append(']');
+
+            var symList = new List<string>();
+            if (!string.IsNullOrWhiteSpace(SymbolPaths))
+            {
+                foreach (string raw in SymbolPaths.Split(new[] { ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    string trimmed = raw.Trim();
+                    if (!string.IsNullOrEmpty(trimmed))
+                        symList.Add(trimmed);
+                }
+            }
+            var symsJson = new StringBuilder("[");
+            for (int i = 0; i < symList.Count; i++)
+            {
+                if (i > 0) symsJson.Append(", ");
+                symsJson.Append('"').Append(JsonEscape(symList[i])).Append('"');
+            }
+            symsJson.Append(']');
+
+            string cwd = WorkingDirectory?.Trim() ?? string.Empty;
+            if (string.IsNullOrEmpty(cwd) && !string.IsNullOrEmpty(ExecutablePath))
+            {
+                int sep = ExecutablePath.LastIndexOfAny(new[] { '\\', '/' });
+                if (sep > 0) cwd = ExecutablePath.Substring(0, sep);
+            }
+
+            string json = $@"{{
+  ""version"": ""0.2.0"",
+  ""adapter"": ""{JsonEscape(adapterExePath)}"",
+  ""adapterArgs"": ""{adapterArgs}"",
+  ""languageMappings"": {{
+    ""C++"": {{
+      ""languageId"": ""3A12D0B7-C26C-11D0-B442-00A0244A1DD2"",
+      ""extensions"": [ "".cpp"", "".cc"", "".cxx"", "".c"", "".h"", "".hpp"", "".inl"", ""*"" ]
+    }}
+  }},
+  ""configurations"": [
+    {{
+      ""name"": ""ValkyrieDbg Launch"",
+      ""type"": ""wine-dll-dbg"",
+      ""request"": ""launch"",
+      ""autoStartAgent"": {(AutoStartAgent ? "true" : "false")},
+      ""agentPath"": ""{JsonEscape(bundledAgentPath)}"",
+      ""followChildren"": {(FollowChildren ? "true" : "false")},
+      ""host"": ""{JsonEscape(string.IsNullOrWhiteSpace(Host) ? "127.0.0.1" : Host.Trim())}"",
+      ""port"": {(Port > 0 && Port <= 65535 ? Port : 47110)},
+      ""program"": ""{JsonEscape(ExecutablePath?.Trim() ?? string.Empty)}"",
+      ""args"": {argsJson},
+      ""cwd"": ""{JsonEscape(cwd)}"",
+      ""targetDlls"": ""{JsonEscape(TargetDlls?.Trim() ?? string.Empty)}"",
+      ""symbolPaths"": {symsJson},
+      ""stopOnEntry"": {(StopOnEntry ? "true" : "false")}
+    }}
+  ]
+}}";
+
+            File.WriteAllText(launchJsonPath, json, new UTF8Encoding(false));
+            return launchJsonPath;
+        }
+    }
+}

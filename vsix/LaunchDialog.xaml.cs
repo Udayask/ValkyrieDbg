@@ -1,0 +1,247 @@
+using System;
+using System.IO;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using Microsoft.VisualStudio.Shell;
+using Microsoft.Win32;
+
+namespace ValkyrieDbg
+{
+    public partial class LaunchDialog : Window
+    {
+        public LaunchConfig ResultConfig { get; private set; }
+
+        public LaunchDialog(LaunchConfig initial)
+        {
+            InitializeComponent();
+            ApplyConfigToUi(initial ?? new LaunchConfig());
+            Loaded += (_, __) => TriggerAgentPing();
+        }
+
+        private void ApplyConfigToUi(LaunchConfig cfg)
+        {
+            ExePathBox.Text = cfg.ExecutablePath ?? string.Empty;
+            CwdBox.Text = cfg.WorkingDirectory ?? string.Empty;
+            ArgsBox.Text = cfg.Arguments ?? string.Empty;
+            TargetDllsBox.Text = cfg.TargetDlls ?? string.Empty;
+            SymbolPathsBox.Text = cfg.SymbolPaths ?? string.Empty;
+            HostBox.Text = string.IsNullOrWhiteSpace(cfg.Host) ? "127.0.0.1" : cfg.Host;
+            PortBox.Text = (cfg.Port > 0 ? cfg.Port : 47110).ToString();
+            AutoStartCheck.IsChecked = cfg.AutoStartAgent;
+            FollowChildrenCheck.IsChecked = cfg.FollowChildren;
+            StopOnEntryCheck.IsChecked = cfg.StopOnEntry;
+            EnableLogCheck.IsChecked = cfg.EnableDapLog;
+        }
+
+        private LaunchConfig ReadConfigFromUi()
+        {
+            int.TryParse(PortBox.Text.Trim(), out int port);
+            if (port <= 0 || port > 65535) port = 47110;
+
+            return new LaunchConfig
+            {
+                ExecutablePath = ExePathBox.Text.Trim(),
+                WorkingDirectory = CwdBox.Text.Trim(),
+                Arguments = ArgsBox.Text.Trim(),
+                TargetDlls = TargetDllsBox.Text.Trim(),
+                SymbolPaths = SymbolPathsBox.Text.Trim(),
+                Host = string.IsNullOrWhiteSpace(HostBox.Text) ? "127.0.0.1" : HostBox.Text.Trim(),
+                Port = port,
+                AutoStartAgent = AutoStartCheck.IsChecked == true,
+                FollowChildren = FollowChildrenCheck.IsChecked == true,
+                StopOnEntry = StopOnEntryCheck.IsChecked == true,
+                EnableDapLog = EnableLogCheck.IsChecked == true
+            };
+        }
+
+        private void TriggerAgentPing()
+        {
+            if (AutoStartCheck.IsChecked == true)
+            {
+                StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x00, 0xE5, 0xFF));
+                StatusText.Text = "LOCAL AUTO-START";
+                return;
+            }
+
+            string host = string.IsNullOrWhiteSpace(HostBox.Text) ? "127.0.0.1" : HostBox.Text.Trim();
+            int.TryParse(PortBox.Text.Trim(), out int port);
+            if (port <= 0) port = 47110;
+
+            StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0xC1, 0x07));
+            StatusText.Text = "PINGING...";
+
+            ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+            {
+                bool alive = await LaunchConfig.PingAgentAsync(host, port).ConfigureAwait(false);
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (AutoStartCheck.IsChecked == true)
+                    return;
+                if (alive)
+                {
+                    StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x00, 0xE6, 0x76));
+                    StatusText.Text = $"AGENT ONLINE ({port})";
+                }
+                else
+                {
+                    StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0x91, 0x00));
+                    StatusText.Text = $"OFFLINE ({port})";
+                }
+            }).FileAndForget("ValkyrieDbg/PingAgent");
+        }
+
+        private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.ButtonState == MouseButtonState.Pressed)
+                DragMove();
+        }
+
+        private void Window_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                DialogResult = false;
+                Close();
+            }
+            else if (e.Key == Key.Enter && (Keyboard.Modifiers & ModifierKeys.Control) != 0)
+            {
+                LaunchButton_Click(sender, e);
+            }
+        }
+
+        private void BrowseExe_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog
+            {
+                Title = "Select Target Executable (or Launcher EXE)",
+                Filter = "Executables (*.exe)|*.exe|All Files (*.*)|*.*",
+                CheckFileExists = true
+            };
+
+            string currentDir = CwdBox.Text.Trim();
+            if (Directory.Exists(currentDir))
+                dlg.InitialDirectory = currentDir;
+
+            if (dlg.ShowDialog(this) == true)
+            {
+                ExePathBox.Text = dlg.FileName;
+                string dir = Path.GetDirectoryName(dlg.FileName);
+                if (!string.IsNullOrEmpty(dir))
+                {
+                    CwdBox.Text = dir;
+                    if (string.IsNullOrWhiteSpace(SymbolPathsBox.Text))
+                        SymbolPathsBox.Text = dir;
+                    else if (SymbolPathsBox.Text.IndexOf(dir, StringComparison.OrdinalIgnoreCase) < 0)
+                        SymbolPathsBox.Text = SymbolPathsBox.Text.TrimEnd(';') + ";" + dir;
+                }
+            }
+        }
+
+        private void BrowseCwd_Click(object sender, RoutedEventArgs e)
+        {
+            using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                dlg.Description = "Select Working Directory";
+                if (Directory.Exists(CwdBox.Text.Trim()))
+                    dlg.SelectedPath = CwdBox.Text.Trim();
+
+                if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                {
+                    CwdBox.Text = dlg.SelectedPath;
+                }
+            }
+        }
+
+        private void AddSymbolFolder_Click(object sender, RoutedEventArgs e)
+        {
+            using (var dlg = new System.Windows.Forms.FolderBrowserDialog())
+            {
+                dlg.Description = "Add Local Folder Containing .pdb Symbols";
+                if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+                {
+                    if (string.IsNullOrWhiteSpace(SymbolPathsBox.Text))
+                        SymbolPathsBox.Text = dlg.SelectedPath;
+                    else
+                        SymbolPathsBox.Text = SymbolPathsBox.Text.TrimEnd(';') + ";" + dlg.SelectedPath;
+                }
+            }
+        }
+
+        private void ConvertToWinePath_Click(object sender, RoutedEventArgs e)
+        {
+            ExePathBox.Text = LaunchConfig.ConvertWindowsPathToWslWinePath(ExePathBox.Text);
+            if (!string.IsNullOrWhiteSpace(CwdBox.Text))
+                CwdBox.Text = LaunchConfig.ConvertWindowsPathToWslWinePath(CwdBox.Text);
+        }
+
+        private void PresetLocalWindows_Click(object sender, RoutedEventArgs e)
+        {
+            AutoStartCheck.IsChecked = true;
+            HostBox.Text = "127.0.0.1";
+            PortBox.Text = "47110";
+            if (ExePathBox.Text.StartsWith("Z:\\mnt\\", StringComparison.OrdinalIgnoreCase) && ExePathBox.Text.Length > 9)
+            {
+                char drive = char.ToUpperInvariant(ExePathBox.Text[7]);
+                ExePathBox.Text = $"{drive}:\\{ExePathBox.Text.Substring(9)}";
+            }
+            if (CwdBox.Text.StartsWith("Z:\\mnt\\", StringComparison.OrdinalIgnoreCase) && CwdBox.Text.Length > 9)
+            {
+                char drive = char.ToUpperInvariant(CwdBox.Text[7]);
+                CwdBox.Text = $"{drive}:\\{CwdBox.Text.Substring(9)}";
+            }
+            TriggerAgentPing();
+        }
+
+        private void PresetWslWine_Click(object sender, RoutedEventArgs e)
+        {
+            AutoStartCheck.IsChecked = false;
+            HostBox.Text = "127.0.0.1";
+            PortBox.Text = "47110";
+            ExePathBox.Text = LaunchConfig.ConvertWindowsPathToWslWinePath(ExePathBox.Text);
+            CwdBox.Text = LaunchConfig.ConvertWindowsPathToWslWinePath(CwdBox.Text);
+            FooterHint.Text = "WSL2: run `WINEDEBUG=-all wine dbg_agent.exe --port 47110` in Ubuntu";
+            TriggerAgentPing();
+        }
+
+        private void PresetAndroid_Click(object sender, RoutedEventArgs e)
+        {
+            AutoStartCheck.IsChecked = false;
+            HostBox.Text = "127.0.0.1";
+            PortBox.Text = "47110";
+            FooterHint.Text = "Android: run `adb forward tcp:47110 tcp:47110` + `wine dbg_agent.exe --port 47110`";
+            TriggerAgentPing();
+        }
+
+        private void AutoStartCheck_Changed(object sender, RoutedEventArgs e)
+        {
+            if (IsLoaded)
+                TriggerAgentPing();
+        }
+
+        private void PingAgent_Click(object sender, RoutedEventArgs e)
+        {
+            TriggerAgentPing();
+        }
+
+        private void LaunchButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrWhiteSpace(ExePathBox.Text))
+            {
+                MessageBox.Show(this, "Please specify an executable to launch.", "ValkyrieDbg",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            ResultConfig = ReadConfigFromUi();
+            ResultConfig.Save();
+            DialogResult = true;
+            Close();
+        }
+
+        private void CancelButton_Click(object sender, RoutedEventArgs e)
+        {
+            DialogResult = false;
+            Close();
+        }
+    }
+}

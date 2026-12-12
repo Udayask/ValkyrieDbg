@@ -1,0 +1,372 @@
+<Window x:Class="ValkyrieDbg.LaunchDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ValkyrieDbg — Skunkworks Wine &amp; Cross-PE Debugger"
+        Width="740" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ResizeMode="NoResize"
+        KeyDown="Window_KeyDown">
+
+  <Window.Resources>
+    <SolidColorBrush x:Key="BgObsidian" Color="#0B0F17"/>
+    <SolidColorBrush x:Key="BgPanel" Color="#111824"/>
+    <SolidColorBrush x:Key="BgInput" Color="#080C12"/>
+    <SolidColorBrush x:Key="BorderSubtle" Color="#233044"/>
+    <SolidColorBrush x:Key="AccentCyan" Color="#00E5FF"/>
+    <SolidColorBrush x:Key="AccentAmber" Color="#FF9100"/>
+    <SolidColorBrush x:Key="TextPrimary" Color="#E6EDF3"/>
+    <SolidColorBrush x:Key="TextMuted" Color="#8B98AD"/>
+
+    <Style x:Key="FieldLabel" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#9FB0C7"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Margin" Value="0,0,0,4"/>
+    </Style>
+
+    <Style x:Key="DarkTextBox" TargetType="TextBox">
+      <Setter Property="Background" Value="{StaticResource BgInput}"/>
+      <Setter Property="Foreground" Value="{StaticResource TextPrimary}"/>
+      <Setter Property="CaretBrush" Value="{StaticResource AccentCyan}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="9,6"/>
+      <Setter Property="FontFamily" Value="Consolas, Segoe UI"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TextBox">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="5">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="0"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentCyan}"/>
+              </Trigger>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#3A5070"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="GhostButton" TargetType="Button">
+      <Setter Property="Background" Value="#162030"/>
+      <Setter Property="Foreground" Value="#D4E2F4"/>
+      <Setter Property="BorderBrush" Value="#2A3B54"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="11,6"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="5" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#1E2D45"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentCyan}"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#0F1826"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="PresetChip" TargetType="Button" BasedOn="{StaticResource GhostButton}">
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Background" Value="#121B29"/>
+      <Setter Property="BorderBrush" Value="#25354C"/>
+    </Style>
+
+    <Style x:Key="PrimaryLaunchButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#060A10"/>
+      <Setter Property="FontWeight" Value="Bold"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Padding" Value="24,10"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                  <GradientStop Color="#00E5FF" Offset="0"/>
+                  <GradientStop Color="#29B6F6" Offset="0.55"/>
+                  <GradientStop Color="#FF9100" Offset="1"/>
+                </LinearGradientBrush>
+              </Border.Background>
+              <Border.Effect>
+                <DropShadowEffect Color="#00E5FF" BlurRadius="14" ShadowDepth="0" Opacity="0.45"/>
+              </Border.Effect>
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.92"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.80"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="DarkCheckBox" TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#C8D6E8"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="Margin" Value="0,0,18,0"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
+      <Setter Property="Cursor" Value="Hand"/>
+    </Style>
+  </Window.Resources>
+
+  <Border Margin="14" CornerRadius="12" Background="{StaticResource BgObsidian}"
+          BorderBrush="#273852" BorderThickness="1.2">
+    <Border.Effect>
+      <DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="6" Opacity="0.75"/>
+    </Border.Effect>
+
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="4"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+
+      <!-- Top Neon Stealth Accent Bar -->
+      <Border Grid.Row="0" CornerRadius="12,12,0,0">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+            <GradientStop Color="#00E5FF" Offset="0"/>
+            <GradientStop Color="#1E88E5" Offset="0.5"/>
+            <GradientStop Color="#FF9100" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+      </Border>
+
+      <!-- Hero Header (Draggable) -->
+      <Border Grid.Row="1" Padding="20,16,16,14" MouseLeftButtonDown="Header_MouseLeftButtonDown"
+              BorderBrush="#1A2434" BorderThickness="0,0,0,1">
+        <Border.Background>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#0E1522" Offset="0"/>
+            <GradientStop Color="#0B0F17" Offset="1"/>
+          </LinearGradientBrush>
+        </Border.Background>
+
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+
+          <!-- Glowing Skunkworks Hex Emblem -->
+          <Border Grid.Column="0" Width="64" Height="64" CornerRadius="10" Margin="0,0,16,0"
+                  Background="#0A0E14" BorderBrush="#263A54" BorderThickness="1">
+            <Image Source="pack://application:,,,/ValkyrieDbg;component/Resources/SkunkworksLogo.png"
+                   Stretch="Uniform" Margin="2">
+              <Image.Effect>
+                <DropShadowEffect Color="#00E5FF" BlurRadius="10" ShadowDepth="0" Opacity="0.35"/>
+              </Image.Effect>
+            </Image>
+          </Border>
+
+          <!-- Title & Subtitle -->
+          <StackPanel Grid.Column="1" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <TextBlock Text="VALKYRIEDBG" Foreground="#FFFFFF" FontSize="21" FontWeight="ExtraBold"/>
+              <Border Margin="10,0,0,0" Padding="7,2" CornerRadius="4" Background="#16273B"
+                      BorderBrush="#00E5FF" BorderThickness="0.8" VerticalAlignment="Center">
+                <TextBlock Text="SKUNKWORKS" Foreground="#00E5FF" FontSize="9.5" FontWeight="Bold"/>
+              </Border>
+            </StackPanel>
+            <TextBlock Text="CROSS-PE &amp; WINE DLL RUNTIME DEBUGGER  •  DAP + DIA PDB ENGINE"
+                       Foreground="#7F92AC" FontSize="10.5" FontWeight="SemiBold" Margin="0,4,0,0"/>
+          </StackPanel>
+
+          <!-- Agent Status Pill + Close Button -->
+          <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top">
+            <Border x:Name="StatusPill" Padding="10,4" CornerRadius="12" Background="#131E2E"
+                    BorderBrush="#25364D" BorderThickness="1" Margin="0,2,10,0" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse x:Name="StatusDot" Width="8" Height="8" Fill="#00E5FF" Margin="0,0,7,0"/>
+                <TextBlock x:Name="StatusText" Text="LOCAL AUTO-START" Foreground="#C8DCF4"
+                           FontSize="10.5" FontWeight="Bold"/>
+              </StackPanel>
+            </Border>
+            <Button Content="✕" Width="28" Height="28" Click="CancelButton_Click"
+                    Style="{StaticResource GhostButton}" Padding="0" FontSize="12"/>
+          </StackPanel>
+        </Grid>
+      </Border>
+
+      <!-- Main Configuration Body -->
+      <StackPanel Grid.Row="2" Margin="20,14,20,14">
+
+        <!-- Quick Mode Presets -->
+        <DockPanel Margin="0,0,0,14">
+          <TextBlock Text="QUICK PRESETS:" Foreground="#7A8CA6" FontSize="10.5" FontWeight="Bold"
+                     VerticalAlignment="Center" Margin="0,0,10,0"/>
+          <StackPanel Orientation="Horizontal">
+            <Button Content="⚡ Local Windows" Style="{StaticResource PresetChip}" Margin="0,0,8,0"
+                    Click="PresetLocalWindows_Click"/>
+            <Button Content="🐧 WSL2 Wine (127.0.0.1)" Style="{StaticResource PresetChip}" Margin="0,0,8,0"
+                    Click="PresetWslWine_Click"/>
+            <Button Content="🤖 Android ARM64EC (adb forward)" Style="{StaticResource PresetChip}"
+                    Click="PresetAndroid_Click"/>
+          </StackPanel>
+        </DockPanel>
+
+        <!-- Target Executable Card -->
+        <Border Background="{StaticResource BgPanel}" BorderBrush="#1E2B3E" BorderThickness="1"
+                CornerRadius="8" Padding="14" Margin="0,0,0,12">
+          <StackPanel>
+            <!-- Executable -->
+            <TextBlock Text="EXECUTABLE TO LAUNCH (.exe)" Style="{StaticResource FieldLabel}"/>
+            <Grid Margin="0,0,0,10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="ExePathBox" Grid.Column="0" Style="{StaticResource DarkTextBox}"
+                       ToolTip="Path to the executable (or launcher EXE) to run"/>
+              <Button Grid.Column="1" Content="Browse..." Style="{StaticResource GhostButton}"
+                      Margin="8,0,0,0" Click="BrowseExe_Click"/>
+              <Button Grid.Column="2" Content="→ Z:\mnt" Style="{StaticResource GhostButton}"
+                      Margin="6,0,0,0" Click="ConvertToWinePath_Click"
+                      ToolTip="Convert Windows C:\... path to WSL2 Wine Z:\mnt\c\... path"/>
+            </Grid>
+
+            <!-- Working Directory -->
+            <TextBlock Text="WORKING DIRECTORY (CWD)" Style="{StaticResource FieldLabel}"/>
+            <Grid Margin="0,0,0,10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <TextBox x:Name="CwdBox" Grid.Column="0" Style="{StaticResource DarkTextBox}"
+                       ToolTip="Initial working directory for the launched executable"/>
+              <Button Grid.Column="1" Content="Browse..." Style="{StaticResource GhostButton}"
+                      Margin="8,0,0,0" Click="BrowseCwd_Click"/>
+            </Grid>
+
+            <!-- Command-Line Arguments -->
+            <TextBlock Text="COMMAND-LINE ARGUMENTS" Style="{StaticResource FieldLabel}"/>
+            <TextBox x:Name="ArgsBox" Style="{StaticResource DarkTextBox}"
+                     ToolTip="Arguments passed to the executable (supports quoted strings)"/>
+          </StackPanel>
+        </Border>
+
+        <!-- Target Modules & Symbols Card -->
+        <Border Background="{StaticResource BgPanel}" BorderBrush="#1E2B3E" BorderThickness="1"
+                CornerRadius="8" Padding="14" Margin="0,0,0,12">
+          <Grid>
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto"/>
+              <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <StackPanel Grid.Row="0" Margin="0,0,0,10">
+              <TextBlock Text="TARGET DLLs / EXEs TO DEBUG (comma-separated — leave blank for all)"
+                         Style="{StaticResource FieldLabel}"/>
+              <TextBox x:Name="TargetDllsBox" Style="{StaticResource DarkTextBox}"/>
+            </StackPanel>
+
+            <StackPanel Grid.Row="1">
+              <TextBlock Text="LOCAL WINDOWS .PDB SYMBOL PATHS (semicolon-separated)"
+                         Style="{StaticResource FieldLabel}"/>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*"/>
+                  <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBox x:Name="SymbolPathsBox" Grid.Column="0" Style="{StaticResource DarkTextBox}"/>
+                <Button Grid.Column="1" Content="Add Folder..." Style="{StaticResource GhostButton}"
+                        Margin="8,0,0,0" Click="AddSymbolFolder_Click"/>
+              </Grid>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- Transport & Behavior Card -->
+        <Border Background="{StaticResource BgPanel}" BorderBrush="#1E2B3E" BorderThickness="1"
+                CornerRadius="8" Padding="14">
+          <StackPanel>
+            <Grid Margin="0,0,0,10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="120"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+
+              <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                <TextBlock Text="AGENT HOST" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="HostBox" Style="{StaticResource DarkTextBox}"/>
+              </StackPanel>
+
+              <StackPanel Grid.Column="1" Margin="0,0,10,0">
+                <TextBlock Text="TCP PORT" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="PortBox" Style="{StaticResource DarkTextBox}"/>
+              </StackPanel>
+
+              <Button Grid.Column="2" Content="Ping Agent" Style="{StaticResource GhostButton}"
+                      VerticalAlignment="Bottom" Click="PingAgent_Click"/>
+            </Grid>
+
+            <WrapPanel Margin="0,4,0,0">
+              <CheckBox x:Name="AutoStartCheck" Content="Auto-start local Windows agent"
+                        Style="{StaticResource DarkCheckBox}" Checked="AutoStartCheck_Changed" Unchecked="AutoStartCheck_Changed"/>
+              <CheckBox x:Name="FollowChildrenCheck" Content="Follow child processes (Launchers)"
+                        Style="{StaticResource DarkCheckBox}"/>
+              <CheckBox x:Name="StopOnEntryCheck" Content="Stop at entry (main)"
+                        Style="{StaticResource DarkCheckBox}"/>
+              <CheckBox x:Name="EnableLogCheck" Content="Write DAP log"
+                        Style="{StaticResource DarkCheckBox}"/>
+            </WrapPanel>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+
+      <!-- Footer Action Bar -->
+      <Border Grid.Row="3" Padding="20,12,20,16" Background="#090D14"
+              BorderBrush="#1A2434" BorderThickness="0,1,0,0" CornerRadius="0,0,12,12">
+        <DockPanel>
+          <TextBlock x:Name="FooterHint" DockPanel.Dock="Left" VerticalAlignment="Center"
+                     Foreground="#6D809A" FontSize="11"
+                     Text="Bundled /O2 dbg_adapter.exe + msdia140.dll  •  Ctrl+Shift+Alt+V"/>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="Cancel" Style="{StaticResource GhostButton}" Margin="0,0,10,0"
+                    Click="CancelButton_Click"/>
+            <Button Content="🚀  LAUNCH VALKYRIEDBG" Style="{StaticResource PrimaryLaunchButton}"
+                    Click="LaunchButton_Click"/>
+          </StackPanel>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </Border>
+</Window>

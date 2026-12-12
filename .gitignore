@@ -1,0 +1,23 @@
+# CMake & C++ build outputs
+build/
+out/
+CMakeUserPresets.json
+
+# Visual Studio & VSIX build outputs
+.vs/
+vsix/bin/
+vsix/obj/
+vsix/packages/
+*.user
+*.suo
+*.vsix
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.log
+
+# Python cache
+__pycache__/
+*.pyc

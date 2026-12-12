@@ -1,0 +1,343 @@
+#include "tcp_server.hpp"
+
+#include <cstdio>
+#include <ws2tcpip.h>
+
+namespace wdbg {
+
+TcpServer::TcpServer(uint16_t port, DebugSession& session) : m_port(port), m_session(session) {}
+
+TcpServer::~TcpServer() {
+    Stop();
+}
+
+void TcpServer::Stop() {
+    m_stop = true;
+    if (m_listenSock != INVALID_SOCKET) {
+        closesocket(m_listenSock);
+        m_listenSock = INVALID_SOCKET;
+    }
+    std::lock_guard<std::mutex> lk(m_sendMtx);
+    if (m_activeClient != INVALID_SOCKET) {
+        closesocket(m_activeClient);
+        m_activeClient = INVALID_SOCKET;
+    }
+}
+
+bool TcpServer::Run() {
+    m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (m_listenSock == INVALID_SOCKET) {
+        std::fprintf(stderr, "[agent] socket() failed: %d\n", WSAGetLastError());
+        return false;
+    }
+
+    int opt = 1;
+    setsockopt(m_listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(m_port);
+
+    if (bind(m_listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
+        std::fprintf(stderr, "[agent] bind(port=%u) failed: %d\n", m_port, WSAGetLastError());
+        closesocket(m_listenSock);
+        m_listenSock = INVALID_SOCKET;
+        return false;
+    }
+
+    if (listen(m_listenSock, 4) == SOCKET_ERROR) {
+        std::fprintf(stderr, "[agent] listen() failed: %d\n", WSAGetLastError());
+        closesocket(m_listenSock);
+        m_listenSock = INVALID_SOCKET;
+        return false;
+    }
+
+    std::fprintf(stderr, "[agent] listening on 0.0.0.0:%u\n", m_port);
+    std::fflush(stderr);
+
+    while (!m_stop) {
+        sockaddr_in clientAddr{};
+        int clientLen = sizeof(clientAddr);
+        SOCKET clientSock = accept(m_listenSock, reinterpret_cast<sockaddr*>(&clientAddr), &clientLen);
+        if (clientSock == INVALID_SOCKET) {
+            if (m_stop) {
+                break;
+            }
+            continue;
+        }
+
+        int noDelay = 1;
+        setsockopt(clientSock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+
+        std::fprintf(stderr, "[agent] client connected\n");
+        std::fflush(stderr);
+        HandleClient(clientSock);
+        std::fprintf(stderr, "[agent] client disconnected\n");
+        std::fflush(stderr);
+    }
+
+    return true;
+}
+
+void TcpServer::SendEvent(MsgType type, const std::vector<uint8_t>& payload) {
+    std::lock_guard<std::mutex> lk(m_sendMtx);
+    if (m_activeClient != INVALID_SOCKET) {
+        SendFrame(m_activeClient, type, kFlagRequestOrEvent, 0, payload);
+    }
+}
+
+bool TcpServer::SendFrame(SOCKET sock, MsgType type, uint16_t flags, uint32_t seq, const std::vector<uint8_t>& payload) {
+    FrameHeader hdr{};
+    hdr.magic = kWireMagic;
+    hdr.type = static_cast<uint16_t>(type);
+    hdr.flags = flags;
+    hdr.seq = seq;
+    hdr.payloadSize = static_cast<uint32_t>(payload.size());
+
+    // Coalesce header + payload into a single send() to avoid TCP Delayed ACK (40ms stall on Linux/WSL2)
+    std::vector<uint8_t> frame(sizeof(hdr) + payload.size());
+    std::memcpy(frame.data(), &hdr, sizeof(hdr));
+    if (!payload.empty()) {
+        std::memcpy(frame.data() + sizeof(hdr), payload.data(), payload.size());
+    }
+
+    const auto* p = reinterpret_cast<const char*>(frame.data());
+    size_t sentTotal = 0;
+    while (sentTotal < frame.size()) {
+        int n = send(sock, p + sentTotal, static_cast<int>(frame.size() - sentTotal), 0);
+        if (n <= 0) {
+            return false;
+        }
+        sentTotal += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool TcpServer::RecvExact(SOCKET sock, void* buf, size_t len) {
+    auto* p = static_cast<char*>(buf);
+    size_t got = 0;
+    while (got < len) {
+        int n = recv(sock, p + got, static_cast<int>(len - got), 0);
+        if (n <= 0) {
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void TcpServer::HandleClient(SOCKET clientSock) {
+    {
+        std::lock_guard<std::mutex> lk(m_sendMtx);
+        m_activeClient = clientSock;
+    }
+
+    while (!m_stop) {
+        FrameHeader hdr{};
+        if (!RecvExact(clientSock, &hdr, sizeof(hdr))) {
+            break;
+        }
+        if (hdr.magic != kWireMagic || hdr.payloadSize > 16u * 1024u * 1024u) {
+            std::fprintf(stderr, "[agent] invalid wire frame\n");
+            break;
+        }
+        std::vector<uint8_t> payload(hdr.payloadSize);
+        if (hdr.payloadSize > 0 && !RecvExact(clientSock, payload.data(), payload.size())) {
+            break;
+        }
+        DispatchRequest(clientSock, hdr, payload);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_sendMtx);
+        if (m_activeClient == clientSock) {
+            m_activeClient = INVALID_SOCKET;
+        }
+    }
+    closesocket(clientSock);
+}
+
+void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const std::vector<uint8_t>& payload) {
+    ByteReader r(payload);
+    ByteWriter w;
+    MsgType type = static_cast<MsgType>(hdr.type);
+
+    switch (type) {
+    case MsgType::Hello: {
+        uint32_t pid = 0;
+        bool paused = false;
+        TargetArch arch = TargetArch::X64;
+        m_session.HandleHello(pid, paused, arch);
+        w.WriteU32(kProtocolVersion);
+        w.WriteU32(static_cast<uint32_t>(arch));
+        w.WriteU32(pid);
+        w.WriteU8(paused ? 1 : 0);
+        break;
+    }
+
+    case MsgType::Launch: {
+        std::string exePath, args, cwd, targetDlls;
+        uint8_t followChildren = 1;
+        std::string err;
+        bool ok = r.ReadString(exePath) && r.ReadString(args) && r.ReadString(cwd) &&
+                  r.ReadString(targetDlls) && r.ReadU8(followChildren);
+        if (ok) {
+            ok = m_session.Launch(exePath, args, cwd, targetDlls, followChildren != 0, err);
+        } else {
+            err = "Malformed Launch payload";
+        }
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteString(err);
+        break;
+    }
+
+    case MsgType::Attach: {
+        uint32_t pid = 0;
+        std::string targetDlls;
+        std::string err;
+        bool ok = r.ReadU32(pid) && r.ReadString(targetDlls);
+        if (ok) {
+            ok = m_session.Attach(pid, targetDlls, err);
+        } else {
+            err = "Malformed Attach payload";
+        }
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteString(err);
+        break;
+    }
+
+    case MsgType::Continue: {
+        uint32_t tid = 0;
+        r.ReadU32(tid);
+        bool ok = m_session.Continue(tid);
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::SingleStep: {
+        uint32_t tid = 0;
+        uint8_t freeze = 1;
+        r.ReadU32(tid);
+        r.ReadU8(freeze);
+        bool ok = m_session.SingleStep(tid, freeze != 0);
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::StepRange: {
+        uint32_t tid = 0;
+        uint64_t rangeStart = 0, rangeEnd = 0, funcStart = 0, funcEnd = 0;
+        uint8_t stepOver = 1, freeze = 1;
+        bool ok = r.ReadU32(tid) && r.ReadU64(rangeStart) && r.ReadU64(rangeEnd) &&
+                  r.ReadU64(funcStart) && r.ReadU64(funcEnd) &&
+                  r.ReadU8(stepOver) && r.ReadU8(freeze) &&
+                  m_session.StepRange(tid, rangeStart, rangeEnd, funcStart, funcEnd, stepOver != 0, freeze != 0);
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::Pause: {
+        bool ok = m_session.Pause();
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::Terminate: {
+        bool ok = m_session.Terminate();
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::SetBreakpoint: {
+        uint32_t pid = 0;
+        uint64_t addr = 0;
+        uint8_t isInternal = 0;
+        uint32_t bpId = 0;
+        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && r.ReadU8(isInternal) &&
+                  m_session.SetBreakpoint(pid, addr, isInternal != 0, bpId);
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU32(bpId);
+        break;
+    }
+
+    case MsgType::RemoveBreakpoint: {
+        uint32_t pid = 0;
+        uint64_t addr = 0;
+        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && m_session.RemoveBreakpoint(pid, addr);
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::ReadMemory: {
+        uint32_t pid = 0;
+        uint64_t addr = 0;
+        uint32_t size = 0;
+        std::vector<uint8_t> data;
+        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && r.ReadU32(size) &&
+                  m_session.ReadMemory(pid, addr, size, data);
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU32(static_cast<uint32_t>(data.size()));
+        if (!data.empty()) {
+            w.WriteBytes(data.data(), data.size());
+        }
+        break;
+    }
+
+    case MsgType::WriteMemory: {
+        uint32_t pid = 0;
+        uint64_t addr = 0;
+        uint32_t size = 0;
+        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && r.ReadU32(size);
+        std::vector<uint8_t> data(size);
+        if (ok && size > 0) {
+            ok = r.ReadBytes(data.data(), size);
+        }
+        if (ok) {
+            ok = m_session.WriteMemory(pid, addr, data);
+        }
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
+    case MsgType::GetRegs: {
+        uint32_t tid = 0;
+        r.ReadU32(tid);
+        X64Regs regs{};
+        bool ok = m_session.GetRegs(tid, regs);
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU32(static_cast<uint32_t>(TargetArch::X64));
+        w.WriteBytes(&regs, sizeof(regs));
+        break;
+    }
+
+    case MsgType::ListThreads: {
+        auto threads = m_session.ListThreads();
+        w.WriteU32(static_cast<uint32_t>(threads.size()));
+        for (const auto& t : threads) {
+            w.WriteU32(t.pid);
+            w.WriteU32(t.threadId);
+            w.WriteU64(t.startAddress);
+        }
+        break;
+    }
+
+    case MsgType::ListModules: {
+        auto mods = m_session.ListModules();
+        w.WriteU32(static_cast<uint32_t>(mods.size()));
+        for (const auto& m : mods) {
+            w.WriteModuleInfo(m);
+        }
+        break;
+    }
+
+    default:
+        w.WriteU32(1u);
+        break;
+    }
+
+    std::lock_guard<std::mutex> lk(m_sendMtx);
+    SendFrame(clientSock, type, kFlagResponse, hdr.seq, w.Data());
+}
+
+} // namespace wdbg

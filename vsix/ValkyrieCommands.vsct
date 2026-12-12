@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<CommandTable xmlns="http://schemas.microsoft.com/VisualStudio/2005-10-18/CommandTable" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <Extern href="stdidcmd.h" />
+  <Extern href="vsshlids.h" />
+
+  <Commands package="guidValkyriePackage">
+    <Menus>
+      <Menu guid="guidValkyrieCmdSet" id="ValkyrieToolbar" type="Toolbar">
+        <CommandFlag>DefaultDocked</CommandFlag>
+        <Strings>
+          <ButtonText>ValkyrieDbg</ButtonText>
+        </Strings>
+      </Menu>
+    </Menus>
+
+    <Groups>
+      <Group guid="guidValkyrieCmdSet" id="ValkyrieDebugMenuGroup" priority="0x0150">
+        <Parent guid="guidVSDebugGroup" id="IDM_DEBUG_MENU" />
+      </Group>
+      <Group guid="guidValkyrieCmdSet" id="ValkyrieToolsMenuGroup" priority="0x0600">
+        <Parent guid="guidSHLMainMenu" id="IDM_VS_MENU_TOOLS" />
+      </Group>
+      <Group guid="guidValkyrieCmdSet" id="ValkyrieToolbarGroup" priority="0x0000">
+        <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolbar" />
+      </Group>
+    </Groups>
+
+    <Buttons>
+      <Button guid="guidValkyrieCmdSet" id="cmdidLaunchDialog" priority="0x0100" type="Button">
+        <Parent guid="guidValkyrieCmdSet" id="ValkyrieDebugMenuGroup" />
+        <Icon guid="guidValkyrieIcons" id="bmpSkunkworksIcon" />
+        <Strings>
+          <ButtonText>ValkyrieDbg: Launch / Configure...</ButtonText>
+          <ToolTipText>Open the ValkyrieDbg Skunkworks Launcher</ToolTipText>
+        </Strings>
+      </Button>
+
+      <Button guid="guidValkyrieCmdSet" id="cmdidQuickRelaunch" priority="0x0101" type="Button">
+        <Parent guid="guidValkyrieCmdSet" id="ValkyrieDebugMenuGroup" />
+        <Icon guid="guidValkyrieIcons" id="bmpSkunkworksIcon" />
+        <Strings>
+          <ButtonText>ValkyrieDbg: Quick Re-Launch</ButtonText>
+          <ToolTipText>Immediately launch the last ValkyrieDbg target</ToolTipText>
+        </Strings>
+      </Button>
+    </Buttons>
+
+    <Bitmaps>
+      <Bitmap guid="guidValkyrieIcons" href="Resources\SkunkworksIcon16.png" usedList="bmpSkunkworksIcon" />
+    </Bitmaps>
+  </Commands>
+
+  <CommandPlacements>
+    <CommandPlacement guid="guidValkyrieCmdSet" id="cmdidLaunchDialog" priority="0x0100">
+      <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolsMenuGroup" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidValkyrieCmdSet" id="cmdidLaunchDialog" priority="0x0100">
+      <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolbarGroup" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidValkyrieCmdSet" id="cmdidQuickRelaunch" priority="0x0101">
+      <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolbarGroup" />
+    </CommandPlacement>
+  </CommandPlacements>
+
+  <KeyBindings>
+    <KeyBinding guid="guidValkyrieCmdSet" id="cmdidLaunchDialog" editor="guidVSStd97" key1="V" mod1="Control Shift Alt" />
+  </KeyBindings>
+
+  <Symbols>
+    <GuidSymbol name="guidVSDebugGroup" value="{C9DD4A58-47FB-11D2-83E7-00C04F9902C1}">
+      <IDSymbol name="IDM_DEBUG_MENU" value="0x0401" />
+    </GuidSymbol>
+    <GuidSymbol name="guidValkyriePackage" value="{B333AF6F-8C1E-4D9A-9F41-7E2A9D10C551}" />
+    <GuidSymbol name="guidValkyrieCmdSet" value="{B333AF6F-8C1E-4D9A-9F41-7E2A9D10C552}">
+      <IDSymbol name="ValkyrieToolbar" value="0x1000" />
+      <IDSymbol name="ValkyrieDebugMenuGroup" value="0x1020" />
+      <IDSymbol name="ValkyrieToolsMenuGroup" value="0x1021" />
+      <IDSymbol name="ValkyrieToolbarGroup" value="0x1022" />
+      <IDSymbol name="cmdidLaunchDialog" value="0x0100" />
+      <IDSymbol name="cmdidQuickRelaunch" value="0x0101" />
+    </GuidSymbol>
+    <GuidSymbol name="guidValkyrieIcons" value="{B333AF6F-8C1E-4D9A-9F41-7E2A9D10C553}">
+      <IDSymbol name="bmpSkunkworksIcon" value="1" />
+    </GuidSymbol>
+  </Symbols>
+</CommandTable>

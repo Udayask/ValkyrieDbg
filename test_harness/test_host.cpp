@@ -1,0 +1,153 @@
+#include "fake_d3d12.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+#include <windows.h>
+
+namespace {
+
+// Classic Win32 SetThreadName exception (0x406D1388) that games frequently throw
+// to verify our debugger ignores benign first-chance exceptions outside target DLLs.
+#pragma pack(push, 8)
+struct ThreadNameInfo {
+    DWORD dwType;
+    LPCSTR szName;
+    DWORD dwThreadID;
+    DWORD dwFlags;
+};
+#pragma pack(pop)
+
+void TriggerBenignThreadNameException(const char* name) {
+    ThreadNameInfo info{};
+    info.dwType = 0x1000;
+    info.szName = name;
+    info.dwThreadID = static_cast<DWORD>(-1);
+    info.dwFlags = 0;
+
+    __try {
+        RaiseException(0x406D1388, 0, sizeof(info) / sizeof(ULONG_PTR),
+                       reinterpret_cast<ULONG_PTR*>(&info));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void WorkerRecordLoop(IFakeD3D12Device* device, uint32_t workerId, int loops, bool infinite) {
+    std::string listName = "WorkerCmdList_" + std::to_string(workerId);
+    TriggerBenignThreadNameException(listName.c_str());
+
+    IFakeD3D12GraphicsCommandList* cmdList = device->CreateCommandList(1u << workerId, listName.c_str());
+
+    FakePipelineStateDesc pso{};
+    pso.debugName = (workerId == 0) ? "MainOpaquePSO" : "ShadowPassPSO";
+    pso.numRenderTargets = 2;
+    pso.rtvFormats[0] = FakeFormat::R8G8B8A8_UNORM;
+    pso.rtvFormats[1] = FakeFormat::R32G32B32A32_FLOAT;
+    pso.defaultViewport = {0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f};
+    pso.sampleCount = 4;
+    pso.depthEnable = true;
+
+    cmdList->SetPipelineState(&pso);
+
+    for (int i = 0; infinite || i < loops; ++i) {
+        cmdList->DrawInstanced(36 + workerId * 6, 2 + (i % 4), i * 3, workerId);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+
+    std::printf("[host] worker %u finished (%llu draws)\n",
+                workerId, static_cast<unsigned long long>(cmdList->GetDrawCount()));
+    cmdList->Release();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    int loops = 4;
+    bool infinite = false;
+    bool triggerCrash = false;
+    bool triggerHang = false;
+    int workerCount = 2;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--infinite") == 0) {
+            infinite = true;
+        } else if (std::strcmp(argv[i], "--crash") == 0) {
+            triggerCrash = true;
+        } else if (std::strcmp(argv[i], "--hang") == 0) {
+            triggerHang = true;
+        } else if (std::strcmp(argv[i], "--loops") == 0 && i + 1 < argc) {
+            loops = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
+            workerCount = std::atoi(argv[++i]);
+        }
+    }
+
+    std::printf("[host] starting (pid=%lu, loops=%d, workers=%d)\n",
+                static_cast<unsigned long>(GetCurrentProcessId()), loops, workerCount);
+    std::fflush(stdout);
+
+    TriggerBenignThreadNameException("MainRenderThread");
+
+    // Dynamically load fake_d3d12.dll (simulating games loading d3d12.dll via LoadLibrary)
+    HMODULE dll = LoadLibraryA("fake_d3d12.dll");
+    if (!dll) {
+        std::fprintf(stderr, "[host] failed to LoadLibraryA(fake_d3d12.dll), err=%lu\n",
+                     static_cast<unsigned long>(GetLastError()));
+        return 1;
+    }
+
+    auto createDevice = reinterpret_cast<PFN_FakeD3D12CreateDevice>(
+        GetProcAddress(dll, "FakeD3D12CreateDevice"));
+    if (!createDevice) {
+        std::fprintf(stderr, "[host] GetProcAddress(FakeD3D12CreateDevice) failed\n");
+        return 2;
+    }
+
+    IFakeD3D12Device* device = nullptr;
+    int hr = createDevice(0, &device);
+    if (hr != 0 || !device) {
+        std::fprintf(stderr, "[host] FakeD3D12CreateDevice failed: %d\n", hr);
+        return 3;
+    }
+
+    FakeResourceDesc texDesc{};
+    texDesc.width = 1920;
+    texDesc.height = 1080;
+    texDesc.depthOrArraySize = 1;
+    texDesc.mipLevels = 1;
+    texDesc.format = FakeFormat::R8G8B8A8_UNORM;
+    texDesc.flags = 0x3;
+    uint64_t resHandle = device->CreateCommittedResource(&texDesc);
+    std::printf("[host] created committed resource handle=%llu\n",
+                static_cast<unsigned long long>(resHandle));
+
+    if (triggerCrash) {
+        std::printf("[host] triggering intentional Access Violation inside fake_d3d12.dll...\n");
+        std::fflush(stdout);
+        device->SimulateNullDescriptorCrash(5);
+    }
+
+    if (triggerHang) {
+        std::printf("[host] entering infinite GPU fence wait inside fake_d3d12.dll...\n");
+        std::fflush(stdout);
+        device->SimulateFenceWaitHang(999);
+    }
+
+    std::vector<std::thread> workers;
+    workers.reserve(workerCount);
+    for (int w = 0; w < workerCount; ++w) {
+        workers.emplace_back(WorkerRecordLoop, device, static_cast<uint32_t>(w), loops, infinite);
+    }
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    device->Release();
+    FreeLibrary(dll);
+    std::printf("[host] clean exit\n");
+    return 0;
+}

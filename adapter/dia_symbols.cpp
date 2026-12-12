@@ -1,0 +1,1376 @@
+#include "dia_symbols.hpp"
+
+#include <cvconst.h>
+#include <dia2.h>
+#include <objbase.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <sstream>
+
+namespace wdbg {
+
+namespace {
+
+template <typename T>
+class ComPtr {
+public:
+    ComPtr() = default;
+    explicit ComPtr(T* p) : m_p(p) {}
+    ~ComPtr() { Reset(); }
+
+    ComPtr(const ComPtr&) = delete;
+    ComPtr& operator=(const ComPtr&) = delete;
+
+    ComPtr(ComPtr&& other) noexcept : m_p(other.m_p) { other.m_p = nullptr; }
+    ComPtr& operator=(ComPtr&& other) noexcept {
+        if (this != &other) {
+            Reset();
+            m_p = other.m_p;
+            other.m_p = nullptr;
+        }
+        return *this;
+    }
+
+    void Reset(T* p = nullptr) {
+        if (m_p) {
+            m_p->Release();
+        }
+        m_p = p;
+    }
+
+    T* Get() const { return m_p; }
+    T** Put() {
+        Reset();
+        return &m_p;
+    }
+    T* operator->() const { return m_p; }
+    explicit operator bool() const { return m_p != nullptr; }
+
+private:
+    T* m_p = nullptr;
+};
+
+std::string WideToUtf8(const wchar_t* ws) {
+    if (!ws || !ws[0]) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (needed <= 1) return {};
+    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), needed);
+    return out;
+}
+
+std::string BstrToUtf8(BSTR b) {
+    if (!b) return {};
+    std::string s = WideToUtf8(b);
+    SysFreeString(b);
+    return s;
+}
+
+std::string NormalizePathLower(std::string p) {
+    std::replace(p.begin(), p.end(), '/', '\\');
+    std::transform(p.begin(), p.end(), p.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return p;
+}
+
+std::string FileNameLower(const std::string& p) {
+    std::string n = NormalizePathLower(p);
+    size_t pos = n.find_last_of('\\');
+    return (pos == std::string::npos) ? n : n.substr(pos + 1);
+}
+
+std::string Hex64(uint64_t v) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+bool ReadU64(const ReadMemFn& readMem, uint64_t addr, uint64_t& out) {
+    std::vector<uint8_t> buf;
+    if (!readMem(addr, 8, buf) || buf.size() != 8) return false;
+    std::memcpy(&out, buf.data(), 8);
+    return true;
+}
+
+uint64_t* GetX64RegByUnwindIndex(X64Regs& regs, uint8_t idx) {
+    switch (idx) {
+    case 0: return &regs.rax;
+    case 1: return &regs.rcx;
+    case 2: return &regs.rdx;
+    case 3: return &regs.rbx;
+    case 4: return &regs.rsp;
+    case 5: return &regs.rbp;
+    case 6: return &regs.rsi;
+    case 7: return &regs.rdi;
+    case 8: return &regs.r8;
+    case 9: return &regs.r9;
+    case 10: return &regs.r10;
+    case 11: return &regs.r11;
+    case 12: return &regs.r12;
+    case 13: return &regs.r13;
+    case 14: return &regs.r14;
+    case 15: return &regs.r15;
+    default: return nullptr;
+    }
+}
+
+using PFN_DllGetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
+
+} // namespace
+
+SymbolManager::LoadedModule::~LoadedModule() {
+    if (globalScope) globalScope->Release();
+    if (diaSession) diaSession->Release();
+    if (diaSource) diaSource->Release();
+}
+
+SymbolManager::SymbolManager() = default;
+
+SymbolManager::~SymbolManager() {
+    Clear();
+    if (m_msdiaModule) {
+        FreeLibrary(m_msdiaModule);
+        m_msdiaModule = nullptr;
+    }
+    if (m_comInitialized) {
+        CoUninitialize();
+    }
+}
+
+bool SymbolManager::Init(std::string& outErr) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (SUCCEEDED(hr)) {
+        m_comInitialized = true;
+    }
+
+    // Load msdia140.dll from the directory containing dbg_adapter.exe first (zero registration needed)
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
+    std::filesystem::path localDia = exeDir / L"msdia140.dll";
+
+    m_msdiaModule = LoadLibraryW(localDia.c_str());
+    if (!m_msdiaModule) {
+        m_msdiaModule = LoadLibraryW(L"msdia140.dll");
+    }
+    if (!m_msdiaModule) {
+        outErr = "Failed to load msdia140.dll next to dbg_adapter.exe or on PATH";
+        return false;
+    }
+    return true;
+}
+
+void SymbolManager::SetSymbolSearchPaths(const std::vector<std::string>& paths) {
+    m_symbolPaths = paths;
+}
+
+bool SymbolManager::CreateDiaDataSource(IDiaDataSource** outSource) {
+    *outSource = nullptr;
+    if (!m_msdiaModule) return false;
+    auto getClassObj = reinterpret_cast<PFN_DllGetClassObject>(GetProcAddress(m_msdiaModule, "DllGetClassObject"));
+    if (!getClassObj) return false;
+
+    ComPtr<IClassFactory> factory;
+    HRESULT hr = getClassObj(CLSID_DiaSource, IID_IClassFactory, reinterpret_cast<void**>(factory.Put()));
+    if (FAILED(hr) || !factory) return false;
+
+    hr = factory->CreateInstance(nullptr, IID_IDiaDataSource, reinterpret_cast<void**>(outSource));
+    return SUCCEEDED(hr) && *outSource != nullptr;
+}
+
+std::string SymbolManager::FindPdbFile(const ModuleInfo& mod) const {
+    namespace fs = std::filesystem;
+
+    // 1. Direct path embedded in PE CodeView record (works seamlessly on local Windows / matching paths)
+    if (!mod.pdbPath.empty() && fs::exists(mod.pdbPath)) {
+        return mod.pdbPath;
+    }
+
+    // Extract PDB filename from CodeView path or derive from DLL name
+    std::string pdbFileName;
+    if (!mod.pdbPath.empty()) {
+        pdbFileName = fs::path(mod.pdbPath).filename().string();
+    } else if (!mod.dllName.empty()) {
+        pdbFileName = fs::path(mod.dllName).replace_extension(".pdb").filename().string();
+    }
+    if (pdbFileName.empty()) return {};
+
+    // 2. Search configured symbol directories (essential for Wine Linux / Android ARM64EC where remote path differs)
+    for (const auto& dir : m_symbolPaths) {
+        fs::path candidate = fs::path(dir) / pdbFileName;
+        if (fs::exists(candidate)) {
+            return candidate.string();
+        }
+    }
+
+    return {};
+}
+
+void SymbolManager::LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem) {
+    if (mod.pdataLoaded || !readMem) return;
+    mod.pdataLoaded = true;
+
+    std::vector<uint8_t> hdrBuf;
+    if (!readMem(mod.info.baseAddress, 4096, hdrBuf) || hdrBuf.size() < sizeof(IMAGE_DOS_HEADER)) {
+        return;
+    }
+
+    IMAGE_DOS_HEADER dos{};
+    std::memcpy(&dos, hdrBuf.data(), sizeof(dos));
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE) return;
+
+    size_t ntOff = static_cast<size_t>(dos.e_lfanew);
+    if (ntOff + sizeof(IMAGE_NT_HEADERS64) > hdrBuf.size()) return;
+
+    IMAGE_NT_HEADERS64 nt{};
+    std::memcpy(&nt, hdrBuf.data() + ntOff, sizeof(nt));
+    if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return;
+    }
+
+    if (nt.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) return;
+    const auto& excDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    if (excDir.VirtualAddress == 0 || excDir.Size < sizeof(RuntimeFuncEntry) || excDir.Size > 8u * 1024u * 1024u) {
+        return;
+    }
+
+    std::vector<uint8_t> pdataBuf;
+    if (!readMem(mod.info.baseAddress + excDir.VirtualAddress, excDir.Size, pdataBuf)) {
+        return;
+    }
+
+    size_t count = pdataBuf.size() / sizeof(RuntimeFuncEntry);
+    mod.pdata.resize(count);
+    std::memcpy(mod.pdata.data(), pdataBuf.data(), count * sizeof(RuntimeFuncEntry));
+}
+
+bool SymbolManager::OnModuleLoad(const ModuleInfo& modInfo, const ReadMemFn& readMem) {
+    auto mod = std::make_unique<LoadedModule>();
+    mod->info = modInfo;
+
+    // Only load PDBs for target DLLs (or if explicitly found in symbolPaths) to keep startup instant
+    bool loadedPdb = false;
+    if (modInfo.isTarget) {
+        std::string pdbFile = FindPdbFile(modInfo);
+        if (!pdbFile.empty()) {
+            IDiaDataSource* src = nullptr;
+            if (CreateDiaDataSource(&src)) {
+                std::wstring wPdb = Utf8ToWide(pdbFile);
+                HRESULT hr = src->loadDataFromPdb(wPdb.c_str());
+                if (SUCCEEDED(hr)) {
+                    IDiaSession* sess = nullptr;
+                    if (SUCCEEDED(src->openSession(&sess)) && sess) {
+                        sess->put_loadAddress(modInfo.baseAddress);
+                        IDiaSymbol* global = nullptr;
+                        if (SUCCEEDED(sess->get_globalScope(&global)) && global) {
+                            mod->diaSource = src;
+                            mod->diaSession = sess;
+                            mod->globalScope = global;
+                            loadedPdb = true;
+                        } else {
+                            sess->Release();
+                            src->Release();
+                        }
+                    } else {
+                        src->Release();
+                    }
+                } else {
+                    src->Release();
+                }
+            }
+        }
+        LoadModulePdata(*mod, readMem);
+    }
+
+    m_modules[ModuleKey{modInfo.pid, modInfo.baseAddress}] = std::move(mod);
+    return loadedPdb;
+}
+
+void SymbolManager::OnModuleUnload(uint32_t pid, uint64_t baseAddress) {
+    m_modules.erase(ModuleKey{pid, baseAddress});
+}
+
+void SymbolManager::Clear() {
+    m_modules.clear();
+    m_expandables.clear();
+}
+
+SymbolManager::LoadedModule* SymbolManager::FindModuleForVA(uint32_t pid, uint64_t va) {
+    for (auto& [key, mod] : m_modules) {
+        if ((pid == 0 || key.pid == pid) && va >= key.baseAddress && va < key.baseAddress + mod->info.imageSize) {
+            return mod.get();
+        }
+    }
+    return nullptr;
+}
+
+bool SymbolManager::ResolveSourceLine(const std::string& filePath, uint32_t line,
+                                      uint32_t& outPid, uint64_t& outVA, uint32_t& outActualLine) {
+    std::string wantFull = NormalizePathLower(filePath);
+    std::string wantName = FileNameLower(filePath);
+
+    for (auto& [key, mod] : m_modules) {
+        if (!mod->diaSession || !mod->globalScope) continue;
+
+        ComPtr<IDiaEnumSourceFiles> enumFiles;
+        if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) {
+            continue;
+        }
+
+        ComPtr<IDiaSourceFile> srcFile;
+        ULONG fetched = 0;
+        while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
+            BSTR bName = nullptr;
+            if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
+                std::string candidate = NormalizePathLower(BstrToUtf8(bName));
+                bool matches = (candidate == wantFull) || (FileNameLower(candidate) == wantName);
+                if (matches) {
+                    ComPtr<IDiaEnumSymbols> compilands;
+                    if (SUCCEEDED(srcFile->get_compilands(compilands.Put())) && compilands) {
+                        ComPtr<IDiaSymbol> comp;
+                        ULONG cf = 0;
+                        while (SUCCEEDED(compilands->Next(1, comp.Put(), &cf)) && cf == 1) {
+                            // Try requested line first; if DIA snaps backward (blank/comment line),
+                            // scan forward up to 15 lines so breakpoints snap forward like native VS.
+                            uint64_t fallbackVA = 0;
+                            uint32_t fallbackLine = 0;
+                            for (uint32_t probe = line; probe <= line + 15; ++probe) {
+                                ComPtr<IDiaEnumLineNumbers> lines;
+                                if (SUCCEEDED(mod->diaSession->findLinesByLinenum(
+                                        comp.Get(), srcFile.Get(), probe, 0, lines.Put())) &&
+                                    lines) {
+                                    ComPtr<IDiaLineNumber> ln;
+                                    ULONG lf = 0;
+                                    if (SUCCEEDED(lines->Next(1, ln.Put(), &lf)) && lf == 1) {
+                                        ULONGLONG va = 0;
+                                        DWORD actualLine = probe;
+                                        if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
+                                            ln->get_lineNumber(&actualLine);
+                                            if (actualLine >= line) {
+                                                outPid = key.pid;
+                                                outVA = va;
+                                                outActualLine = actualLine;
+                                                return true;
+                                            }
+                                            if (fallbackVA == 0) {
+                                                fallbackVA = va;
+                                                fallbackLine = actualLine;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (fallbackVA != 0) {
+                                outPid = key.pid;
+                                outVA = fallbackVA;
+                                outActualLine = fallbackLine;
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool SymbolManager::ResolveFunction(const std::string& funcName, uint32_t& outPid, uint64_t& outVA) {
+    std::wstring wName = Utf8ToWide(funcName);
+    for (auto& [key, mod] : m_modules) {
+        if (!mod->globalScope) continue;
+
+        // Try exact or undecorated match on SymTagFunction
+        ComPtr<IDiaEnumSymbols> syms;
+        if (SUCCEEDED(mod->globalScope->findChildren(
+                SymTagFunction, wName.c_str(), nsfCaseInsensitive | nsfUndecoratedName, syms.Put())) &&
+            syms) {
+            ComPtr<IDiaSymbol> sym;
+            ULONG fetched = 0;
+            if (SUCCEEDED(syms->Next(1, sym.Put(), &fetched)) && fetched == 1) {
+                ULONGLONG va = 0;
+                if (SUCCEEDED(sym->get_virtualAddress(&va)) && va != 0) {
+                    outPid = key.pid;
+                    outVA = va;
+                    return true;
+                }
+            }
+        }
+
+        // Substring fallback (e.g. "DrawInstanced" matching "FakeCommandListImpl::DrawInstanced")
+        ComPtr<IDiaEnumSymbols> allFuncs;
+        if (SUCCEEDED(mod->globalScope->findChildren(SymTagFunction, nullptr, nsNone, allFuncs.Put())) && allFuncs) {
+            ComPtr<IDiaSymbol> sym;
+            ULONG fetched = 0;
+            std::string lowerNeedle = funcName;
+            std::transform(lowerNeedle.begin(), lowerNeedle.end(), lowerNeedle.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            while (SUCCEEDED(allFuncs->Next(1, sym.Put(), &fetched)) && fetched == 1) {
+                BSTR bName = nullptr;
+                if (SUCCEEDED(sym->get_name(&bName)) && bName) {
+                    std::string sName = BstrToUtf8(bName);
+                    std::string lowerName = sName;
+                    std::transform(lowerName.begin(), lowerName.end(), lowerName.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (lowerName == lowerNeedle ||
+                        (lowerName.size() > lowerNeedle.size() + 2 &&
+                         lowerName.ends_with("::" + lowerNeedle))) {
+                        ULONGLONG va = 0;
+                        if (SUCCEEDED(sym->get_virtualAddress(&va)) && va != 0) {
+                            outPid = key.pid;
+                            outVA = va;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool SymbolManager::ResolveEntryPoint(uint32_t pid, const ReadMemFn& readMem, uint64_t& outVA, bool& outIsTargetExe) {
+    outVA = 0;
+    outIsTargetExe = false;
+
+    LoadedModule* exeMod = nullptr;
+    for (auto& [key, mod] : m_modules) {
+        if (pid != 0 && key.pid != pid) continue;
+        std::string lower = NormalizePathLower(mod->info.dllName);
+        if (lower.ends_with(".exe")) {
+            exeMod = mod.get();
+            break;
+        }
+    }
+    if (!exeMod) return false;
+
+    outIsTargetExe = (exeMod->info.isTarget != 0);
+
+    // 1. Prefer user entry function (main/wmain/WinMain/wWinMain) from PDB so VS lands directly in user source
+    if (exeMod->globalScope) {
+        static const wchar_t* kEntryNames[] = {L"main", L"wmain", L"WinMain", L"wWinMain"};
+        for (const wchar_t* name : kEntryNames) {
+            ComPtr<IDiaEnumSymbols> syms;
+            if (SUCCEEDED(exeMod->globalScope->findChildren(
+                    SymTagFunction, name, nsfCaseSensitive | nsfUndecoratedName, syms.Put())) &&
+                syms) {
+                ComPtr<IDiaSymbol> sym;
+                ULONG fetched = 0;
+                if (SUCCEEDED(syms->Next(1, sym.Put(), &fetched)) && fetched == 1) {
+                    ULONGLONG va = 0;
+                    if (SUCCEEDED(sym->get_virtualAddress(&va)) && va != 0) {
+                        outVA = va;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to PE AddressOfEntryPoint (CRT startup) when no PDB is loaded for the EXE
+    if (readMem) {
+        std::vector<uint8_t> hdrBuf;
+        if (readMem(exeMod->info.baseAddress, 4096, hdrBuf) && hdrBuf.size() >= sizeof(IMAGE_DOS_HEADER)) {
+            IMAGE_DOS_HEADER dos{};
+            std::memcpy(&dos, hdrBuf.data(), sizeof(dos));
+            size_t ntOff = static_cast<size_t>(dos.e_lfanew);
+            if (dos.e_magic == IMAGE_DOS_SIGNATURE && ntOff + sizeof(IMAGE_NT_HEADERS64) <= hdrBuf.size()) {
+                IMAGE_NT_HEADERS64 nt{};
+                std::memcpy(&nt, hdrBuf.data() + ntOff, sizeof(nt));
+                if (nt.Signature == IMAGE_NT_SIGNATURE && nt.OptionalHeader.AddressOfEntryPoint != 0) {
+                    outVA = exeMod->info.baseAddress + nt.OptionalHeader.AddressOfEntryPoint;
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+SourceLocation SymbolManager::ResolveAddress(uint32_t pid, uint64_t va) {
+    SourceLocation loc{};
+    loc.address = va;
+
+    LoadedModule* mod = FindModuleForVA(pid, va);
+    if (!mod) {
+        loc.functionName = Hex64(va);
+        return loc;
+    }
+
+    loc.moduleName = mod->info.dllName;
+    if (!mod->diaSession) {
+        loc.functionName = mod->info.dllName + "+" + Hex64(va - mod->info.baseAddress);
+        return loc;
+    }
+
+    if (auto cit = mod->addrLocCache.find(va); cit != mod->addrLocCache.end()) {
+        return cit->second;
+    }
+
+    ComPtr<IDiaSymbol> funcSym;
+    if (SUCCEEDED(mod->diaSession->findSymbolByVA(va, SymTagFunction, funcSym.Put())) && funcSym) {
+        BSTR bName = nullptr;
+        if (SUCCEEDED(funcSym->get_name(&bName)) && bName) {
+            loc.functionName = BstrToUtf8(bName);
+        }
+        ULONGLONG fStart = 0;
+        ULONGLONG fLen = 0;
+        if (SUCCEEDED(funcSym->get_virtualAddress(&fStart))) loc.funcStartVA = fStart;
+        if (SUCCEEDED(funcSym->get_length(&fLen))) loc.funcLength = fLen;
+    } else {
+        loc.functionName = mod->info.dllName + "+" + Hex64(va - mod->info.baseAddress);
+    }
+
+    ComPtr<IDiaEnumLineNumbers> lines;
+    if (SUCCEEDED(mod->diaSession->findLinesByVA(va, 1, lines.Put())) && lines) {
+        ComPtr<IDiaLineNumber> ln;
+        ULONG fetched = 0;
+        if (SUCCEEDED(lines->Next(1, ln.Put(), &fetched)) && fetched == 1) {
+            DWORD lineNum = 0;
+            ln->get_lineNumber(&lineNum);
+            loc.line = lineNum;
+            ComPtr<IDiaSourceFile> srcFile;
+            if (SUCCEEDED(ln->get_sourceFile(srcFile.Put())) && srcFile) {
+                BSTR bFile = nullptr;
+                if (SUCCEEDED(srcFile->get_fileName(&bFile)) && bFile) {
+                    loc.sourceFile = BstrToUtf8(bFile);
+                    loc.valid = (loc.line > 0 && !loc.sourceFile.empty());
+                }
+            }
+        }
+    }
+
+    mod->addrLocCache[va] = loc;
+    return loc;
+}
+
+bool SymbolManager::GetLineRangeForAddress(uint32_t pid, uint64_t va, uint64_t& outStartVA, uint64_t& outEndVA,
+                                           std::string& outFile, uint32_t& outLine) {
+    LoadedModule* mod = FindModuleForVA(pid, va);
+    if (!mod || !mod->diaSession) return false;
+
+    ComPtr<IDiaEnumLineNumbers> lines;
+    if (FAILED(mod->diaSession->findLinesByVA(va, 1, lines.Put())) || !lines) return false;
+
+    ComPtr<IDiaLineNumber> ln;
+    ULONG fetched = 0;
+    if (FAILED(lines->Next(1, ln.Put(), &fetched)) || fetched != 1) return false;
+
+    ULONGLONG startVA = 0;
+    DWORD len = 0;
+    DWORD lineNum = 0;
+    ln->get_virtualAddress(&startVA);
+    ln->get_length(&len);
+    ln->get_lineNumber(&lineNum);
+
+    ComPtr<IDiaSourceFile> srcFile;
+    if (SUCCEEDED(ln->get_sourceFile(srcFile.Put())) && srcFile) {
+        BSTR bFile = nullptr;
+        if (SUCCEEDED(srcFile->get_fileName(&bFile)) && bFile) {
+            outFile = BstrToUtf8(bFile);
+        }
+    }
+
+    outStartVA = startVA;
+    outEndVA = startVA + (len > 0 ? len : 1);
+    outLine = lineNum;
+    return !outFile.empty() && outLine > 0;
+}
+
+bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem) {
+    LoadedModule* mod = FindModuleForVA(pid, ioRegs.rip);
+    if (!mod) return false;
+
+    if (!mod->pdataLoaded) {
+        LoadModulePdata(*mod, readMem);
+    }
+
+    uint32_t rva = static_cast<uint32_t>(ioRegs.rip - mod->info.baseAddress);
+
+    // Binary search .pdata for RUNTIME_FUNCTION covering rva
+    const RuntimeFuncEntry* rf = nullptr;
+    if (!mod->pdata.empty()) {
+        auto it = std::upper_bound(
+            mod->pdata.begin(), mod->pdata.end(), rva,
+            [](uint32_t val, const RuntimeFuncEntry& e) { return val < e.beginRva; });
+        if (it != mod->pdata.begin()) {
+            --it;
+            if (rva >= it->beginRva && rva < it->endRva) {
+                rf = &(*it);
+            }
+        }
+    }
+
+    // Leaf function (no .pdata entry): return address sits directly at [RSP]
+    if (!rf) {
+        uint64_t retAddr = 0;
+        if (!ReadU64(readMem, ioRegs.rsp, retAddr) || retAddr == 0) return false;
+        ioRegs.rip = retAddr;
+        ioRegs.rsp += 8;
+        return true;
+    }
+
+    uint32_t curBeginRva = rf->beginRva;
+    uint32_t curUnwindRva = rf->unwindDataRva;
+    bool inChained = false;
+    bool machineFrameHandled = false;
+
+    for (int chainDepth = 0; chainDepth < 8; ++chainDepth) {
+        std::vector<uint8_t> uBuf;
+        auto cacheIt = mod->unwindInfoCache.find(curUnwindRva);
+        if (cacheIt != mod->unwindInfoCache.end()) {
+            uBuf = cacheIt->second;
+        } else {
+            uint64_t unwindVA = mod->info.baseAddress + curUnwindRva;
+            std::vector<uint8_t> uHdr;
+            if (!readMem(unwindVA, 4, uHdr) || uHdr.size() < 4) return false;
+
+            uint8_t hdrFlags = (uHdr[0] >> 3) & 0x1F;
+            uint8_t hdrCount = uHdr[2];
+            size_t hdrAligned = (static_cast<size_t>(hdrCount) + 1) & ~size_t(1);
+            size_t totalBytes = 4 + hdrAligned * 2 + ((hdrFlags & 0x04) ? sizeof(RuntimeFuncEntry) : 0);
+
+            if (!readMem(unwindVA, static_cast<uint32_t>(totalBytes), uBuf) || uBuf.size() < 4 + hdrCount * 2) {
+                return false;
+            }
+            mod->unwindInfoCache[curUnwindRva] = uBuf;
+        }
+
+        uint8_t flags = (uBuf[0] >> 3) & 0x1F;
+        uint8_t prologSize = uBuf[1];
+        uint8_t countOfCodes = uBuf[2];
+        uint8_t frameReg = uBuf[3] & 0x0F;
+        uint8_t frameOff = (uBuf[3] >> 4) & 0x0F;
+        size_t alignedCodes = (static_cast<size_t>(countOfCodes) + 1) & ~size_t(1);
+
+        uint32_t prologOffset = inChained ? prologSize : (rva - curBeginRva);
+        bool usedFrameReg = false;
+        uint64_t fpEstablishRsp = ioRegs.rsp;
+
+        // If a frame register is active and we are past its establishment, establish the baseline RSP
+        if (frameReg != 0) {
+            for (size_t i = 0; i < countOfCodes; ) {
+                uint8_t codeOff = uBuf[4 + i * 2];
+                uint8_t opAndInfo = uBuf[4 + i * 2 + 1];
+                uint8_t op = opAndInfo & 0x0F;
+                uint8_t info = (opAndInfo >> 4) & 0x0F;
+                if (op == 3 /* UWOP_SET_FPREG */ && prologOffset >= codeOff) {
+                    if (uint64_t* fpPtr = GetX64RegByUnwindIndex(ioRegs, frameReg)) {
+                        fpEstablishRsp = *fpPtr - static_cast<uint64_t>(frameOff) * 16;
+                        ioRegs.rsp = fpEstablishRsp;
+                        usedFrameReg = true;
+                    }
+                    break;
+                }
+                if (op == 1) i += (info == 0 ? 2 : 3);
+                else if (op == 4 || op == 8) i += 2;
+                else if (op == 5 || op == 9) i += 3;
+                else i += 1;
+            }
+        }
+
+        uint64_t saveBaseRsp = usedFrameReg ? fpEstablishRsp : ioRegs.rsp;
+
+        for (size_t i = 0; i < countOfCodes; ) {
+            uint8_t codeOff = uBuf[4 + i * 2];
+            uint8_t opAndInfo = uBuf[4 + i * 2 + 1];
+            uint8_t op = opAndInfo & 0x0F;
+            uint8_t info = (opAndInfo >> 4) & 0x0F;
+
+            size_t slots = 1;
+            if (op == 1) slots = (info == 0 ? 2 : 3);
+            else if (op == 4 || op == 8) slots = 2;
+            else if (op == 5 || op == 9) slots = 3;
+
+            if (prologOffset >= codeOff) {
+                switch (op) {
+                case 0: { // UWOP_PUSH_NONVOL
+                    uint64_t val = 0;
+                    if (ReadU64(readMem, ioRegs.rsp, val)) {
+                        if (uint64_t* rp = GetX64RegByUnwindIndex(ioRegs, info)) {
+                            *rp = val;
+                        }
+                    }
+                    ioRegs.rsp += 8;
+                    break;
+                }
+                case 1: { // UWOP_ALLOC_LARGE
+                    uint64_t allocSize = 0;
+                    if (info == 0 && i + 1 < countOfCodes) {
+                        uint16_t s = 0;
+                        std::memcpy(&s, uBuf.data() + 4 + (i + 1) * 2, 2);
+                        allocSize = static_cast<uint64_t>(s) * 8;
+                    } else if (info == 1 && i + 2 < countOfCodes) {
+                        uint32_t s = 0;
+                        std::memcpy(&s, uBuf.data() + 4 + (i + 1) * 2, 4);
+                        allocSize = s;
+                    }
+                    ioRegs.rsp += allocSize;
+                    break;
+                }
+                case 2: { // UWOP_ALLOC_SMALL
+                    ioRegs.rsp += static_cast<uint64_t>(info) * 8 + 8;
+                    break;
+                }
+                case 3: { // UWOP_SET_FPREG
+                    if (uint64_t* fpPtr = GetX64RegByUnwindIndex(ioRegs, frameReg)) {
+                        ioRegs.rsp = *fpPtr - static_cast<uint64_t>(frameOff) * 16;
+                    }
+                    break;
+                }
+                case 4: { // UWOP_SAVE_NONVOL
+                    if (i + 1 < countOfCodes) {
+                        uint16_t off = 0;
+                        std::memcpy(&off, uBuf.data() + 4 + (i + 1) * 2, 2);
+                        uint64_t val = 0;
+                        if (ReadU64(readMem, saveBaseRsp + static_cast<uint64_t>(off) * 8, val)) {
+                            if (uint64_t* rp = GetX64RegByUnwindIndex(ioRegs, info)) {
+                                *rp = val;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case 5: { // UWOP_SAVE_NONVOL_FAR
+                    if (i + 2 < countOfCodes) {
+                        uint32_t off = 0;
+                        std::memcpy(&off, uBuf.data() + 4 + (i + 1) * 2, 4);
+                        uint64_t val = 0;
+                        if (ReadU64(readMem, saveBaseRsp + off, val)) {
+                            if (uint64_t* rp = GetX64RegByUnwindIndex(ioRegs, info)) {
+                                *rp = val;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case 10: { // UWOP_PUSH_MACHFRAME
+                    uint64_t base = ioRegs.rsp + (info ? 8 : 0);
+                    uint64_t newRip = 0, newRsp = 0;
+                    if (ReadU64(readMem, base, newRip) && ReadU64(readMem, base + 24, newRsp)) {
+                        ioRegs.rip = newRip;
+                        ioRegs.rsp = newRsp;
+                        machineFrameHandled = true;
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+            i += slots;
+        }
+
+        if ((flags & 0x04) != 0 && uBuf.size() >= 4 + alignedCodes * 2 + sizeof(RuntimeFuncEntry)) {
+            RuntimeFuncEntry chained{};
+            std::memcpy(&chained, uBuf.data() + 4 + alignedCodes * 2, sizeof(chained));
+            curBeginRva = chained.beginRva;
+            curUnwindRva = chained.unwindDataRva;
+            inChained = true;
+            continue;
+        }
+        break;
+    }
+
+    if (!machineFrameHandled) {
+        uint64_t retAddr = 0;
+        if (!ReadU64(readMem, ioRegs.rsp, retAddr) || retAddr == 0) return false;
+        ioRegs.rip = retAddr;
+        ioRegs.rsp += 8;
+    }
+    return ioRegs.rip != 0;
+}
+
+std::vector<UnwoundFrame> SymbolManager::UnwindStack(uint32_t pid, const X64Regs& topRegs, const ReadMemFn& readMem, int maxFrames) {
+    std::vector<UnwoundFrame> frames;
+    X64Regs cur = topRegs;
+
+    for (int i = 0; i < maxFrames; ++i) {
+        UnwoundFrame f{};
+        f.pid = pid;
+        f.rip = cur.rip;
+        f.rsp = cur.rsp;
+        f.rbp = cur.rbp;
+        f.regs = cur;
+        // For caller frames (i > 0), RIP points to the instruction AFTER `call`, so look up `rip - 1`
+        uint64_t lookupVA = (i == 0) ? cur.rip : (cur.rip > 0 ? cur.rip - 1 : 0);
+        f.loc = ResolveAddress(pid, lookupVA);
+        frames.push_back(std::move(f));
+
+        X64Regs next = cur;
+        if (!UnwindOneFrame(pid, next, readMem)) {
+            break;
+        }
+        if (next.rsp <= cur.rsp && next.rip == cur.rip) {
+            break;
+        }
+        cur = next;
+    }
+    return frames;
+}
+
+void SymbolManager::ResetVariableHandles() {
+    m_expandables.clear();
+    m_nextVarHandle = 1000;
+}
+
+uint32_t SymbolManager::RegisterExpandable(uint32_t pid, uint64_t moduleBase, uint32_t typeSymId, uint64_t addr, bool isPtrDeref) {
+    uint32_t h = m_nextVarHandle++;
+    m_expandables[h] = ExpandableVar{pid, moduleBase, typeSymId, addr, isPtrDeref};
+    return h;
+}
+
+bool SymbolManager::ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal) const {
+    switch (cvRegId) {
+    case CV_AMD64_RAX: case CV_AMD64_EAX: outVal = regs.rax; return true;
+    case CV_AMD64_RBX: case CV_AMD64_EBX: outVal = regs.rbx; return true;
+    case CV_AMD64_RCX: case CV_AMD64_ECX: outVal = regs.rcx; return true;
+    case CV_AMD64_RDX: case CV_AMD64_EDX: outVal = regs.rdx; return true;
+    case CV_AMD64_RSI: case CV_AMD64_ESI: outVal = regs.rsi; return true;
+    case CV_AMD64_RDI: case CV_AMD64_EDI: outVal = regs.rdi; return true;
+    case CV_AMD64_RBP: case CV_AMD64_EBP: outVal = regs.rbp; return true;
+    case CV_AMD64_RSP: case CV_AMD64_ESP: outVal = regs.rsp; return true;
+    case CV_AMD64_R8:  case CV_AMD64_R8D:  outVal = regs.r8; return true;
+    case CV_AMD64_R9:  case CV_AMD64_R9D:  outVal = regs.r9; return true;
+    case CV_AMD64_R10: case CV_AMD64_R10D: outVal = regs.r10; return true;
+    case CV_AMD64_R11: case CV_AMD64_R11D: outVal = regs.r11; return true;
+    case CV_AMD64_R12: case CV_AMD64_R12D: outVal = regs.r12; return true;
+    case CV_AMD64_R13: case CV_AMD64_R13D: outVal = regs.r13; return true;
+    case CV_AMD64_R14: case CV_AMD64_R14D: outVal = regs.r14; return true;
+    case CV_AMD64_R15: case CV_AMD64_R15D: outVal = regs.r15; return true;
+    case CV_AMD64_RIP: outVal = regs.rip; return true;
+    default: return false;
+    }
+}
+
+std::string SymbolManager::DescribeType(IDiaSymbol* typeSym) {
+    if (!typeSym) return "<unknown>";
+
+    DWORD tag = 0;
+    typeSym->get_symTag(&tag);
+    ULONGLONG len = 0;
+    typeSym->get_length(&len);
+
+    switch (tag) {
+    case SymTagBaseType: {
+        DWORD bt = 0;
+        typeSym->get_baseType(&bt);
+        switch (bt) {
+        case btVoid: return "void";
+        case btChar: return "char";
+        case btWChar: return "wchar_t";
+        case btBool: return "bool";
+        case btInt: case btLong:
+            if (len == 1) return "int8_t";
+            if (len == 2) return "int16_t";
+            if (len == 4) return "int32_t";
+            if (len == 8) return "int64_t";
+            return "int";
+        case btUInt: case btULong:
+            if (len == 1) return "uint8_t";
+            if (len == 2) return "uint16_t";
+            if (len == 4) return "uint32_t";
+            if (len == 8) return "uint64_t";
+            return "unsigned int";
+        case btFloat:
+            return (len == 4) ? "float" : "double";
+        default:
+            return "base(" + std::to_string(len) + ")";
+        }
+    }
+    case SymTagPointerType: {
+        ComPtr<IDiaSymbol> inner;
+        if (SUCCEEDED(typeSym->get_type(inner.Put())) && inner) {
+            BOOL isRef = FALSE;
+            typeSym->get_reference(&isRef);
+            return DescribeType(inner.Get()) + (isRef ? "&" : "*");
+        }
+        return "void*";
+    }
+    case SymTagUDT:
+    case SymTagEnum:
+    case SymTagTypedef: {
+        BSTR bName = nullptr;
+        if (SUCCEEDED(typeSym->get_name(&bName)) && bName) {
+            return BstrToUtf8(bName);
+        }
+        return (tag == SymTagEnum) ? "enum" : "struct";
+    }
+    case SymTagArrayType: {
+        ComPtr<IDiaSymbol> elem;
+        DWORD count = 0;
+        typeSym->get_count(&count);
+        if (SUCCEEDED(typeSym->get_type(elem.Put())) && elem) {
+            return DescribeType(elem.Get()) + "[" + std::to_string(count) + "]";
+        }
+        return "array[" + std::to_string(count) + "]";
+    }
+    default:
+        return "type";
+    }
+}
+
+VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::string& name, IDiaSymbol* typeSym,
+                                             uint64_t addr, bool hasAddr, uint64_t regVal, bool isEnregistered,
+                                             const ReadMemFn& readMem) {
+    VariableView v{};
+    v.name = name;
+    v.address = addr;
+    v.typeName = DescribeType(typeSym);
+
+    if (!typeSym) {
+        v.value = "<no type>";
+        return v;
+    }
+
+    DWORD tag = 0;
+    typeSym->get_symTag(&tag);
+    ULONGLONG len = 0;
+    typeSym->get_length(&len);
+
+    auto readBytes = [&](size_t sz, std::vector<uint8_t>& out) -> bool {
+        if (isEnregistered && sz <= 8) {
+            out.resize(sz);
+            std::memcpy(out.data(), &regVal, sz);
+            return true;
+        }
+        if (!hasAddr || addr == 0) return false;
+        return readMem(addr, static_cast<uint32_t>(sz), out) && out.size() == sz;
+    };
+
+    if (tag == SymTagBaseType) {
+        DWORD bt = 0;
+        typeSym->get_baseType(&bt);
+        std::vector<uint8_t> buf;
+        if (len == 0 || len > 8 || !readBytes(static_cast<size_t>(len), buf)) {
+            v.value = "<unreadable>";
+            return v;
+        }
+        if (bt == btBool) {
+            v.value = buf[0] ? "true" : "false";
+        } else if (bt == btChar) {
+            char c = static_cast<char>(buf[0]);
+            char tmp[32];
+            std::snprintf(tmp, sizeof(tmp), "%d ('%c')", static_cast<int>(c), (c >= 32 && c < 127) ? c : '.');
+            v.value = tmp;
+        } else if (bt == btFloat && len == 4) {
+            float f = 0;
+            std::memcpy(&f, buf.data(), 4);
+            char tmp[64];
+            std::snprintf(tmp, sizeof(tmp), "%.6g", f);
+            v.value = tmp;
+        } else if (bt == btFloat && len == 8) {
+            double d = 0;
+            std::memcpy(&d, buf.data(), 8);
+            char tmp[64];
+            std::snprintf(tmp, sizeof(tmp), "%.12g", d);
+            v.value = tmp;
+        } else if (bt == btInt || bt == btLong) {
+            int64_t val = 0;
+            if (len == 1) val = static_cast<int8_t>(buf[0]);
+            else if (len == 2) { int16_t x; std::memcpy(&x, buf.data(), 2); val = x; }
+            else if (len == 4) { int32_t x; std::memcpy(&x, buf.data(), 4); val = x; }
+            else { std::memcpy(&val, buf.data(), 8); }
+            v.value = std::to_string(val);
+        } else {
+            uint64_t val = 0;
+            std::memcpy(&val, buf.data(), static_cast<size_t>(len));
+            v.value = std::to_string(val) + " (" + Hex64(val) + ")";
+        }
+        return v;
+    }
+
+    if (tag == SymTagEnum) {
+        std::vector<uint8_t> buf;
+        if (len == 0 || len > 8 || !readBytes(static_cast<size_t>(len), buf)) {
+            v.value = "<unreadable>";
+            return v;
+        }
+        int64_t val = 0;
+        std::memcpy(&val, buf.data(), static_cast<size_t>(len));
+
+        // Look up enumerator name
+        std::string enumMatch;
+        ComPtr<IDiaEnumSymbols> children;
+        if (SUCCEEDED(typeSym->findChildren(SymTagData, nullptr, nsNone, children.Put())) && children) {
+            ComPtr<IDiaSymbol> child;
+            ULONG fetched = 0;
+            while (SUCCEEDED(children->Next(1, child.Put(), &fetched)) && fetched == 1) {
+                VARIANT var{};
+                VariantInit(&var);
+                if (SUCCEEDED(child->get_value(&var))) {
+                    int64_t ev = 0;
+                    bool ok = false;
+                    switch (var.vt) {
+                    case VT_I1: ev = var.cVal; ok = true; break;
+                    case VT_UI1: ev = var.bVal; ok = true; break;
+                    case VT_I2: ev = var.iVal; ok = true; break;
+                    case VT_UI2: ev = var.uiVal; ok = true; break;
+                    case VT_I4: ev = var.lVal; ok = true; break;
+                    case VT_UI4: ev = var.ulVal; ok = true; break;
+                    case VT_INT: ev = var.intVal; ok = true; break;
+                    case VT_UINT: ev = var.uintVal; ok = true; break;
+                    case VT_I8: ev = var.llVal; ok = true; break;
+                    case VT_UI8: ev = static_cast<int64_t>(var.ullVal); ok = true; break;
+                    default: break;
+                    }
+                    VariantClear(&var);
+                    if (ok && ev == val) {
+                        BSTR bn = nullptr;
+                        if (SUCCEEDED(child->get_name(&bn)) && bn) {
+                            enumMatch = BstrToUtf8(bn);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        v.value = enumMatch.empty() ? std::to_string(val) : (enumMatch + " (" + std::to_string(val) + ")");
+        return v;
+    }
+
+    if (tag == SymTagPointerType) {
+        std::vector<uint8_t> buf;
+        if (!readBytes(8, buf)) {
+            v.value = "<unreadable>";
+            return v;
+        }
+        uint64_t ptrVal = 0;
+        std::memcpy(&ptrVal, buf.data(), 8);
+        v.value = Hex64(ptrVal);
+
+        if (ptrVal != 0) {
+            ComPtr<IDiaSymbol> inner;
+            if (SUCCEEDED(typeSym->get_type(inner.Put())) && inner) {
+                DWORD innerTag = 0;
+                inner->get_symTag(&innerTag);
+                if (innerTag == SymTagBaseType) {
+                    DWORD bt = 0;
+                    inner->get_baseType(&bt);
+                    if (bt == btChar) {
+                        std::vector<uint8_t> strBuf;
+                        if (readMem(ptrVal, 128, strBuf) && !strBuf.empty()) {
+                            size_t slen = 0;
+                            while (slen < strBuf.size() && strBuf[slen] != 0) ++slen;
+                            std::string preview(reinterpret_cast<const char*>(strBuf.data()), slen);
+                            v.value += " \"" + preview + "\"";
+                        }
+                    }
+                }
+                if (innerTag == SymTagUDT || innerTag == SymTagPointerType || innerTag == SymTagBaseType) {
+                    DWORD innerSymId = 0;
+                    if (SUCCEEDED(inner->get_symIndexId(&innerSymId))) {
+                        v.variablesReference = RegisterExpandable(mod.info.pid, mod.info.baseAddress, innerSymId, ptrVal,
+                                                                  innerTag != SymTagUDT);
+                    }
+                }
+            }
+        }
+        return v;
+    }
+
+    if (tag == SymTagUDT || tag == SymTagArrayType) {
+        v.value = "{" + v.typeName + "} @ " + Hex64(addr);
+        DWORD symId = 0;
+        if (hasAddr && addr != 0 && SUCCEEDED(typeSym->get_symIndexId(&symId))) {
+            v.variablesReference = RegisterExpandable(mod.info.pid, mod.info.baseAddress, symId, addr, false);
+        }
+        return v;
+    }
+
+    v.value = Hex64(addr);
+    return v;
+}
+
+std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& frame, const ReadMemFn& readMem) {
+    std::vector<VariableView> vars;
+    LoadedModule* mod = FindModuleForVA(frame.pid, frame.rip);
+    if (!mod || !mod->diaSession) return vars;
+
+    ComPtr<IDiaSymbol> funcSym;
+    if (FAILED(mod->diaSession->findSymbolByVA(frame.rip, SymTagFunction, funcSym.Put())) || !funcSym) {
+        return vars;
+    }
+
+    std::unordered_map<std::string, bool> seenNames;
+
+    auto collectDataInScope = [&](IDiaSymbol* scope) {
+        ComPtr<IDiaEnumSymbols> children;
+        if (FAILED(scope->findChildren(SymTagData, nullptr, nsNone, children.Put())) || !children) return;
+
+        ComPtr<IDiaSymbol> sym;
+        ULONG fetched = 0;
+        while (SUCCEEDED(children->Next(1, sym.Put(), &fetched)) && fetched == 1) {
+            DWORD dataKind = 0;
+            sym->get_dataKind(&dataKind);
+            if (dataKind != DataIsLocal && dataKind != DataIsParam && dataKind != DataIsObjectPtr) {
+                continue;
+            }
+
+            BSTR bName = nullptr;
+            if (FAILED(sym->get_name(&bName)) || !bName) continue;
+            std::string vName = BstrToUtf8(bName);
+            if (seenNames[vName]) continue;
+            seenNames[vName] = true;
+
+            DWORD locType = 0;
+            sym->get_locationType(&locType);
+
+            uint64_t varAddr = 0;
+            bool hasAddr = false;
+            uint64_t regVal = 0;
+            bool isEnreg = false;
+
+            if (locType == LocIsRegRel) {
+                DWORD regId = 0;
+                LONG offset = 0;
+                sym->get_registerId(&regId);
+                sym->get_offset(&offset);
+                uint64_t baseReg = 0;
+                if (ResolveRegValue(regId, frame.regs, baseReg)) {
+                    varAddr = static_cast<uint64_t>(static_cast<int64_t>(baseReg) + offset);
+                    hasAddr = true;
+                }
+            } else if (locType == LocIsEnregistered) {
+                DWORD regId = 0;
+                sym->get_registerId(&regId);
+                if (ResolveRegValue(regId, frame.regs, regVal)) {
+                    isEnreg = true;
+                }
+            } else if (locType == LocIsStatic) {
+                ULONGLONG va = 0;
+                if (SUCCEEDED(sym->get_virtualAddress(&va))) {
+                    varAddr = va;
+                    hasAddr = true;
+                }
+            }
+
+            ComPtr<IDiaSymbol> typeSym;
+            sym->get_type(typeSym.Put());
+            vars.push_back(FormatTypedValue(*mod, vName, typeSym.Get(), varAddr, hasAddr, regVal, isEnreg, readMem));
+        }
+    };
+
+    collectDataInScope(funcSym.Get());
+
+    // Also inspect lexical sub-blocks containing frame.rip
+    std::function<void(IDiaSymbol*)> walkBlocks = [&](IDiaSymbol* parent) {
+        ComPtr<IDiaEnumSymbols> blocks;
+        if (FAILED(parent->findChildren(SymTagBlock, nullptr, nsNone, blocks.Put())) || !blocks) return;
+        ComPtr<IDiaSymbol> blk;
+        ULONG fetched = 0;
+        while (SUCCEEDED(blocks->Next(1, blk.Put(), &fetched)) && fetched == 1) {
+            ULONGLONG bStart = 0, bLen = 0;
+            blk->get_virtualAddress(&bStart);
+            blk->get_length(&bLen);
+            if (frame.rip >= bStart && frame.rip < bStart + bLen) {
+                collectDataInScope(blk.Get());
+                walkBlocks(blk.Get());
+            }
+        }
+    };
+    walkBlocks(funcSym.Get());
+
+    return vars;
+}
+
+std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, const ReadMemFn& readMem) {
+    std::vector<VariableView> out;
+    auto it = m_expandables.find(handle);
+    if (it == m_expandables.end()) return out;
+
+    const ExpandableVar exp = it->second;
+    auto modIt = m_modules.find(ModuleKey{exp.pid, exp.moduleBase});
+    if (modIt == m_modules.end() || !modIt->second->diaSession) return out;
+    LoadedModule& mod = *modIt->second;
+
+    ComPtr<IDiaSymbol> typeSym;
+    if (FAILED(mod.diaSession->symbolById(exp.typeSymIndexId, typeSym.Put())) || !typeSym) return out;
+
+    DWORD tag = 0;
+    typeSym->get_symTag(&tag);
+
+    if (exp.isPointerDeref) {
+        out.push_back(FormatTypedValue(mod, "*", typeSym.Get(), exp.address, true, 0, false, readMem));
+        return out;
+    }
+
+    if (tag == SymTagArrayType) {
+        DWORD count = 0;
+        typeSym->get_count(&count);
+        ComPtr<IDiaSymbol> elemType;
+        if (FAILED(typeSym->get_type(elemType.Put())) || !elemType) return out;
+        ULONGLONG elemSize = 0;
+        elemType->get_length(&elemSize);
+        if (elemSize == 0) return out;
+
+        uint32_t limit = std::min<uint32_t>(count, 64);
+        for (uint32_t i = 0; i < limit; ++i) {
+            out.push_back(FormatTypedValue(mod, "[" + std::to_string(i) + "]", elemType.Get(),
+                                           exp.address + i * elemSize, true, 0, false, readMem));
+        }
+        return out;
+    }
+
+    if (tag == SymTagUDT) {
+        // Base classes
+        ComPtr<IDiaEnumSymbols> bases;
+        if (SUCCEEDED(typeSym->findChildren(SymTagBaseClass, nullptr, nsNone, bases.Put())) && bases) {
+            ComPtr<IDiaSymbol> baseSym;
+            ULONG fetched = 0;
+            while (SUCCEEDED(bases->Next(1, baseSym.Put(), &fetched)) && fetched == 1) {
+                LONG off = 0;
+                baseSym->get_offset(&off);
+                ComPtr<IDiaSymbol> baseType;
+                if (SUCCEEDED(baseSym->get_type(baseType.Put())) && baseType) {
+                    std::string bName = "[" + DescribeType(baseType.Get()) + "]";
+                    out.push_back(FormatTypedValue(mod, bName, baseType.Get(),
+                                                   exp.address + static_cast<uint64_t>(off), true, 0, false, readMem));
+                }
+            }
+        }
+
+        // Data members
+        ComPtr<IDiaEnumSymbols> members;
+        if (SUCCEEDED(typeSym->findChildren(SymTagData, nullptr, nsNone, members.Put())) && members) {
+            ComPtr<IDiaSymbol> mem;
+            ULONG fetched = 0;
+            while (SUCCEEDED(members->Next(1, mem.Put(), &fetched)) && fetched == 1) {
+                DWORD dataKind = 0;
+                mem->get_dataKind(&dataKind);
+                if (dataKind != DataIsMember) continue;
+
+                DWORD locType = 0;
+                mem->get_locationType(&locType);
+                if (locType != LocIsThisRel) continue;
+
+                LONG off = 0;
+                mem->get_offset(&off);
+                BSTR bName = nullptr;
+                std::string mName = (SUCCEEDED(mem->get_name(&bName)) && bName) ? BstrToUtf8(bName) : "<member>";
+
+                ComPtr<IDiaSymbol> memType;
+                mem->get_type(memType.Put());
+                out.push_back(FormatTypedValue(mod, mName, memType.Get(),
+                                               exp.address + static_cast<uint64_t>(off), true, 0, false, readMem));
+            }
+        }
+    }
+
+    return out;
+}
+
+bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::string& expr,
+                                       const ReadMemFn& readMem, VariableView& outVar,
+                                       const std::vector<VariableView>* precomputedLocals) {
+    // Support chained path expressions like: `var`, `this->m_activePso.sampleCount`, `rec.vertexCount`, `pso->rtvFormats[0]`
+    std::string trimmed;
+    for (char c : expr) {
+        if (!std::isspace(static_cast<unsigned char>(c))) trimmed.push_back(c);
+    }
+    if (trimmed.empty()) return false;
+
+    // Split on '.', '->', '[', ']'
+    std::vector<std::string> tokens;
+    size_t i = 0;
+    while (i < trimmed.size()) {
+        if (trimmed[i] == '.') {
+            ++i;
+            continue;
+        }
+        if (i + 1 < trimmed.size() && trimmed[i] == '-' && trimmed[i + 1] == '>') {
+            i += 2;
+            continue;
+        }
+        if (trimmed[i] == '[') {
+            size_t close = trimmed.find(']', i + 1);
+            if (close == std::string::npos) return false;
+            tokens.push_back(trimmed.substr(i, close - i + 1));
+            i = close + 1;
+            continue;
+        }
+        size_t start = i;
+        while (i < trimmed.size() && trimmed[i] != '.' && trimmed[i] != '[' &&
+               !(i + 1 < trimmed.size() && trimmed[i] == '-' && trimmed[i + 1] == '>')) {
+            ++i;
+        }
+        if (i > start) {
+            tokens.push_back(trimmed.substr(start, i - start));
+        }
+    }
+    if (tokens.empty()) return false;
+
+    // Look up root token in frame locals (reusing precomputed locals when available!)
+    std::vector<VariableView> ownedLocals;
+    const std::vector<VariableView>& locals =
+        precomputedLocals ? *precomputedLocals : (ownedLocals = GetFrameLocals(frame, readMem));
+    VariableView cur{};
+    bool found = false;
+    size_t tokIdx = 0;
+
+    for (const auto& lv : locals) {
+        if (lv.name == tokens[0]) {
+            cur = lv;
+            found = true;
+            tokIdx = 1;
+            break;
+        }
+    }
+
+    // Implicit `this->member` lookup (very convenient in Visual Studio hovers inside C++ methods!)
+    if (!found) {
+        for (const auto& lv : locals) {
+            if (lv.name == "this" && lv.variablesReference != 0) {
+                auto thisFields = ExpandVariableHandle(lv.variablesReference, readMem);
+                for (const auto& f : thisFields) {
+                    if (f.name == tokens[0]) {
+                        cur = f;
+                        found = true;
+                        tokIdx = 1;
+                        break;
+                    }
+                }
+                if (found) break;
+            }
+        }
+    }
+    if (!found) return false;
+
+    while (tokIdx < tokens.size()) {
+        if (cur.variablesReference == 0) return false;
+        auto children = ExpandVariableHandle(cur.variablesReference, readMem);
+        // If pointer-to-primitive wrapped in "*", unwrap automatically if needed
+        if (children.size() == 1 && children[0].name == "*" && children[0].variablesReference != 0) {
+            children = ExpandVariableHandle(children[0].variablesReference, readMem);
+        }
+        bool matched = false;
+        for (const auto& ch : children) {
+            if (ch.name == tokens[tokIdx]) {
+                cur = ch;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) return false;
+        ++tokIdx;
+    }
+
+    outVar = cur;
+    return true;
+}
+
+} // namespace wdbg
