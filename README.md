@@ -48,11 +48,13 @@ msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release
 
 Output: `vsix\bin\Release\ValkyrieDbg.vsix` (installs into VS 2022 and VS 18).
 
-## Run the 28-Case Automated Test Suite (Windows + WSL2 Wine 9.0 + VSIX)
+## Run the 65-Case Automated Test Suite (Windows + WSL2 Wine 9.0 + VSIX)
 
 ```bat
 python tools\run_all_tests.py
 ```
+
+Covers launch/launcher/attach, deferred & `DllMain` breakpoints, `FreeLibrary`+`LoadLibrary` DLL reload, unfiltered `targetDlls=""`, full C++ type inspection (signed/unsigned/float/char/nullptr/double-pointer/references/unions/inheritance/nested structs/lexical blocks/enums/registers), hard stepping & unwinding (prolog `F10`, recursive `F10` Step Over, 8 KB `__chkstk` frames, leaf unwinding, multi-call single line, indirect function pointers, loops, 4-level `Shift+F11`), exceptions (Write/Read AV, Div-by-Zero, `__debugbreak()`, caught C++ `try/catch`, benign `SetThreadName`), 8-thread contention, cross-4 KB-page reads, 7 live **WSL2 Wine 9.0** integration tests, and VSIX binary parity.
 
 ## Remote Wine (WSL2 / Linux) & Android Usage
 

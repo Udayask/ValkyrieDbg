@@ -73,6 +73,8 @@ class DapClient:
                 if msg.get("event") == event_name:
                     return msg
                 self.events.append(msg)
+                if msg.get("event") == "terminated" and event_name not in ("terminated", "exited"):
+                    raise RuntimeError(f"Target terminated before expected event '{event_name}'")
         raise TimeoutError(f"Timed out waiting for event '{event_name}'")
 
     def close(self):

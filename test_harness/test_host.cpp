@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
     bool infinite = false;
     bool triggerCrash = false;
     bool triggerHang = false;
+    bool reloadDll = false;
+    uint32_t edgeMode = 0;
     int workerCount = 2;
 
     for (int i = 1; i < argc; ++i) {
@@ -79,6 +81,10 @@ int main(int argc, char** argv) {
             triggerCrash = true;
         } else if (std::strcmp(argv[i], "--hang") == 0) {
             triggerHang = true;
+        } else if (std::strcmp(argv[i], "--reload-dll") == 0) {
+            reloadDll = true;
+        } else if (std::strcmp(argv[i], "--edge") == 0 && i + 1 < argc) {
+            edgeMode = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--loops") == 0 && i + 1 < argc) {
             loops = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
@@ -135,6 +141,24 @@ int main(int argc, char** argv) {
         std::printf("[host] entering infinite GPU fence wait inside fake_d3d12.dll...\n");
         std::fflush(stdout);
         device->SimulateFenceWaitHang(999);
+    }
+
+    if (edgeMode != 0) {
+        uint32_t edgeOut = device->RunTypeAndFlowEdgeCases(edgeMode);
+        std::printf("[host] edge mode %u result=%u\n", edgeMode, edgeOut);
+        device->Release();
+        FreeLibrary(dll);
+        return 0;
+    }
+
+    if (reloadDll) {
+        // Test FreeLibrary + reload LoadLibrary cycle!
+        device->Release();
+        FreeLibrary(dll);
+        dll = LoadLibraryA("fake_d3d12.dll");
+        if (!dll) return 10;
+        createDevice = reinterpret_cast<PFN_FakeD3D12CreateDevice>(GetProcAddress(dll, "FakeD3D12CreateDevice"));
+        if (!createDevice || createDevice(1, &device) != 0 || !device) return 11;
     }
 
     std::vector<std::thread> workers;

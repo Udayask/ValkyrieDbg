@@ -10,9 +10,9 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.4) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos)
-- **Automated Regression Suite (`tools/run_all_tests.py`) — 28/28 passing in ~20 s**
-  - Measured Windows ↔ WSL2 Wine 9.0 steady-state latency: `next` **~2.5 ms**, `stackTrace` **~4.8 ms**, `locals` **~4.1 ms**.
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.5) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos)
+- **Automated Regression Suite (`tools/run_all_tests.py`) — 65/65 passing in ~49 s**
+  - Measured Windows ↔ WSL2 Wine 9.0 steady-state latency: `next` **~2.3 ms**, `stackTrace` **~0.7–4.8 ms**, `locals` **~4.1–4.6 ms**.
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Next milestone**
 
 ---
@@ -41,7 +41,7 @@ Outputs go to `build\bin\Debug\` and `build\bin\Release\` (`msdia140.dll` is cop
 Output: `vsix\bin\Release\ValkyrieDbg.vsix`.  
 *(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
 
-### Run Full 28-Case Automated Verification (Windows + WSL2 Wine 9.0 + VSIX Parity)
+### Run Full 65-Case Automated Verification (Windows + WSL2 Wine 9.0 + VSIX Parity)
 ```bat
 python C:\Learning\wine-dll-debugger\tools\run_all_tests.py
 ```
@@ -73,11 +73,11 @@ vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 
   LaunchDialog.xaml/.cs     # Flashy dark-glass Skunkworks WPF launch dialog
   Resources/                # SkunkworksLogo.png (256), SkunkworksLogo128.png (128), SkunkworksIcon16.png (16)
 test_harness/
-  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, nested structs/enums, multi-threaded draws, --crash AV, --hang fence spin)
-  test_host.cpp             # Dynamic LoadLibrary, 2-4 worker threads, benign SetThreadName SEH noise, --crash, --hang, --infinite
+  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, nested structs/enums/unions/inheritance/refs, recursion, 8 KB __chkstk frame, leaf func, cross-page struct, AV/Div0/__debugbreak/try-catch, --hang)
+  test_host.cpp             # Dynamic LoadLibrary, --reload-dll, --edge 1..7, 2-8 worker threads, benign SetThreadName SEH noise, --crash, --hang, --infinite
   test_launcher.cpp         # Spawns test_host.exe and exits immediately (simulates Steam/game launcher)
 tools/
-  run_all_tests.py          # Master 28-case Windows + WSL2 Wine 9.0 + VSIX test suite
+  run_all_tests.py          # Master 65-case Windows + WSL2 Wine 9.0 + VSIX test suite
   e2e_test.py / e2e_launcher_test.py / e2e_wine_test.py
 ```
 
@@ -96,13 +96,15 @@ tools/
    2. `proc->breakpoints.find(excAddr)` (active user/internal BP, with mid-rearm sibling guard)
    3. `!proc->sawInitialBreakpoint` → `Entry` / child `TargetDllLoaded` (MUST come *after* step 2 so during `DebugActiveProcess` attach, a worker thread hitting a bound DLL BP before `ntdll!DbgUiRemoteBreakin` isn't swallowed as `Entry`)
    4. `proc->recentlyRemovedBreakpoints` + restored byte check → silently rewind `RIP` and continue stale multi-thread breakpoint hits.
-6. **`StepRange` prolog safety (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Never detect a `CALL` solely via `ctx.Rsp < startRsp` (breaks on function prologs like `main()` executing `sub rsp, 0x180`). Always verify `outsideFunc` (`[funcStart, funcEnd)`), `ctx.Rsp + 8 == prevRsp`, and `retAddr ∈ [funcStart, funcEnd)`.
-7. **Comment/blank-line breakpoint snapping (`adapter/dia_symbols.cpp`):** DIA's `findLinesByLinenum` snaps backward; `ResolveSourceLine` probes forward up to +15 lines so breakpoints snap forward like native Visual Studio.
-8. **Visual Studio `DebugAdapterHost` & VSCT quirks:**
-   - `launch.json` MUST include `"languageMappings"` with C++ GUID `3A12D0B7-C26C-11D0-B442-00A0244A1DD2`, otherwise VS never sends `setBreakpoints` for `.cpp` files.
-   - `stopOnEntry` MUST emit DAP `"reason": "step"` (VS `DebugAdapterHost` auto-continues `"reason": "entry"`).
-   - Visual Studio's **Debug** menu in VSCT is `guidVSDebugGroup` (`{C9DD4A58-47FB-11D2-83E7-00C04F9902C1}`) / `IDM_DEBUG_MENU` (`0x0401`), **not** `guidSHLMainMenu`.
-9. **Deadlock-aware `Pause` (`adapter/dap_server.cpp`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL.
+6. **`StepRange` prolog & recursion safety (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Never detect a `CALL` solely via `ctx.Rsp < startRsp` (breaks on function prologs like `main()` executing `sub rsp, 0x180`). Verify `(outsideFunc || ctx.Rip == rangeFuncStart)`, `ctx.Rsp + 8 == prevRsp`, and `retAddr ∈ [funcStart, funcEnd)`. Save `rangeCallRsp = rangePrevRsp`; when `rangeTempBpAddr` hits with `ctx.Rsp < rangeCallRsp` (an inner recursive frame returning to the same `retAddr`), silently step past and re-arm until `ctx.Rsp >= rangeCallRsp`.
+7. **DLL unload/reload breakpoint lifecycle (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** On `UNLOAD_DLL_DEBUG_EVENT`, the agent purges breakpoints inside `[base, base + imageSize)` and includes `imageSize` in `EvtModuleUnload`; the adapter resets `verified = false` on matching source/function breakpoints so a subsequent `LoadLibrary` automatically re-binds them.
+8. **Benign first-chance exception suppression (`agent/debug_session.cpp`):** Always auto-continue first-chance `0x406D1388` (`SetThreadName`), `0xE06D7363` (MSVC C++ `throw` — uncaught exceptions still break on second-chance), and `0x40010006`/`0x4001000A` (`OutputDebugString`) even when `targetDlls=""` (unfiltered mode).
+9. **Comment/blank-line breakpoint snapping (`adapter/dia_symbols.cpp`):** DIA's `findLinesByLinenum` snaps backward; `ResolveSourceLine` probes forward up to +15 lines so breakpoints snap forward like native Visual Studio.
+10. **Visual Studio `DebugAdapterHost` & VSCT quirks:**
+    - `launch.json` MUST include `"languageMappings"` with C++ GUID `3A12D0B7-C26C-11D0-B442-00A0244A1DD2`, otherwise VS never sends `setBreakpoints` for `.cpp` files.
+    - `stopOnEntry` MUST emit DAP `"reason": "step"` (VS `DebugAdapterHost` auto-continues `"reason": "entry"`).
+    - Visual Studio's **Debug** menu in VSCT is `guidVSDebugGroup` (`{C9DD4A58-47FB-11D2-83E7-00C04F9902C1}`) / `IDM_DEBUG_MENU` (`0x0401`), **not** `guidSHLMainMenu`.
+11. **Deadlock-aware `Pause` (`adapter/dap_server.cpp`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL.
 
 ---
 

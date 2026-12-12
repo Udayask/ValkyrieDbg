@@ -1178,8 +1178,31 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
     case MsgType::EvtModuleUnload: {
         uint32_t pid = 0;
         uint64_t base = 0;
+        uint32_t imgSize = 0;
         if (r.ReadU32(pid) && r.ReadU64(base)) {
+            r.ReadU32(imgSize);
             m_symbols.OnModuleUnload(pid, base);
+
+            // Reset breakpoints bound inside the unloaded DLL so reloading re-binds them cleanly!
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            for (auto& [k, list] : m_sourceBps) {
+                for (auto& bp : list) {
+                    if (bp.verified && bp.boundPid == pid &&
+                        (imgSize == 0 || (bp.boundAddress >= base && bp.boundAddress < base + imgSize))) {
+                        bp.verified = false;
+                        bp.boundAddress = 0;
+                        bp.boundPid = 0;
+                    }
+                }
+            }
+            for (auto& fb : m_funcBps) {
+                if (fb.verified && fb.boundPid == pid &&
+                    (imgSize == 0 || (fb.boundAddress >= base && fb.boundAddress < base + imgSize))) {
+                    fb.verified = false;
+                    fb.boundAddress = 0;
+                    fb.boundPid = 0;
+                }
+            }
         }
         break;
     }
@@ -1371,7 +1394,8 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
                 m_stepMode = StepMode::None;
             } else if (curStep == StepMode::StepOver) {
                 bool enteredCallee = (regs.rsp < startRsp) &&
-                                     (loc.funcStartVA != startFuncVA || !loc.valid);
+                                     (loc.funcStartVA != startFuncVA || !loc.valid ||
+                                      (startFuncVA != 0 && regs.rip == startFuncVA));
                 if (enteredCallee) {
                     std::vector<uint8_t> retBuf;
                     if (m_client->ReadMemory(stepPid, regs.rsp, 8, retBuf) && retBuf.size() == 8) {

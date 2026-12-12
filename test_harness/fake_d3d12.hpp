@@ -41,6 +41,38 @@ struct FakePipelineStateDesc {
     bool depthEnable;
 };
 
+// Mirrors D3D12_CLEAR_VALUE (union + nested struct)
+struct FakeDepthStencilValue {
+    float depth;
+    uint8_t stencil;
+};
+
+union FakeClearValueUnion {
+    float color[4];
+    FakeDepthStencilValue depthStencil;
+};
+
+struct FakeClearValue {
+    FakeFormat format;
+    FakeClearValueUnion value;
+};
+
+// 3-level nested descriptor range (mirrors D3D12_ROOT_SIGNATURE_DESC)
+struct FakeDescriptorRange {
+    uint32_t baseShaderRegister;
+    uint32_t numDescriptors;
+};
+
+struct FakeRootParameter {
+    uint32_t shaderVisibility;
+    FakeDescriptorRange range;
+};
+
+struct FakeRootSignatureDesc {
+    uint32_t numParameters;
+    FakeRootParameter params[2];
+};
+
 struct IFakeD3D12GraphicsCommandList {
     virtual ~IFakeD3D12GraphicsCommandList() = default;
     virtual uint32_t AddRef() = 0;
@@ -61,6 +93,7 @@ struct IFakeD3D12Device {
     virtual uint64_t CreateCommittedResource(const FakeResourceDesc* desc) = 0;
     virtual void SimulateNullDescriptorCrash(uint32_t slotIndex) = 0;
     virtual void SimulateFenceWaitHang(uint64_t expectedFenceValue) = 0;
+    virtual uint32_t RunTypeAndFlowEdgeCases(uint32_t mode) = 0;
 };
 
 extern "C" {

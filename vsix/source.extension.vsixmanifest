@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011" xmlns:d="http://schemas.microsoft.com/developer/vsx-schema-design/2011">
   <Metadata>
-    <Identity Id="ValkyrieDbg.b333af6f-8c1e-4d9a-9f41-7e2a9d10c551" Version="1.0.4" Language="en-US" Publisher="Skunkworks" />
+    <Identity Id="ValkyrieDbg.b333af6f-8c1e-4d9a-9f41-7e2a9d10c551" Version="1.0.5" Language="en-US" Publisher="Skunkworks" />
     <DisplayName>ValkyrieDbg</DisplayName>
     <Description xml:space="preserve">Skunkworks high-speed C++ DAP + DIA SDK debugger for MSVC PE DLLs (e.g. custom d3d12.dll runtimes) running locally on Windows, inside Wine on Linux/WSL2, or Wine ARM64EC on Android via adb forward.</Description>
     <Icon>Resources\SkunkworksLogo128.png</Icon>

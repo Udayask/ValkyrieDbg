@@ -88,6 +88,7 @@ private:
         uint64_t rangeFuncEnd = 0;
         uint64_t rangePrevRsp = 0;
         uint64_t rangeStartRsp = 0;
+        uint64_t rangeCallRsp = 0;
         uint64_t rangeTempBpAddr = 0;
         int rangeStepCount = 0;
         std::vector<uint32_t> suspendedThreads;

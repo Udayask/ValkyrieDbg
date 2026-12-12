@@ -272,12 +272,26 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
 
     case UNLOAD_DLL_DEBUG_EVENT: {
         uint64_t base = reinterpret_cast<uint64_t>(ev.u.UnloadDll.lpBaseOfDll);
+        uint32_t imgSize = 0;
         if (auto* proc = ResolveProcess(ev.dwProcessId)) {
-            proc->modules.erase(base);
+            if (auto mit = proc->modules.find(base); mit != proc->modules.end()) {
+                imgSize = mit->second.imageSize;
+                // Purge breakpoints that lived in the unloaded DLL's address range
+                for (auto bit = proc->breakpoints.begin(); bit != proc->breakpoints.end(); ) {
+                    if (bit->first >= base && bit->first < base + imgSize) {
+                        proc->recentlyRemovedBreakpoints.erase(bit->first);
+                        bit = proc->breakpoints.erase(bit);
+                    } else {
+                        ++bit;
+                    }
+                }
+                proc->modules.erase(mit);
+            }
         }
         ByteWriter w;
         w.WriteU32(ev.dwProcessId);
         w.WriteU64(base);
+        w.WriteU32(imgSize);
         EmitEvent(MsgType::EvtModuleUnload, w);
         break;
     }
@@ -370,8 +384,27 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 // Handle agent-side StepRange temporary return breakpoint
                 if (proc->rangeStepping && proc->rangeTempBpAddr == excAddr) {
                     if (ev.dwThreadId == proc->userStepThreadId) {
+                        // In a recursive call, inner frames return to the exact same retAddr with a deeper RSP
+                        // (ctx.Rsp < rangeCallRsp). Step past and re-arm until we return to the originating frame!
+                        if (gotCtx && proc->rangeCallRsp != 0 && ctx.Rsp < proc->rangeCallRsp && !bpIt->second.userVisible) {
+                            PatchBreakpointByte(*proc, excAddr, bpIt->second.originalByte);
+                            SuspendOtherThreads(*proc, ev.dwThreadId);
+                            ctx.EFlags |= kX64TrapFlag;
+                            SetThreadContext(tIt->second.handle, &ctx);
+                            proc->rearmBpAddr = excAddr;
+                            proc->rearmThreadId = ev.dwThreadId;
+                            proc->rearmResumeAfter = true;
+                            outContinueStatus = DBG_CONTINUE;
+                            outShouldPause = false;
+                            break;
+                        }
+
                         RemoveInternalBp(*proc, excAddr);
                         proc->rangeTempBpAddr = 0;
+                        proc->rangeCallRsp = 0;
+                        if (gotCtx) {
+                            proc->rangePrevRsp = ctx.Rsp;
+                        }
                         // If still inside the same source line (e.g., two calls on one line), keep stepping!
                         if (gotCtx && ctx.Rip >= proc->rangeStart && ctx.Rip < proc->rangeEnd && proc->rangeStepCount < 256) {
                             if (proc->rangeFreezeOthers) {
@@ -534,10 +567,12 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                     bool outsideFunc = (proc->rangeFuncEnd > proc->rangeFuncStart)
                                            ? (ctx.Rip < proc->rangeFuncStart || ctx.Rip >= proc->rangeFuncEnd)
                                            : outsideLine;
+                    bool isRecursiveEntry =
+                        (proc->rangeFuncEnd > proc->rangeFuncStart && ctx.Rip == proc->rangeFuncStart);
 
-                    // A real CALL into a callee leaves [funcStart, funcEnd), decrements RSP by 8,
-                    // and pushes a return address that points back inside [funcStart, funcEnd).
-                    if (proc->rangeStepOver && outsideFunc && ctx.Rsp + 8 == proc->rangePrevRsp) {
+                    // A real CALL into a callee (or a direct recursive call to rangeFuncStart) leaves the line,
+                    // decrements RSP by 8, and pushes a return address that points back inside [funcStart, funcEnd).
+                    if (proc->rangeStepOver && (outsideFunc || isRecursiveEntry) && ctx.Rsp + 8 == proc->rangePrevRsp) {
                         uint64_t retAddr = 0;
                         SIZE_T rd = 0;
                         bool validRet =
@@ -547,6 +582,7 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                              (retAddr >= proc->rangeFuncStart && retAddr < proc->rangeFuncEnd));
                         if (validRet && InstallInternalBp(*proc, retAddr)) {
                             proc->rangeTempBpAddr = retAddr;
+                            proc->rangeCallRsp = proc->rangePrevRsp;
                             ResumeSuspendedThreads(*proc);
                             outContinueStatus = DBG_CONTINUE;
                             outShouldPause = false;
@@ -597,6 +633,17 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
             }
 
             outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+            break;
+        }
+
+        // Always auto-continue well-known benign first-chance exceptions (even when targetDlls="" is unfiltered):
+        // - 0x406D1388: MSVC SetThreadName debugger notification
+        // - 0xE06D7363: MSVC C++ throw (caught try/catch continues; uncaught re-raises as second-chance!)
+        // - 0x40010006 / 0x4001000A: OutputDebugStringA / OutputDebugStringW notifications
+        if (firstChance && (code == 0x406D1388u || code == 0xE06D7363u ||
+                            code == 0x40010006u || code == 0x4001000Au)) {
+            outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+            outShouldPause = false;
             break;
         }
 
@@ -797,6 +844,7 @@ void DebugSession::ClearRangeStep(ProcessRecord& proc) {
     proc.rangeFuncEnd = 0;
     proc.rangePrevRsp = 0;
     proc.rangeStartRsp = 0;
+    proc.rangeCallRsp = 0;
     proc.rangeStepCount = 0;
     proc.userStepThreadId = 0;
 }
@@ -867,6 +915,7 @@ void DebugSession::CleanupProcess(uint32_t pid) {
         ByteWriter w;
         w.WriteU32(pid);
         w.WriteU64(base);
+        w.WriteU32(mod.imageSize);
         EmitEvent(MsgType::EvtModuleUnload, w);
     }
     for (const auto& [tid, tr] : proc.threads) {
