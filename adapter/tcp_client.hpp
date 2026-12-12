@@ -16,11 +16,14 @@
 namespace wdbg {
 
 using ClientEventCallback = std::function<void(MsgType, const std::vector<uint8_t>&)>;
+using RpcTraceCallback = std::function<void(MsgType, bool ok, double elapsedMs, uint32_t reqBytes, uint32_t respBytes)>;
 
 class TcpClient {
 public:
     explicit TcpClient(ClientEventCallback onEvent);
     ~TcpClient();
+
+    void SetRpcTraceCallback(RpcTraceCallback cb) { m_onRpcTrace = std::move(cb); }
 
     bool Connect(const std::string& host, uint16_t port, int timeoutMs = 5000);
     void Disconnect();
@@ -60,6 +63,7 @@ private:
     void ReaderLoop();
 
     ClientEventCallback m_onEvent;
+    RpcTraceCallback m_onRpcTrace;
     SOCKET m_sock = INVALID_SOCKET;
     std::atomic<bool> m_connected{false};
     std::atomic<uint32_t> m_nextSeq{1};

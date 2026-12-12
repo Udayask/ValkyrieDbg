@@ -345,7 +345,8 @@
                         Style="{StaticResource DarkCheckBox}"/>
               <CheckBox x:Name="StopOnEntryCheck" Content="Stop at entry (main)"
                         Style="{StaticResource DarkCheckBox}"/>
-              <CheckBox x:Name="EnableLogCheck" Content="Write DAP log"
+              <CheckBox x:Name="EnableLogCheck" Content="Verbose DAP payloads (flight recorder always on)"
+                        ToolTip="Rotating JSONL flight-recorder logs are always saved to %LocalAppData%\ValkyrieDbg\logs\. Check this to also dump full raw DAP payloads."
                         Style="{StaticResource DarkCheckBox}"/>
             </WrapPanel>
           </StackPanel>
@@ -360,6 +361,9 @@
                      Foreground="#6D809A" FontSize="11"
                      Text="Bundled /O2 dbg_adapter.exe + msdia140.dll  •  Ctrl+Shift+Alt+V"/>
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button Content="📦 Export Diagnostics" Style="{StaticResource GhostButton}" Margin="0,0,10,0"
+                    ToolTip="Bundle recent JSONL flight-recorder logs and launch config into a .zip for bug reports"
+                    Click="ExportDiagnostics_Click"/>
             <Button Content="Cancel" Style="{StaticResource GhostButton}" Margin="0,0,10,0"
                     Click="CancelButton_Click"/>
             <Button Content="🚀  LAUNCH VALKYRIEDBG" Style="{StaticResource PrimaryLaunchButton}"

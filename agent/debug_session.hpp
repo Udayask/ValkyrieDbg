@@ -131,6 +131,7 @@ private:
     void ClearRangeStep(ProcessRecord& proc);
 
     void EmitEvent(MsgType type, const ByteWriter& writer);
+    void EmitDiag(DiagLevel level, const char* comp, const std::string& msg, const std::string& detailsJson = "");
     void EmitStopped(const StoppedInfo& info);
     void CleanupProcess(uint32_t pid);
     void ResetAllState();

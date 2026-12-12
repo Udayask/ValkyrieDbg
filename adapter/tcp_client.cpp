@@ -147,7 +147,16 @@ void TcpClient::ReaderLoop() {
 }
 
 bool TcpClient::SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, std::vector<uint8_t>& outRespPayload) {
+    auto t0 = std::chrono::steady_clock::now();
+    auto trace = [&](bool ok, uint32_t respBytes) {
+        if (m_onRpcTrace) {
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            m_onRpcTrace(type, ok, ms, static_cast<uint32_t>(reqPayload.size()), respBytes);
+        }
+    };
+
     if (!m_connected) {
+        trace(false, 0);
         return false;
     }
 
@@ -181,15 +190,18 @@ bool TcpClient::SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, st
     if (!sentOk) {
         std::lock_guard<std::mutex> lk(m_pendingMtx);
         m_pending.erase(seq);
+        trace(false, 0);
         return false;
     }
 
     std::unique_lock<std::mutex> clk(call.mtx);
     call.cv.wait(clk, [&] { return call.done; });
     if (call.failed) {
+        trace(false, 0);
         return false;
     }
     outRespPayload = std::move(call.response);
+    trace(true, static_cast<uint32_t>(outRespPayload.size()));
     return true;
 }
 

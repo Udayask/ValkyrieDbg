@@ -28,6 +28,30 @@ std::string TrimAscii(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+std::string EscapeJsonStr(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"': out += "\\\""; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    return out;
+}
+
 constexpr uint8_t kX64Int3 = 0xCC;
 constexpr DWORD kX64TrapFlag = 0x100;
 
@@ -195,6 +219,13 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                          ev.dwProcessId, mod.dllName.c_str(),
                          static_cast<unsigned long long>(mod.baseAddress),
                          mod.isTarget, proc->isRootProcess ? 1 : 0);
+            char diagBuf[512];
+            std::snprintf(diagBuf, sizeof(diagBuf),
+                          "{\"pid\":%u,\"exe\":\"%s\",\"base\":\"0x%llx\",\"target\":%u,\"root\":%s}",
+                          ev.dwProcessId, EscapeJsonStr(mod.dllName).c_str(),
+                          static_cast<unsigned long long>(mod.baseAddress),
+                          mod.isTarget, proc->isRootProcess ? "true" : "false");
+            EmitDiag(DiagLevel::Info, "agent", "process_created", diagBuf);
             ByteWriter w;
             w.WriteModuleInfo(mod);
             EmitEvent(MsgType::EvtModuleLoad, w);
@@ -254,6 +285,13 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                                  ev.dwProcessId, mod.dllName.c_str(),
                                  static_cast<unsigned long long>(mod.baseAddress),
                                  mod.pdbPath.c_str());
+                    char diagBuf[1024];
+                    std::snprintf(diagBuf, sizeof(diagBuf),
+                                  "{\"pid\":%u,\"dll\":\"%s\",\"base\":\"0x%llx\",\"size\":%u,\"pdbAge\":%u}",
+                                  ev.dwProcessId, EscapeJsonStr(mod.dllName).c_str(),
+                                  static_cast<unsigned long long>(mod.baseAddress),
+                                  mod.imageSize, mod.pdbAge);
+                    EmitDiag(DiagLevel::Info, "agent", "target_dll_loaded", diagBuf);
                     StoppedInfo stop{};
                     stop.reason = StopReason::TargetDllLoaded;
                     stop.pid = ev.dwProcessId;
@@ -273,20 +311,34 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
     case UNLOAD_DLL_DEBUG_EVENT: {
         uint64_t base = reinterpret_cast<uint64_t>(ev.u.UnloadDll.lpBaseOfDll);
         uint32_t imgSize = 0;
+        uint32_t purgedBps = 0;
+        bool wasTarget = false;
+        std::string unloadedName;
         if (auto* proc = ResolveProcess(ev.dwProcessId)) {
             if (auto mit = proc->modules.find(base); mit != proc->modules.end()) {
                 imgSize = mit->second.imageSize;
+                wasTarget = (mit->second.isTarget != 0);
+                unloadedName = mit->second.dllName;
                 // Purge breakpoints that lived in the unloaded DLL's address range
                 for (auto bit = proc->breakpoints.begin(); bit != proc->breakpoints.end(); ) {
                     if (bit->first >= base && bit->first < base + imgSize) {
                         proc->recentlyRemovedBreakpoints.erase(bit->first);
                         bit = proc->breakpoints.erase(bit);
+                        ++purgedBps;
                     } else {
                         ++bit;
                     }
                 }
                 proc->modules.erase(mit);
             }
+        }
+        if (wasTarget || purgedBps > 0) {
+            char diagBuf[512];
+            std::snprintf(diagBuf, sizeof(diagBuf),
+                          "{\"pid\":%u,\"dll\":\"%s\",\"base\":\"0x%llx\",\"size\":%u,\"purgedBps\":%u}",
+                          ev.dwProcessId, EscapeJsonStr(unloadedName).c_str(),
+                          static_cast<unsigned long long>(base), imgSize, purgedBps);
+            EmitDiag(DiagLevel::Info, "agent", "dll_unloaded", diagBuf);
         }
         ByteWriter w;
         w.WriteU32(ev.dwProcessId);
@@ -603,6 +655,14 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 }
 
                 // Finished range step!
+                if (proc->rangeStepCount >= 256) {
+                    char diagBuf[256];
+                    std::snprintf(diagBuf, sizeof(diagBuf),
+                                  "{\"pid\":%u,\"tid\":%u,\"rip\":\"0x%llx\",\"steps\":%d}",
+                                  ev.dwProcessId, ev.dwThreadId, static_cast<unsigned long long>(excAddr),
+                                  proc->rangeStepCount);
+                    EmitDiag(DiagLevel::Warn, "agent", "range_step_limit_reached", diagBuf);
+                }
                 ClearRangeStep(*proc);
                 ResumeSuspendedThreads(*proc);
                 StoppedInfo stop{};
@@ -642,6 +702,14 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
         // - 0x40010006 / 0x4001000A: OutputDebugStringA / OutputDebugStringW notifications
         if (firstChance && (code == 0x406D1388u || code == 0xE06D7363u ||
                             code == 0x40010006u || code == 0x4001000Au)) {
+            if (code == 0x406D1388u || code == 0xE06D7363u) {
+                char diagBuf[256];
+                std::snprintf(diagBuf, sizeof(diagBuf),
+                              "{\"pid\":%u,\"tid\":%u,\"code\":\"0x%08lx\",\"addr\":\"0x%llx\"}",
+                              ev.dwProcessId, ev.dwThreadId, static_cast<unsigned long>(code),
+                              static_cast<unsigned long long>(excAddr));
+                EmitDiag(DiagLevel::Info, "agent", "benign_exception_suppressed", diagBuf);
+            }
             outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
             outShouldPause = false;
             break;
@@ -666,6 +734,16 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
         }
         if (exc.ExceptionRecord.NumberParameters >= 2) {
             stop.excParam1 = exc.ExceptionRecord.ExceptionInformation[1];
+        }
+        {
+            char diagBuf[384];
+            std::snprintf(diagBuf, sizeof(diagBuf),
+                          "{\"pid\":%u,\"tid\":%u,\"code\":\"0x%08lx\",\"addr\":\"0x%llx\",\"firstChance\":%s,\"param0\":\"0x%llx\",\"param1\":\"0x%llx\"}",
+                          ev.dwProcessId, ev.dwThreadId, static_cast<unsigned long>(code),
+                          static_cast<unsigned long long>(excAddr), firstChance ? "true" : "false",
+                          static_cast<unsigned long long>(stop.excParam0),
+                          static_cast<unsigned long long>(stop.excParam1));
+            EmitDiag(DiagLevel::Warn, "agent", "exception_break", diagBuf);
         }
         EmitStopped(stop);
         outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
@@ -781,6 +859,14 @@ bool DebugSession::PatchBreakpointByte(ProcessRecord& proc, uint64_t addr, uint8
         FlushInstructionCache(proc.hProcess, reinterpret_cast<LPCVOID>(addr), 1);
         return true;
     }
+    {
+        char diagBuf[256];
+        std::snprintf(diagBuf, sizeof(diagBuf),
+                      "{\"pid\":%u,\"addr\":\"0x%llx\",\"byte\":\"0x%02x\",\"winErr\":%lu}",
+                      proc.pid, static_cast<unsigned long long>(addr),
+                      static_cast<unsigned>(byteVal), static_cast<unsigned long>(GetLastError()));
+        EmitDiag(DiagLevel::Error, "agent", "bp_patch_failed", diagBuf);
+    }
     return false;
 }
 
@@ -855,6 +941,15 @@ void DebugSession::EmitEvent(MsgType type, const ByteWriter& writer) {
     }
 }
 
+void DebugSession::EmitDiag(DiagLevel level, const char* comp, const std::string& msg, const std::string& detailsJson) {
+    ByteWriter w;
+    w.WriteU8(static_cast<uint8_t>(level));
+    w.WriteString(comp ? comp : "agent");
+    w.WriteString(msg);
+    w.WriteString(detailsJson);
+    EmitEvent(MsgType::EvtDiagLog, w);
+}
+
 void DebugSession::EmitStopped(const StoppedInfo& info) {
     StoppedInfo copy = info;
     if (!copy.hasRegs && copy.threadId != 0) {
@@ -923,6 +1018,11 @@ void DebugSession::CleanupProcess(uint32_t pid) {
     }
     std::fprintf(stderr, "[agent] process exited: pid=%u (remaining=%zu)\n",
                  pid, m_processes.size() - 1);
+    {
+        char diagBuf[192];
+        std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"remaining\":%zu}", pid, m_processes.size() - 1);
+        EmitDiag(DiagLevel::Info, "agent", "process_exited", diagBuf);
+    }
     m_processes.erase(it);
 }
 
@@ -976,7 +1076,12 @@ bool DebugSession::DoLaunch(const std::string& exePath, const std::string& args,
         &pi);
 
     if (!ok) {
-        outErr = "CreateProcessA failed with error " + std::to_string(GetLastError());
+        DWORD err = GetLastError();
+        outErr = "CreateProcessA failed with error " + std::to_string(err);
+        char diagBuf[768];
+        std::snprintf(diagBuf, sizeof(diagBuf), "{\"exe\":\"%s\",\"winErr\":%lu}",
+                      EscapeJsonStr(exePath).c_str(), static_cast<unsigned long>(err));
+        EmitDiag(DiagLevel::Error, "agent", "launch_failed", diagBuf);
         return false;
     }
 
@@ -996,7 +1101,12 @@ bool DebugSession::DoAttach(uint32_t pid, const std::string& targetDllsCsv, std:
     ParseTargetDllFilter(targetDllsCsv);
 
     if (!DebugActiveProcess(pid)) {
-        outErr = "DebugActiveProcess failed with error " + std::to_string(GetLastError());
+        DWORD err = GetLastError();
+        outErr = "DebugActiveProcess failed with error " + std::to_string(err);
+        char diagBuf[192];
+        std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"winErr\":%lu}",
+                      pid, static_cast<unsigned long>(err));
+        EmitDiag(DiagLevel::Error, "agent", "attach_failed", diagBuf);
         return false;
     }
     DebugSetProcessKillOnExit(FALSE);

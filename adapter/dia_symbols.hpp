@@ -54,6 +54,21 @@ struct ExpandableVar {
     bool isPointerDeref = false;
 };
 
+struct PdbLoadReport {
+    bool loaded = false;
+    std::string resolvedPdbPath;
+    std::vector<std::string> searchedPaths;
+    uint32_t diaHresult = 0;
+    bool guidChecked = false;
+    bool guidMatched = true;
+    bool ageMatched = true;
+    std::string expectedGuid;
+    std::string actualGuid;
+    uint32_t expectedAge = 0;
+    uint32_t actualAge = 0;
+    size_t pdataCount = 0;
+};
+
 class SymbolManager {
 public:
     SymbolManager();
@@ -63,10 +78,11 @@ public:
     SymbolManager& operator=(const SymbolManager&) = delete;
 
     bool Init(std::string& outErr);
+    const std::string& GetLoadedMsdiaPath() const { return m_loadedMsdiaPath; }
     void SetSymbolSearchPaths(const std::vector<std::string>& paths);
 
     // Register a loaded module; loads PDB if isTarget or PDB is available, and caches .pdata for unwinding
-    bool OnModuleLoad(const ModuleInfo& mod, const ReadMemFn& readMem);
+    bool OnModuleLoad(const ModuleInfo& mod, const ReadMemFn& readMem, PdbLoadReport* outReport = nullptr);
     void OnModuleUnload(uint32_t pid, uint64_t baseAddress);
     void Clear();
 
@@ -124,7 +140,7 @@ private:
     };
 
     bool CreateDiaDataSource(IDiaDataSource** outSource);
-    std::string FindPdbFile(const ModuleInfo& mod) const;
+    std::string FindPdbFile(const ModuleInfo& mod, std::vector<std::string>* outSearched = nullptr) const;
     void LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem);
     LoadedModule* FindModuleForVA(uint32_t pid, uint64_t va);
     bool UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem);
@@ -137,6 +153,7 @@ private:
     bool ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal) const;
 
     HMODULE m_msdiaModule = nullptr;
+    std::string m_loadedMsdiaPath;
     bool m_comInitialized = false;
     std::vector<std::string> m_symbolPaths;
     std::unordered_map<ModuleKey, std::unique_ptr<LoadedModule>, ModuleKeyHash> m_modules;

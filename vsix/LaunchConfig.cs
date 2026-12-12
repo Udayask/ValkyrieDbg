@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Net.Sockets;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -27,6 +28,8 @@ namespace ValkyrieDbg
         public static string SettingsDir => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "ValkyrieDbg");
+
+        public static string LogsDir => Path.Combine(SettingsDir, "logs");
 
         public static string SettingsFilePath => Path.Combine(SettingsDir, "last_launch.json");
 
@@ -155,9 +158,11 @@ namespace ValkyrieDbg
         public string WriteDebugAdapterLaunchJson(string adapterExePath, string bundledAgentPath)
         {
             Directory.CreateDirectory(SettingsDir);
+            Directory.CreateDirectory(LogsDir);
             string launchJsonPath = Path.Combine(SettingsDir, "active_launch.json");
-            string logPath = Path.Combine(SettingsDir, "dap.log");
-            string adapterArgs = EnableDapLog ? $"--log \\\"{JsonEscape(logPath)}\\\"" : "";
+            // Always enable lightweight rotating JSONL flight recorder; checkbox enables verbose raw DAP payloads
+            string adapterArgs = $"--log-dir \\\"{JsonEscape(LogsDir)}\\\"" +
+                                 (EnableDapLog ? " --verbose-log" : "");
 
             var argList = SplitCommandLineArgs(Arguments);
             var argsJson = new StringBuilder("[");
@@ -225,6 +230,58 @@ namespace ValkyrieDbg
 
             File.WriteAllText(launchJsonPath, json, new UTF8Encoding(false));
             return launchJsonPath;
+        }
+
+        public static int ExportDiagnosticsZip(string outputZipPath)
+        {
+            Directory.CreateDirectory(SettingsDir);
+            Directory.CreateDirectory(LogsDir);
+
+            int includedLogs = 0;
+            if (File.Exists(outputZipPath))
+                File.Delete(outputZipPath);
+
+            using (var zipStream = new FileStream(outputZipPath, FileMode.Create, FileAccess.ReadWrite))
+            using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create))
+            {
+                void AddFileSafe(string diskPath, string entryName)
+                {
+                    if (!File.Exists(diskPath)) return;
+                    var entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
+                    using (var src = new FileStream(diskPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var dst = entry.Open())
+                    {
+                        src.CopyTo(dst);
+                    }
+                }
+
+                AddFileSafe(Path.Combine(SettingsDir, "active_launch.json"), "active_launch.json");
+                AddFileSafe(SettingsFilePath, "last_launch.json");
+
+                if (Directory.Exists(LogsDir))
+                {
+                    foreach (string logFile in Directory.GetFiles(LogsDir, "*.jsonl"))
+                    {
+                        AddFileSafe(logFile, "logs/" + Path.GetFileName(logFile));
+                        includedLogs++;
+                    }
+                }
+
+                string envJson = $@"{{
+  ""vsixVersion"": ""1.0.6"",
+  ""exportedAtUtc"": ""{DateTime.UtcNow:O}"",
+  ""osVersion"": ""{JsonEscape(Environment.OSVersion.ToString())}"",
+  ""is64BitProcess"": {(Environment.Is64BitProcess ? "true" : "false")},
+  ""includedLogFiles"": {includedLogs}
+}}";
+                var envEntry = archive.CreateEntry("environment.json", CompressionLevel.Optimal);
+                using (var sw = new StreamWriter(envEntry.Open(), new UTF8Encoding(false)))
+                {
+                    sw.Write(envJson);
+                }
+            }
+
+            return includedLogs;
         }
     }
 }

@@ -243,5 +243,39 @@ namespace ValkyrieDbg
             DialogResult = false;
             Close();
         }
+
+        private void ExportDiagnostics_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string defaultName = $"ValkyrieDbg_Diagnostics_{DateTime.Now:yyyyMMdd_HHmmss}.zip";
+                var dlg = new SaveFileDialog
+                {
+                    Title = "Export ValkyrieDbg Diagnostic Bundle",
+                    Filter = "ZIP Archive (*.zip)|*.zip",
+                    FileName = defaultName,
+                    InitialDirectory = Directory.Exists(desktop) ? desktop : LaunchConfig.SettingsDir
+                };
+
+                if (dlg.ShowDialog(this) != true)
+                    return;
+
+                int logCount = LaunchConfig.ExportDiagnosticsZip(dlg.FileName);
+                FooterHint.Text = $"Exported {logCount} session log(s) to {Path.GetFileName(dlg.FileName)}";
+                try
+                {
+                    System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{dlg.FileName}\"");
+                }
+                catch
+                {
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Failed to export diagnostics: {ex.Message}", "ValkyrieDbg",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
     }
 }

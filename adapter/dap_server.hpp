@@ -1,5 +1,6 @@
 #pragma once
 
+#include "diag_log.hpp"
 #include "dia_symbols.hpp"
 #include "json.hpp"
 #include "tcp_client.hpp"
@@ -20,9 +21,16 @@
 
 namespace wdbg {
 
+struct DapServerOptions {
+    std::string logPath;
+    std::string logDir;
+    bool verboseLog = false;
+};
+
 class DapServer {
 public:
-    explicit DapServer(const std::string& logPath = "");
+    explicit DapServer(const DapServerOptions& opts = {});
+    explicit DapServer(const std::string& logPath);
     ~DapServer();
 
     int Run();
@@ -126,8 +134,7 @@ private:
     void StopLocalAgent();
     void ClearStoppedCaches();
 
-    FILE* m_logFile = nullptr;
-    std::mutex m_logMtx;
+    DiagLogger m_diag;
     std::mutex m_stdoutMtx;
     std::atomic<int64_t> m_dapSeq{1};
     std::atomic<bool> m_running{true};

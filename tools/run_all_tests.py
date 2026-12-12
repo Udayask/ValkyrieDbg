@@ -1280,6 +1280,234 @@ def tc65_vsix_bundle_integrity():
         assert zf.read("Native/dbg_agent.exe") == open(AGENT_EXE, "rb").read()
 
 
+# ==============================================================================
+# CATEGORY 8: FLIGHT RECORDER & STRUCTURED DIAGNOSTICS (66 - 70)
+# ==============================================================================
+
+def tc66_jsonl_flight_recorder_and_interleaved_agent_logs():
+    import tempfile
+    log_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc66_{os.getpid()}.jsonl")
+    if os.path.exists(log_path):
+        os.remove(log_path)
+
+    dll_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap = DapClient(ADAPTER_EXE, log_path)
+    try:
+        dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+        dap.request("launch", {
+            "autoStartAgent": True,
+            "agentPath": AGENT_EXE,
+            "followChildren": True,
+            "host": "127.0.0.1",
+            "port": alloc_port(),
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "targetDlls": "test_host.exe,fake_d3d12.dll",
+            "symbolPaths": [DBG_DIR],
+            "stopOnEntry": False,
+        })
+        dap.wait_event("initialized")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": dll_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("next", {"threadId": tid})
+        dap.wait_event("stopped")
+        dap.request("continue", {"threadId": tid})
+        dap.wait_event("terminated")
+    finally:
+        cleanup_session(dap, None, terminate=False)
+
+    assert os.path.isfile(log_path), "Flight recorder log file was not created"
+    with open(log_path, "r", encoding="utf-8") as f:
+        lines = [ln.strip() for ln in f if ln.strip()]
+    assert len(lines) >= 15, f"Expected >= 15 JSONL records, got {len(lines)}"
+
+    records = [json.loads(ln) for ln in lines]
+    for r in records:
+        for k in ("ts", "t_ms", "dt_ms", "seq", "comp", "lvl", "msg"):
+            assert k in r, f"Missing required JSONL field {k!r} in {r}"
+
+    comps = {r["comp"] for r in records}
+    for required_comp in ("session", "dap", "pdb", "bp", "step", "agent"):
+        assert required_comp in comps, f"Missing component {required_comp!r} in {comps}"
+
+    hdrs = [r for r in records if r["comp"] == "session" and r["msg"] == "session_start"]
+    assert hdrs and hdrs[0]["data"]["diaOk"] is True and hdrs[0]["data"]["version"] == "1.0.6"
+
+    pdb_recs = [r for r in records if r["comp"] == "pdb" and r["data"].get("dll", "").lower() == "fake_d3d12.dll"]
+    assert pdb_recs and pdb_recs[0]["data"]["pdbLoaded"] is True and pdb_recs[0]["data"]["guidMatched"] is True
+
+    agent_msgs = {r["msg"] for r in records if r["comp"] == "agent"}
+    assert "process_created" in agent_msgs and "target_dll_loaded" in agent_msgs, f"Agent msgs: {agent_msgs}"
+    os.remove(log_path)
+
+
+def tc67_rotating_log_dir_creation_and_pruning():
+    import shutil
+    import tempfile
+    tmp_dir = tempfile.mkdtemp(prefix="valkyrie_rot_")
+    try:
+        # Pre-seed 12 old dummy logs so pruning (>10) triggers
+        for i in range(12):
+            p = os.path.join(tmp_dir, f"session_20250101_0000{i:02d}_{i}.jsonl")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write('{"msg":"dummy"}\n')
+            os.utime(p, (1700000000 + i, 1700000000 + i))
+
+        proc = subprocess.Popen(
+            [ADAPTER_EXE, "--log-dir", tmp_dir],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        # Send initialize + disconnect via raw DAP framing
+        def send_msg(obj):
+            body = json.dumps(obj).encode("utf-8")
+            proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+            proc.stdin.flush()
+
+        send_msg({"seq": 1, "type": "request", "command": "initialize", "arguments": {"adapterID": "wine-dll-dbg"}})
+        send_msg({"seq": 2, "type": "request", "command": "disconnect", "arguments": {"terminateDebuggee": False}})
+        proc.communicate(timeout=10)
+
+        remaining = [f for f in os.listdir(tmp_dir) if f.startswith("session_") and f.endswith(".jsonl")]
+        assert len(remaining) <= 10, f"Expected pruning to <= 10 logs, got {len(remaining)}: {remaining}"
+        newest = max((os.path.join(tmp_dir, f) for f in remaining), key=os.path.getmtime)
+        with open(newest, "r", encoding="utf-8") as f:
+            first = json.loads(f.readline())
+        assert first["comp"] == "session" and first["msg"] == "session_start"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def tc68_crash_exception_diagnostics_in_log():
+    import tempfile
+    log_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc68_{os.getpid()}.jsonl")
+    if os.path.exists(log_path):
+        os.remove(log_path)
+
+    dap = DapClient(ADAPTER_EXE, log_path)
+    try:
+        dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+        dap.request("launch", {
+            "autoStartAgent": True,
+            "agentPath": AGENT_EXE,
+            "followChildren": True,
+            "host": "127.0.0.1",
+            "port": alloc_port(),
+            "program": TEST_HOST_EXE,
+            "args": ["--crash"],
+            "cwd": DBG_DIR,
+            "targetDlls": "test_host.exe,fake_d3d12.dll",
+            "symbolPaths": [DBG_DIR],
+            "stopOnEntry": False,
+        })
+        dap.wait_event("initialized")
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "exception"
+    finally:
+        cleanup_session(dap, None)
+
+    with open(log_path, "r", encoding="utf-8") as f:
+        records = [json.loads(ln) for ln in f if ln.strip()]
+    exc_recs = [r for r in records if r["comp"] == "agent" and r["msg"] == "exception_break"]
+    assert exc_recs, "Missing agent exception_break record"
+    assert exc_recs[0]["lvl"] == "warn"
+    assert exc_recs[0]["data"]["code"].lower() == "0xc0000005"
+    assert exc_recs[0]["data"]["param0"].lower() == "0x1"
+    assert exc_recs[0]["data"]["param1"].lower() == "0x28"
+    os.remove(log_path)
+
+
+def tc69_launch_failure_diagnostics_in_log():
+    import tempfile
+    log_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc69_{os.getpid()}.jsonl")
+    if os.path.exists(log_path):
+        os.remove(log_path)
+
+    dap = DapClient(ADAPTER_EXE, log_path)
+    try:
+        dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+        seq = dap.send("launch", {
+            "autoStartAgent": True,
+            "agentPath": AGENT_EXE,
+            "host": "127.0.0.1",
+            "port": alloc_port(),
+            "program": r"C:\does_not_exist\missing_game.exe",
+            "targetDlls": "fake_d3d12.dll",
+            "symbolPaths": [DBG_DIR],
+        })
+        while True:
+            m = dap.read_message()
+            if m.get("type") == "response" and m.get("request_seq") == seq:
+                assert m.get("success") is False
+                break
+        time.sleep(0.1)
+    finally:
+        cleanup_session(dap, None, terminate=False)
+
+    with open(log_path, "r", encoding="utf-8") as f:
+        records = [json.loads(ln) for ln in f if ln.strip()]
+    agent_err = [r for r in records if r["comp"] == "agent" and r["msg"] == "launch_failed"]
+    dap_fail = [r for r in records if r["comp"] == "dap" and r["msg"] == "response" and r["data"].get("success") is False]
+    assert agent_err and agent_err[0]["lvl"] == "err" and agent_err[0]["data"]["winErr"] != 0
+    assert dap_fail, "Missing failed DAP launch response in log"
+    os.remove(log_path)
+
+
+def tc70_analyze_log_cli_jsonl_and_zip():
+    import tempfile
+    log_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc70_{os.getpid()}.jsonl")
+    zip_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc70_{os.getpid()}.zip")
+    for p in (log_path, zip_path):
+        if os.path.exists(p):
+            os.remove(p)
+
+    dll_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap = DapClient(ADAPTER_EXE, log_path)
+    try:
+        dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+        dap.request("launch", {
+            "autoStartAgent": True,
+            "agentPath": AGENT_EXE,
+            "host": "127.0.0.1",
+            "port": alloc_port(),
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "targetDlls": "test_host.exe,fake_d3d12.dll",
+            "symbolPaths": [DBG_DIR],
+        })
+        dap.wait_event("initialized")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": dll_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        dap.request("continue", {"threadId": ev["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        cleanup_session(dap, None, terminate=False)
+
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(log_path, "logs/session_20261212_230000_1.jsonl")
+        zf.writestr("environment.json", json.dumps({"vsixVersion": "1.0.6", "includedLogFiles": 1}))
+
+    analyzer = os.path.join(ROOT, "tools", "analyze_log.py")
+    res_jsonl = subprocess.run([sys.executable, analyzer, "--json", log_path], capture_output=True, text=True, check=True)
+    summary_jsonl = json.loads(res_jsonl.stdout)
+    assert summary_jsonl["agentEventCount"] >= 2
+    assert any(p.get("dll", "").lower() == "fake_d3d12.dll" and p.get("pdbLoaded") for p in summary_jsonl["pdbs"])
+
+    res_zip = subprocess.run([sys.executable, analyzer, zip_path], capture_output=True, text=True, check=True)
+    assert "VALKYRIEDBG FLIGHT-RECORDER DIAGNOSTIC REPORT" in res_zip.stdout
+    assert "fake_d3d12.dll" in res_zip.stdout
+
+    for p in (log_path, zip_path):
+        os.remove(p)
+
+
 ALL_TESTS = [
     # Category 1: Launch, Entry, Multi-Process & Attach
     ("01. Direct launch + stopOnEntry at main()", tc01_direct_stop_on_entry),
@@ -1353,6 +1581,12 @@ ALL_TESTS = [
     ("64. [Wine 9.0] 8-thread contention BP + step stress", tc64_wine_8thread_contention_stress),
     # Category 7: VSIX Integrity
     ("65. VSIX archive integrity + binary parity check", tc65_vsix_bundle_integrity),
+    # Category 8: Flight Recorder & Structured Diagnostics
+    ("66. JSONL flight recorder + interleaved agent logs", tc66_jsonl_flight_recorder_and_interleaved_agent_logs),
+    ("67. Rotating --log-dir creation & pruning (>10)", tc67_rotating_log_dir_creation_and_pruning),
+    ("68. Crash exception diagnostics in JSONL log", tc68_crash_exception_diagnostics_in_log),
+    ("69. Launch failure diagnostics in JSONL log", tc69_launch_failure_diagnostics_in_log),
+    ("70. analyze_log.py JSONL & Zip triage report", tc70_analyze_log_cli_jsonl_and_zip),
 ]
 
 

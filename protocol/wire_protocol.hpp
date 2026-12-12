@@ -9,6 +9,13 @@ namespace wdbg {
 
 constexpr uint32_t kWireMagic = 0x57444247u; // "WDBG"
 constexpr uint32_t kProtocolVersion = 2;
+constexpr const char* kValkyrieVersion = "1.0.6";
+
+enum class DiagLevel : uint8_t {
+    Info = 0,
+    Warn = 1,
+    Error = 2,
+};
 
 enum class TargetArch : uint32_t {
     Unknown = 0,
@@ -26,6 +33,20 @@ enum class StopReason : uint32_t {
     Exception = 6,
     TargetDllLoaded = 7,
 };
+
+inline const char* StopReasonName(StopReason r) {
+    switch (r) {
+    case StopReason::None: return "none";
+    case StopReason::Entry: return "entry";
+    case StopReason::Breakpoint: return "breakpoint";
+    case StopReason::InternalBreakpoint: return "internal_bp";
+    case StopReason::SingleStep: return "single_step";
+    case StopReason::Pause: return "pause";
+    case StopReason::Exception: return "exception";
+    case StopReason::TargetDllLoaded: return "target_dll_loaded";
+    default: return "unknown";
+    }
+}
 
 enum class MsgType : uint16_t {
     // Requests (Adapter -> Agent) & matching Responses (flags = 1)
@@ -53,7 +74,37 @@ enum class MsgType : uint16_t {
     EvtThreadExit = 104,
     EvtProcessExit = 105,
     EvtOutput = 106,
+    EvtDiagLog = 107,
 };
+
+inline const char* MsgTypeName(MsgType t) {
+    switch (t) {
+    case MsgType::Hello: return "Hello";
+    case MsgType::Launch: return "Launch";
+    case MsgType::Attach: return "Attach";
+    case MsgType::Continue: return "Continue";
+    case MsgType::SingleStep: return "SingleStep";
+    case MsgType::Pause: return "Pause";
+    case MsgType::Terminate: return "Terminate";
+    case MsgType::SetBreakpoint: return "SetBreakpoint";
+    case MsgType::RemoveBreakpoint: return "RemoveBreakpoint";
+    case MsgType::ReadMemory: return "ReadMemory";
+    case MsgType::WriteMemory: return "WriteMemory";
+    case MsgType::GetRegs: return "GetRegs";
+    case MsgType::ListThreads: return "ListThreads";
+    case MsgType::ListModules: return "ListModules";
+    case MsgType::StepRange: return "StepRange";
+    case MsgType::EvtModuleLoad: return "EvtModuleLoad";
+    case MsgType::EvtModuleUnload: return "EvtModuleUnload";
+    case MsgType::EvtStopped: return "EvtStopped";
+    case MsgType::EvtThreadCreate: return "EvtThreadCreate";
+    case MsgType::EvtThreadExit: return "EvtThreadExit";
+    case MsgType::EvtProcessExit: return "EvtProcessExit";
+    case MsgType::EvtOutput: return "EvtOutput";
+    case MsgType::EvtDiagLog: return "EvtDiagLog";
+    default: return "Unknown";
+    }
+}
 
 constexpr uint16_t kFlagRequestOrEvent = 0;
 constexpr uint16_t kFlagResponse = 1;

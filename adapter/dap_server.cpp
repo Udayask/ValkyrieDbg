@@ -34,12 +34,34 @@ std::string Hex32(uint32_t v) {
 
 } // namespace
 
-DapServer::DapServer(const std::string& logPath) {
-    if (!logPath.empty()) {
-        m_logFile = std::fopen(logPath.c_str(), "wb");
+DapServer::DapServer(const std::string& logPath) : DapServer(DapServerOptions{logPath, "", false}) {}
+
+DapServer::DapServer(const DapServerOptions& opts) {
+    if (!opts.logPath.empty()) {
+        m_diag.OpenFile(opts.logPath, opts.verboseLog);
+    } else if (!opts.logDir.empty()) {
+        m_diag.OpenRotatingDir(opts.logDir, opts.verboseLog, 10);
     }
     m_client = std::make_unique<TcpClient>([this](MsgType type, const std::vector<uint8_t>& payload) {
         EnqueueAgentEvent(type, payload);
+    });
+    m_client->SetRpcTraceCallback([this](MsgType type, bool ok, double elapsedMs, uint32_t reqBytes, uint32_t respBytes) {
+        if (!m_diag.IsEnabled()) return;
+        if (!ok || elapsedMs > 50.0 || m_diag.IsVerbose()) {
+            Json d = Json::MakeObject();
+            d["rpc"] = std::string(MsgTypeName(type));
+            d["ok"] = ok;
+            d["elapsed_ms"] = std::round(elapsedMs * 100.0) / 100.0;
+            d["reqBytes"] = reqBytes;
+            d["respBytes"] = respBytes;
+            if (!ok) {
+                m_diag.Error("rpc", "rpc_failed", d);
+            } else if (elapsedMs > 50.0) {
+                m_diag.Warn("rpc", "rpc_slow", d);
+            } else {
+                m_diag.Info("rpc", "rpc_ok", d);
+            }
+        }
     });
 }
 
@@ -133,8 +155,26 @@ void DapServer::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip, bool ste
     SourceLocation loc = m_symbols.ResolveAddress(pid, rip);
     uint64_t funcStart = loc.funcStartVA;
     uint64_t funcEnd = (loc.funcStartVA != 0 && loc.funcLength != 0) ? (loc.funcStartVA + loc.funcLength) : 0;
-    if (m_symbols.GetLineRangeForAddress(pid, rip, lineStart, lineEnd, lineFile, lineNum) &&
-        lineEnd > lineStart) {
+    bool hasRange = m_symbols.GetLineRangeForAddress(pid, rip, lineStart, lineEnd, lineFile, lineNum) &&
+                    lineEnd > lineStart;
+    if (m_diag.IsEnabled()) {
+        Json d = Json::MakeObject();
+        d["pid"] = pid;
+        d["tid"] = tid;
+        d["mode"] = stepOver ? "next" : "stepIn";
+        d["rip"] = Hex64(rip);
+        d["func"] = loc.functionName;
+        d["line"] = loc.valid ? (std::filesystem::path(loc.sourceFile).filename().string() + ":" + std::to_string(loc.line)) : "";
+        d["useStepRange"] = hasRange;
+        if (hasRange) {
+            d["lineStart"] = Hex64(lineStart);
+            d["lineEnd"] = Hex64(lineEnd);
+            d["funcStart"] = Hex64(funcStart);
+            d["funcEnd"] = Hex64(funcEnd);
+        }
+        m_diag.Info("step", "step_start", d);
+    }
+    if (hasRange) {
         m_client->StepRange(tid, lineStart, lineEnd, funcStart, funcEnd, stepOver, /*freezeOthers=*/true);
     } else {
         m_client->SingleStep(tid, true);
@@ -158,21 +198,20 @@ DapServer::~DapServer() {
         m_client->Disconnect();
     }
     StopLocalAgent();
-    if (m_logFile) {
-        std::fclose(m_logFile);
-        m_logFile = nullptr;
+    if (m_diag.IsEnabled()) {
+        m_diag.Info("session", "adapter_shutdown");
+        m_diag.Close();
     }
 }
 
 void DapServer::Log(const char* fmt, ...) {
-    if (!m_logFile) return;
-    std::lock_guard<std::mutex> lk(m_logMtx);
+    if (!m_diag.IsEnabled()) return;
+    char buf[1024];
     va_list args;
     va_start(args, fmt);
-    std::vfprintf(m_logFile, fmt, args);
-    std::fputc('\n', m_logFile);
-    std::fflush(m_logFile);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
+    m_diag.Info("adapter", buf);
 }
 
 int DapServer::Run() {
@@ -180,8 +219,21 @@ int DapServer::Run() {
     _setmode(_fileno(stdout), _O_BINARY);
 
     std::string diaErr;
-    if (!m_symbols.Init(diaErr)) {
-        Log("SymbolManager::Init failed: %s", diaErr.c_str());
+    bool diaOk = m_symbols.Init(diaErr);
+
+    if (m_diag.IsEnabled()) {
+        char selfPath[MAX_PATH]{};
+        GetModuleFileNameA(nullptr, selfPath, MAX_PATH);
+        Json hdr = Json::MakeObject();
+        hdr["version"] = std::string(kValkyrieVersion);
+        hdr["protocolVersion"] = kProtocolVersion;
+        hdr["adapterPath"] = std::string(selfPath);
+        hdr["msdiaPath"] = m_symbols.GetLoadedMsdiaPath();
+        hdr["diaOk"] = diaOk;
+        if (!diaOk) hdr["diaErr"] = diaErr;
+        hdr["verbose"] = m_diag.IsVerbose();
+        hdr["logPath"] = m_diag.LogPath();
+        m_diag.Write("session", diaOk ? "info" : "err", "session_start", hdr);
     }
 
     m_evtThread = std::thread(&DapServer::EventWorkerLoop, this);
@@ -191,9 +243,32 @@ int DapServer::Run() {
         if (!ReadDapMessage(msg)) {
             break;
         }
-        Log("<< %s", msg.Dump().c_str());
         if (msg.IsObject() && msg["type"].AsString() == "request") {
+            auto t0 = std::chrono::steady_clock::now();
+            std::string cmd = msg.Find("command") ? msg.Find("command")->AsString() : "";
+            int64_t reqSeq = msg.Find("seq") ? msg.Find("seq")->AsInt() : 0;
+            if (m_diag.IsEnabled()) {
+                Json d = Json::MakeObject();
+                d["dir"] = "in";
+                d["cmd"] = cmd;
+                d["seq"] = reqSeq;
+                if (m_diag.IsVerbose() || cmd == "launch" || cmd == "attach" ||
+                    cmd == "setBreakpoints" || cmd == "setFunctionBreakpoints") {
+                    if (const Json* a = msg.Find("arguments")) d["args"] = *a;
+                }
+                m_diag.Info("dap", "request", d);
+            }
             DispatchDapRequest(msg);
+            if (m_diag.IsEnabled()) {
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (ms > 50.0 || m_diag.IsVerbose()) {
+                    Json d = Json::MakeObject();
+                    d["cmd"] = cmd;
+                    d["seq"] = reqSeq;
+                    d["elapsed_ms"] = std::round(ms * 100.0) / 100.0;
+                    m_diag.Write("dap", ms > 50.0 ? "warn" : "info", "request_done", d);
+                }
+            }
         }
     }
 
@@ -246,7 +321,33 @@ bool DapServer::ReadDapMessage(Json& outMsg) {
 
 void DapServer::SendDapMessage(const Json& msg) {
     std::string body = msg.Dump();
-    Log(">> %s", body.c_str());
+    if (m_diag.IsEnabled()) {
+        std::string kind = msg.Find("type") ? msg.Find("type")->AsString() : "";
+        if (kind == "response") {
+            bool ok = msg.Find("success") ? msg.Find("success")->AsBool(true) : true;
+            std::string cmd = msg.Find("command") ? msg.Find("command")->AsString() : "";
+            Json d = Json::MakeObject();
+            d["dir"] = "out";
+            d["cmd"] = cmd;
+            d["request_seq"] = msg.Find("request_seq") ? msg.Find("request_seq")->AsInt() : 0;
+            d["success"] = ok;
+            if (!ok && msg.Find("message")) d["message"] = msg.Find("message")->AsString();
+            if (m_diag.IsVerbose() || !ok) {
+                if (const Json* b = msg.Find("body")) d["body"] = *b;
+            }
+            m_diag.Write("dap", ok ? "info" : "warn", "response", d);
+        } else if (kind == "event") {
+            std::string evName = msg.Find("event") ? msg.Find("event")->AsString() : "";
+            if (m_diag.IsVerbose() || evName == "stopped" || evName == "terminated" ||
+                evName == "exited" || evName == "breakpoint" || evName == "initialized") {
+                Json d = Json::MakeObject();
+                d["dir"] = "out";
+                d["event"] = evName;
+                if (const Json* b = msg.Find("body")) d["body"] = *b;
+                m_diag.Info("dap", evName == "stopped" ? "stopped" : "event", d);
+            }
+        }
+    }
     std::string header = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
 
     std::lock_guard<std::mutex> lk(m_stdoutMtx);
@@ -398,12 +499,21 @@ void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const 
     if (autoStart) {
         std::string startErr;
         if (!StartLocalAgent(agentPath, port, startErr)) {
+            Json d = Json::MakeObject();
+            d["agentPath"] = agentPath;
+            d["port"] = port;
+            d["error"] = startErr;
+            m_diag.Error("session", "auto_start_agent_failed", d);
             SendResponse(seq, cmd, false, Json::MakeObject(), startErr);
             return;
         }
     }
 
     if (!m_client->Connect(host, port, 5000)) {
+        Json d = Json::MakeObject();
+        d["host"] = host;
+        d["port"] = port;
+        m_diag.Error("session", "agent_connect_failed", d);
         SendResponse(seq, cmd, false, Json::MakeObject(),
                      "Could not connect to dbg_agent at " + host + ":" + std::to_string(port));
         return;
@@ -413,8 +523,27 @@ void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const 
     TargetArch arch = TargetArch::Unknown;
     bool alreadyPaused = false;
     if (!m_client->Hello(protoVer, arch, existingPid, alreadyPaused)) {
+        m_diag.Error("session", "agent_hello_failed");
         SendResponse(seq, cmd, false, Json::MakeObject(), "Agent Hello handshake failed");
         return;
+    }
+
+    if (m_diag.IsEnabled()) {
+        Json d = Json::MakeObject();
+        d["mode"] = cmd;
+        d["host"] = host;
+        d["port"] = port;
+        d["autoStart"] = autoStart;
+        d["agentProtoVer"] = protoVer;
+        d["agentArch"] = static_cast<uint32_t>(arch);
+        d["targetDlls"] = targetDlls;
+        d["followChildren"] = followChildren;
+        d["stopOnEntry"] = m_stopOnEntry;
+        Json spArr = Json::MakeArray();
+        for (const auto& s : symPaths) spArr.PushBack(s);
+        d["symbolPaths"] = std::move(spArr);
+        if (const Json* prog = args.Find("program")) d["program"] = prog->AsString();
+        m_diag.Info("session", "agent_connected", d);
     }
 
     std::string err;
@@ -497,6 +626,7 @@ void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
             uint32_t targetPid = 0;
             uint64_t va = 0;
             uint32_t actualLine = reqLine;
+            std::string failReason;
             if (m_symbols.ResolveSourceLine(srcPath, reqLine, targetPid, va, actualLine)) {
                 uint32_t agentBpId = 0;
                 if (m_client->SetBreakpoint(targetPid, va, false, agentBpId)) {
@@ -504,7 +634,28 @@ void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
                     pb.boundAddress = va;
                     pb.actualLine = actualLine;
                     pb.verified = true;
+                } else {
+                    failReason = "agent_set_bp_failed";
                 }
+            } else {
+                failReason = "pending_pdb_or_line_not_found";
+            }
+
+            if (m_diag.IsEnabled()) {
+                Json d = Json::MakeObject();
+                d["id"] = pb.dapId;
+                d["file"] = std::filesystem::path(srcPath).filename().string();
+                d["reqLine"] = reqLine;
+                d["actualLine"] = pb.actualLine;
+                d["verified"] = pb.verified;
+                if (pb.verified) {
+                    d["pid"] = pb.boundPid;
+                    d["va"] = Hex64(pb.boundAddress);
+                    if (pb.actualLine != reqLine) d["snappedDelta"] = static_cast<int64_t>(pb.actualLine) - static_cast<int64_t>(reqLine);
+                } else {
+                    d["reason"] = failReason;
+                }
+                m_diag.Info("bp", pb.verified ? "source_bp_bound" : "source_bp_pending", d);
             }
 
             Json jbp = Json::MakeObject();
@@ -603,8 +754,13 @@ bool DapServer::TryArmEntryPointBreakpoint(uint32_t pid, bool requireTargetExe) 
     std::lock_guard<std::mutex> lk(m_stateMtx);
     m_entryBpPid = pid;
     m_entryBpAddr = entryVA;
-    Log("[adapter] armed stopOnEntry breakpoint on pid=%u @ 0x%llx (isTargetExe=%d)",
-        pid, static_cast<unsigned long long>(entryVA), isTargetExe ? 1 : 0);
+    if (m_diag.IsEnabled()) {
+        Json d = Json::MakeObject();
+        d["pid"] = pid;
+        d["va"] = Hex64(entryVA);
+        d["isTargetExe"] = isTargetExe;
+        m_diag.Info("bp", "entry_bp_armed", d);
+    }
     return true;
 }
 
@@ -1111,6 +1267,16 @@ void DapServer::RebindAllPendingBreakpoints() {
                         }
                     }
                 }
+                if (m_diag.IsEnabled()) {
+                    Json d = Json::MakeObject();
+                    d["id"] = bp.dapId;
+                    d["file"] = std::filesystem::path(bp.sourcePath).filename().string();
+                    d["reqLine"] = bp.requestedLine;
+                    d["actualLine"] = actualLine;
+                    d["pid"] = targetPid;
+                    d["va"] = Hex64(va);
+                    m_diag.Info("bp", "deferred_bp_rebound", d);
+                }
                 Json evBody = Json::MakeObject();
                 evBody["reason"] = "changed";
                 Json jbp = Json::MakeObject();
@@ -1140,6 +1306,14 @@ void DapServer::RebindAllPendingBreakpoints() {
                         }
                     }
                 }
+                if (m_diag.IsEnabled()) {
+                    Json d = Json::MakeObject();
+                    d["id"] = fb.dapId;
+                    d["func"] = fb.name;
+                    d["pid"] = targetPid;
+                    d["va"] = Hex64(va);
+                    m_diag.Info("bp", "deferred_func_bp_rebound", d);
+                }
                 Json evBody = Json::MakeObject();
                 evBody["reason"] = "changed";
                 Json jbp = Json::MakeObject();
@@ -1159,16 +1333,53 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
     case MsgType::EvtModuleLoad: {
         ModuleInfo mod{};
         if (r.ReadModuleInfo(mod)) {
-            bool pdbLoaded = m_symbols.OnModuleLoad(mod, MakeReadMemForPid(mod.pid));
-            Log("[adapter] module loaded (pid=%u): %s @ 0x%llx (target=%u, pdbLoaded=%d)",
-                mod.pid, mod.dllName.c_str(), static_cast<unsigned long long>(mod.baseAddress),
-                mod.isTarget, pdbLoaded ? 1 : 0);
+            PdbLoadReport rep{};
+            bool pdbLoaded = m_symbols.OnModuleLoad(mod, MakeReadMemForPid(mod.pid), &rep);
+            if (m_diag.IsEnabled() && (mod.isTarget || m_diag.IsVerbose())) {
+                Json d = Json::MakeObject();
+                d["pid"] = mod.pid;
+                d["dll"] = mod.dllName;
+                d["base"] = Hex64(mod.baseAddress);
+                d["size"] = mod.imageSize;
+                d["target"] = (mod.isTarget != 0);
+                d["pdbLoaded"] = pdbLoaded;
+                d["pdataCount"] = static_cast<int64_t>(rep.pdataCount);
+                if (!rep.resolvedPdbPath.empty()) d["pdbPath"] = rep.resolvedPdbPath;
+                if (rep.diaHresult != 0) d["diaHresult"] = Hex32(rep.diaHresult);
+                if (rep.guidChecked) {
+                    d["guidMatched"] = rep.guidMatched;
+                    d["ageMatched"] = rep.ageMatched;
+                    if (!rep.guidMatched || !rep.ageMatched) {
+                        d["expectedGuid"] = rep.expectedGuid;
+                        d["actualGuid"] = rep.actualGuid;
+                        d["expectedAge"] = rep.expectedAge;
+                        d["actualAge"] = rep.actualAge;
+                    }
+                }
+                if (mod.isTarget && !pdbLoaded) {
+                    Json sp = Json::MakeArray();
+                    for (const auto& s : rep.searchedPaths) sp.PushBack(s);
+                    d["searchedPaths"] = std::move(sp);
+                }
+                const char* lvl = "info";
+                if (mod.isTarget && (!pdbLoaded || (rep.guidChecked && (!rep.guidMatched || !rep.ageMatched)))) {
+                    lvl = "warn";
+                }
+                m_diag.Write("pdb", lvl,
+                             (rep.guidChecked && (!rep.guidMatched || !rep.ageMatched))
+                                 ? "pdb_guid_mismatch"
+                                 : (pdbLoaded ? "pdb_loaded" : "module_loaded"),
+                             d);
+            }
             if (mod.isTarget) {
+                std::string suffix = pdbLoaded ? " (PDB loaded)" : " (PDB NOT FOUND)";
+                if (pdbLoaded && rep.guidChecked && (!rep.guidMatched || !rep.ageMatched)) {
+                    suffix = " (WARNING: PDB GUID/Age mismatch — rebuild or check symbolPaths!)";
+                }
                 Json outBody = Json::MakeObject();
                 outBody["category"] = "console";
                 outBody["output"] = "[wine-dbg] Loaded target module (pid=" + std::to_string(mod.pid) + "): " +
-                                    mod.dllName + " @ " + Hex64(mod.baseAddress) +
-                                    (pdbLoaded ? " (PDB loaded)\n" : " (PDB NOT FOUND)\n");
+                                    mod.dllName + " @ " + Hex64(mod.baseAddress) + suffix + "\n";
                 SendEvent("output", outBody);
             }
         }
@@ -1226,6 +1437,11 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
     case MsgType::EvtProcessExit: {
         uint32_t exitCode = 0;
         r.ReadU32(exitCode);
+        if (m_diag.IsEnabled()) {
+            Json d = Json::MakeObject();
+            d["exitCode"] = exitCode;
+            m_diag.Info("session", "exit", d);
+        }
         Json exitBody = Json::MakeObject();
         exitBody["exitCode"] = exitCode;
         SendEvent("exited", exitBody);
@@ -1240,6 +1456,25 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
             outBody["category"] = "stdout";
             outBody["output"] = text;
             SendEvent("output", outBody);
+        }
+        break;
+    }
+
+    case MsgType::EvtDiagLog: {
+        uint8_t lvlRaw = 0;
+        std::string comp, msg, details;
+        if (r.ReadU8(lvlRaw) && r.ReadString(comp) && r.ReadString(msg) && r.ReadString(details)) {
+            if (m_diag.IsEnabled()) {
+                const char* lvlStr = (lvlRaw == 2) ? "err" : (lvlRaw == 1 ? "warn" : "info");
+                Json parsed;
+                if (!details.empty()) {
+                    if (!Json::Parse(details, parsed)) {
+                        parsed = Json::MakeObject();
+                        parsed["raw"] = details;
+                    }
+                }
+                m_diag.Write(comp.empty() ? "agent" : comp.c_str(), lvlStr, msg, parsed);
+            }
         }
         break;
     }
@@ -1260,6 +1495,20 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
         if (stop.hasRegs && stop.threadId != 0) {
             m_cachedRegsByTid[stop.threadId] = stop.regs;
         }
+    }
+
+    if (m_diag.IsEnabled() && stop.reason != StopReason::TargetDllLoaded) {
+        Json d = Json::MakeObject();
+        d["reason"] = std::string(StopReasonName(stop.reason));
+        d["pid"] = stop.pid;
+        d["tid"] = stop.threadId;
+        d["rip"] = Hex64(stop.address);
+        if (stop.hasRegs) d["rsp"] = Hex64(stop.regs.rsp);
+        if (stop.exceptionCode != 0) {
+            d["excCode"] = Hex32(stop.exceptionCode);
+            d["firstChance"] = (stop.isFirstChance != 0);
+        }
+        m_diag.Write("step", stop.reason == StopReason::Exception ? "warn" : "info", "agent_stopped", d);
     }
 
     // 1. Initial OS loader breakpoint: hold until DAP client sends configurationDone
@@ -1502,6 +1751,13 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
                 std::lock_guard<std::mutex> lk(m_stateMtx);
                 m_lastStoppedThreadId = reportThreadId;
                 m_threadToPid[reportThreadId] = stop.pid;
+            }
+            if (m_diag.IsEnabled()) {
+                Json d = Json::MakeObject();
+                d["breakTid"] = stop.threadId;
+                d["focusedTid"] = reportThreadId;
+                d["threadCount"] = static_cast<int64_t>(threads.size());
+                m_diag.Info("step", "pause_thread_focus", d);
             }
         }
         break;

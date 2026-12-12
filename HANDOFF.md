@@ -10,9 +10,9 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.5) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos)
-- **Automated Regression Suite (`tools/run_all_tests.py`) — 65/65 passing in ~49 s**
-  - Measured Windows ↔ WSL2 Wine 9.0 steady-state latency: `next` **~2.3 ms**, `stackTrace` **~0.7–4.8 ms**, `locals` **~4.1–4.6 ms**.
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.6) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
+- **Automated Regression Suite (`tools/run_all_tests.py`) — 70/70 passing in ~53 s**
+  - Measured Windows ↔ WSL2 Wine 9.0 steady-state latency: `next` **~2.2–2.3 ms**, `stackTrace` **~0.7–4.8 ms**, `locals` **~4.0–4.9 ms**.
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Next milestone**
 
 ---
@@ -41,7 +41,7 @@ Outputs go to `build\bin\Debug\` and `build\bin\Release\` (`msdia140.dll` is cop
 Output: `vsix\bin\Release\ValkyrieDbg.vsix`.  
 *(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
 
-### Run Full 65-Case Automated Verification (Windows + WSL2 Wine 9.0 + VSIX Parity)
+### Run Full 70-Case Automated Verification (Windows + WSL2 Wine 9.0 + VSIX + Diagnostics)
 ```bat
 python C:\Learning\wine-dll-debugger\tools\run_all_tests.py
 ```
@@ -59,11 +59,12 @@ agent/                      # dbg_agent.exe — pure Win32 Debug API + Winsock2 
   debug_session.hpp/.cpp    # Dedicated Win32 debug-loop thread (DEBUG_PROCESS multi-process, TargetDllLoaded sync, StepRange, stale-BP guard)
   tcp_server.hpp/.cpp       # Single-send() coalesced TCP framing server
 adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA SDK (static CRT /MT)
-  main.cpp                  # CLI: [--log <path>]
+  main.cpp                  # CLI: [--log <path>] [--log-dir <dir>] [--verbose-log]
+  diag_log.hpp              # Structured JSONL Flight Recorder (ISO timestamps, t_ms/dt_ms, rotating 10-session pruning)
   json.hpp                  # Self-contained JSON parser/serializer (zero external deps)
-  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread
-  dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; PDB resolution, x64 .pdata unwinder, .xdata/addr caches, recursive UDT/enum/ptr/array evaluator
-  dap_server.hpp/.cpp       # DAP state machine, 4 KB per-stop memory page cache, cached regs/locals, deadlock-aware Pause
+  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + RPC latency telemetry
+  dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; PDB resolution + GUID/Age verification, x64 .pdata unwinder, .xdata/addr caches, recursive UDT/enum/ptr/array evaluator
+  dap_server.hpp/.cpp       # DAP state machine, 4 KB per-stop memory page cache, cached regs/locals, deadlock-aware Pause, EvtDiagLog ingestion
 vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 18)
   ValkyrieDbg.csproj        # PackageReference VSSDK project bundling Release Native\ binaries + logos
   source.extension.vsixmanifest
@@ -77,7 +78,8 @@ test_harness/
   test_host.cpp             # Dynamic LoadLibrary, --reload-dll, --edge 1..7, 2-8 worker threads, benign SetThreadName SEH noise, --crash, --hang, --infinite
   test_launcher.cpp         # Spawns test_host.exe and exits immediately (simulates Steam/game launcher)
 tools/
-  run_all_tests.py          # Master 65-case Windows + WSL2 Wine 9.0 + VSIX test suite
+  run_all_tests.py          # Master 70-case Windows + WSL2 Wine 9.0 + VSIX + Flight Recorder test suite
+  analyze_log.py            # 1-page diagnostic triage CLI for .jsonl logs and exported ValkyrieDbg_Diagnostics_*.zip bundles
   e2e_test.py / e2e_launcher_test.py / e2e_wine_test.py
 ```
 

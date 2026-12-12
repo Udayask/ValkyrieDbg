@@ -170,6 +170,10 @@ bool SymbolManager::Init(std::string& outErr) {
         outErr = "Failed to load msdia140.dll next to dbg_adapter.exe or on PATH";
         return false;
     }
+    wchar_t modPath[MAX_PATH]{};
+    if (GetModuleFileNameW(m_msdiaModule, modPath, MAX_PATH) > 0) {
+        m_loadedMsdiaPath = WideToUtf8(modPath);
+    }
     return true;
 }
 
@@ -191,12 +195,15 @@ bool SymbolManager::CreateDiaDataSource(IDiaDataSource** outSource) {
     return SUCCEEDED(hr) && *outSource != nullptr;
 }
 
-std::string SymbolManager::FindPdbFile(const ModuleInfo& mod) const {
+std::string SymbolManager::FindPdbFile(const ModuleInfo& mod, std::vector<std::string>* outSearched) const {
     namespace fs = std::filesystem;
 
     // 1. Direct path embedded in PE CodeView record (works seamlessly on local Windows / matching paths)
-    if (!mod.pdbPath.empty() && fs::exists(mod.pdbPath)) {
-        return mod.pdbPath;
+    if (!mod.pdbPath.empty()) {
+        if (outSearched) outSearched->push_back(mod.pdbPath);
+        if (fs::exists(mod.pdbPath)) {
+            return mod.pdbPath;
+        }
     }
 
     // Extract PDB filename from CodeView path or derive from DLL name
@@ -211,6 +218,7 @@ std::string SymbolManager::FindPdbFile(const ModuleInfo& mod) const {
     // 2. Search configured symbol directories (essential for Wine Linux / Android ARM64EC where remote path differs)
     for (const auto& dir : m_symbolPaths) {
         fs::path candidate = fs::path(dir) / pdbFileName;
+        if (outSearched) outSearched->push_back(candidate.string());
         if (fs::exists(candidate)) {
             return candidate.string();
         }
@@ -257,22 +265,27 @@ void SymbolManager::LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem)
     std::memcpy(mod.pdata.data(), pdataBuf.data(), count * sizeof(RuntimeFuncEntry));
 }
 
-bool SymbolManager::OnModuleLoad(const ModuleInfo& modInfo, const ReadMemFn& readMem) {
+bool SymbolManager::OnModuleLoad(const ModuleInfo& modInfo, const ReadMemFn& readMem, PdbLoadReport* outReport) {
     auto mod = std::make_unique<LoadedModule>();
     mod->info = modInfo;
 
+    PdbLoadReport report{};
     // Only load PDBs for target DLLs (or if explicitly found in symbolPaths) to keep startup instant
     bool loadedPdb = false;
     if (modInfo.isTarget) {
-        std::string pdbFile = FindPdbFile(modInfo);
+        std::string pdbFile = FindPdbFile(modInfo, &report.searchedPaths);
+        report.resolvedPdbPath = pdbFile;
         if (!pdbFile.empty()) {
             IDiaDataSource* src = nullptr;
             if (CreateDiaDataSource(&src)) {
                 std::wstring wPdb = Utf8ToWide(pdbFile);
                 HRESULT hr = src->loadDataFromPdb(wPdb.c_str());
+                report.diaHresult = static_cast<uint32_t>(hr);
                 if (SUCCEEDED(hr)) {
                     IDiaSession* sess = nullptr;
-                    if (SUCCEEDED(src->openSession(&sess)) && sess) {
+                    HRESULT hrSess = src->openSession(&sess);
+                    report.diaHresult = static_cast<uint32_t>(hrSess);
+                    if (SUCCEEDED(hrSess) && sess) {
                         sess->put_loadAddress(modInfo.baseAddress);
                         IDiaSymbol* global = nullptr;
                         if (SUCCEEDED(sess->get_globalScope(&global)) && global) {
@@ -280,6 +293,38 @@ bool SymbolManager::OnModuleLoad(const ModuleInfo& modInfo, const ReadMemFn& rea
                             mod->diaSession = sess;
                             mod->globalScope = global;
                             loadedPdb = true;
+                            report.loaded = true;
+
+                            // Verify CodeView RSDS GUID & Age against the loaded PDB
+                            bool hasPeGuid = false;
+                            for (uint8_t b : modInfo.pdbGuid) {
+                                if (b != 0) { hasPeGuid = true; break; }
+                            }
+                            if (hasPeGuid) {
+                                GUID actualG{};
+                                DWORD actualAge = 0;
+                                if (SUCCEEDED(global->get_guid(&actualG))) {
+                                    global->get_age(&actualAge);
+                                    GUID expectedG{};
+                                    std::memcpy(&expectedG, modInfo.pdbGuid, sizeof(GUID));
+                                    auto fmtGuid = [](const GUID& g) {
+                                        char buf[64];
+                                        std::snprintf(buf, sizeof(buf),
+                                                      "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                                                      static_cast<unsigned long>(g.Data1), g.Data2, g.Data3,
+                                                      g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+                                                      g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+                                        return std::string(buf);
+                                    };
+                                    report.guidChecked = true;
+                                    report.expectedGuid = fmtGuid(expectedG);
+                                    report.actualGuid = fmtGuid(actualG);
+                                    report.expectedAge = modInfo.pdbAge;
+                                    report.actualAge = actualAge;
+                                    report.guidMatched = (std::memcmp(&expectedG, &actualG, sizeof(GUID)) == 0);
+                                    report.ageMatched = (actualAge == modInfo.pdbAge);
+                                }
+                            }
                         } else {
                             sess->Release();
                             src->Release();
@@ -293,6 +338,11 @@ bool SymbolManager::OnModuleLoad(const ModuleInfo& modInfo, const ReadMemFn& rea
             }
         }
         LoadModulePdata(*mod, readMem);
+        report.pdataCount = mod->pdata.size();
+    }
+
+    if (outReport) {
+        *outReport = std::move(report);
     }
 
     m_modules[ModuleKey{modInfo.pid, modInfo.baseAddress}] = std::move(mod);
