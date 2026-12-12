@@ -1,0 +1,129 @@
+# ValkyrieDbg — Engineering Handoff
+
+**Repository:** `https://github.com/Udayask/ValkyrieDbg`  
+**Local path:** `C:\Learning\wine-dll-debugger`  
+**Goal:** Build a fast, Visual Studio-integrated C++ debugger for debugging MSVC-compiled PE DLLs (specifically a custom `d3d12.dll` runtime) running locally on Windows, inside **Wine on Linux/WSL2**, and eventually **Wine ARM64EC on Android** via `adb forward`.
+
+---
+
+## 1. Current Status
+
+- **Stage 1 (Local Windows) — Complete & verified**
+- **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.4) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos)
+- **Automated Regression Suite (`tools/run_all_tests.py`) — 28/28 passing in ~20 s**
+  - Measured Windows ↔ WSL2 Wine 9.0 steady-state latency: `next` **~2.5 ms**, `stackTrace` **~4.8 ms**, `locals` **~4.1 ms**.
+- **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Next milestone**
+
+---
+
+## 2. Machine & Build Commands
+
+### Installed Toolchain on Dev Machine
+- Visual Studio 18 Community (`C:\Program Files\Microsoft Visual Studio\18\Community`) with MSVC `14.52.37025` (x64, x86, ARM64, and **ARM64EC** toolsets), DIA SDK, VSSDK, and `.NET Framework 4.7.2` targeting pack.
+- CMake 4.2 + Ninja (`Ninja Multi-Config`).
+- WSL2 `Ubuntu-24.04` with Wine 9.0 (`/usr/bin/wine` — note: command is `wine`, not `wine64`).
+
+### Build Native C++ Binaries
+```bat
+"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+cmake -S C:\Learning\wine-dll-debugger -B C:\Learning\wine-dll-debugger\build -G "Ninja Multi-Config"
+cmake --build C:\Learning\wine-dll-debugger\build --config Debug
+cmake --build C:\Learning\wine-dll-debugger\build --config Release --target dbg_agent dbg_adapter
+```
+Outputs go to `build\bin\Debug\` and `build\bin\Release\` (`msdia140.dll` is copied automatically beside `dbg_adapter.exe`).
+
+### Build the VSIX Extension (`ValkyrieDbg.vsix`)
+```powershell
+& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" "C:\Learning\wine-dll-debugger\vsix\ValkyrieDbg.csproj" /t:Restore /p:Configuration=Release
+& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" "C:\Learning\wine-dll-debugger\vsix\ValkyrieDbg.csproj" /t:Rebuild /p:Configuration=Release /v:minimal
+```
+Output: `vsix\bin\Release\ValkyrieDbg.vsix`.  
+*(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
+
+### Run Full 28-Case Automated Verification (Windows + WSL2 Wine 9.0 + VSIX Parity)
+```bat
+python C:\Learning\wine-dll-debugger\tools\run_all_tests.py
+```
+
+---
+
+## 3. Repository & Architecture Map
+
+```text
+protocol/
+  wire_protocol.hpp         # Binary TCP protocol v2 (TargetArch, per-PID routing, StepRange, embedded X64Regs in EvtStopped)
+agent/                      # dbg_agent.exe — pure Win32 Debug API + Winsock2 (static CRT /MT)
+  main.cpp                  # CLI: --port <port>
+  pe_inspector.hpp/.cpp     # Reads PE Export name + CodeView RSDS PDB GUID/Age/path via ReadProcessMemory
+  debug_session.hpp/.cpp    # Dedicated Win32 debug-loop thread (DEBUG_PROCESS multi-process, TargetDllLoaded sync, StepRange, stale-BP guard)
+  tcp_server.hpp/.cpp       # Single-send() coalesced TCP framing server
+adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA SDK (static CRT /MT)
+  main.cpp                  # CLI: [--log <path>]
+  json.hpp                  # Self-contained JSON parser/serializer (zero external deps)
+  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread
+  dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; PDB resolution, x64 .pdata unwinder, .xdata/addr caches, recursive UDT/enum/ptr/array evaluator
+  dap_server.hpp/.cpp       # DAP state machine, 4 KB per-stop memory page cache, cached regs/locals, deadlock-aware Pause
+vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 18)
+  ValkyrieDbg.csproj        # PackageReference VSSDK project bundling Release Native\ binaries + logos
+  source.extension.vsixmanifest
+  ValkyrieCommands.vsct     # Debug menu (guidVSDebugGroup:IDM_DEBUG_MENU), Tools menu, ValkyrieDbg toolbar, Ctrl+Shift+Alt+V
+  ValkyriePackage.cs / ValkyrieLaunchCommand.cs
+  LaunchConfig.cs           # Persists %LocalAppData%\ValkyrieDbg\last_launch.json, writes active_launch.json, Win->WSL Z:\ converter, TCP ping
+  LaunchDialog.xaml/.cs     # Flashy dark-glass Skunkworks WPF launch dialog
+  Resources/                # SkunkworksLogo.png (256), SkunkworksLogo128.png (128), SkunkworksIcon16.png (16)
+test_harness/
+  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, nested structs/enums, multi-threaded draws, --crash AV, --hang fence spin)
+  test_host.cpp             # Dynamic LoadLibrary, 2-4 worker threads, benign SetThreadName SEH noise, --crash, --hang, --infinite
+  test_launcher.cpp         # Spawns test_host.exe and exits immediately (simulates Steam/game launcher)
+tools/
+  run_all_tests.py          # Master 28-case Windows + WSL2 Wine 9.0 + VSIX test suite
+  e2e_test.py / e2e_launcher_test.py / e2e_wine_test.py
+```
+
+---
+
+## 4. Critical Invariants & Hard-Won Fixes (Do Not Regress)
+
+1. **Single-`send()` TCP framing (`agent/tcp_server.cpp`, `adapter/tcp_client.cpp`):** Always coalesce `FrameHeader + payload` into one buffer and one `send()` call. Splitting header and payload into two `send()` calls triggers Linux's 40 ms TCP Delayed ACK on every RPC (caused 1,233 ms `stackTrace` in Wine; coalescing + caching brought it to < 5 ms).
+2. **Static CRT (`/MTd`/`/MT`) & Embedded Debug Info (`/Z7` + `/DEBUG:FULL`) in `CMakeLists.txt`:**
+   - Wine does not ship Microsoft Debug CRT DLLs (`ucrtbased.dll`, `VCRUNTIME140D.dll`); static CRT makes `dbg_agent.exe` and test binaries self-contained on Linux Wine and Android Wine.
+   - `/Z7` avoids `mspdbsrv.exe` IPC errors while `/DEBUG:FULL` still emits full `.pdb` files.
+3. **Zero-registration DIA loading (`adapter/dia_symbols.cpp`):** `msdia140.dll` is loaded via `LoadLibraryW` + `DllGetClassObject` from `dbg_adapter.exe`'s directory so `regsvr32` / admin rights are never required.
+4. **Multi-process `(pid, baseAddress)` keying (`agent/debug_session.cpp`, `adapter/dia_symbols.cpp`):** Under Wine, both `test_launcher.exe` and spawned `test_host.exe` load at `0x140000000`. All modules, breakpoints, and memory reads are keyed by PID. When a launcher exits while child processes remain, `CleanupProcess` removes only the launcher and keeps the session alive.
+5. **`EXCEPTION_BREAKPOINT` handler order (`agent/debug_session.cpp`):**
+   1. `proc->pauseRequested` → `StopReason::Pause`
+   2. `proc->breakpoints.find(excAddr)` (active user/internal BP, with mid-rearm sibling guard)
+   3. `!proc->sawInitialBreakpoint` → `Entry` / child `TargetDllLoaded` (MUST come *after* step 2 so during `DebugActiveProcess` attach, a worker thread hitting a bound DLL BP before `ntdll!DbgUiRemoteBreakin` isn't swallowed as `Entry`)
+   4. `proc->recentlyRemovedBreakpoints` + restored byte check → silently rewind `RIP` and continue stale multi-thread breakpoint hits.
+6. **`StepRange` prolog safety (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Never detect a `CALL` solely via `ctx.Rsp < startRsp` (breaks on function prologs like `main()` executing `sub rsp, 0x180`). Always verify `outsideFunc` (`[funcStart, funcEnd)`), `ctx.Rsp + 8 == prevRsp`, and `retAddr ∈ [funcStart, funcEnd)`.
+7. **Comment/blank-line breakpoint snapping (`adapter/dia_symbols.cpp`):** DIA's `findLinesByLinenum` snaps backward; `ResolveSourceLine` probes forward up to +15 lines so breakpoints snap forward like native Visual Studio.
+8. **Visual Studio `DebugAdapterHost` & VSCT quirks:**
+   - `launch.json` MUST include `"languageMappings"` with C++ GUID `3A12D0B7-C26C-11D0-B442-00A0244A1DD2`, otherwise VS never sends `setBreakpoints` for `.cpp` files.
+   - `stopOnEntry` MUST emit DAP `"reason": "step"` (VS `DebugAdapterHost` auto-continues `"reason": "entry"`).
+   - Visual Studio's **Debug** menu in VSCT is `guidVSDebugGroup` (`{C9DD4A58-47FB-11D2-83E7-00C04F9902C1}`) / `IDM_DEBUG_MENU` (`0x0401`), **not** `guidSHLMainMenu`.
+9. **Deadlock-aware `Pause` (`adapter/dap_server.cpp`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL.
+
+---
+
+## 5. Next Milestone: Stage 3 — ARM64EC & Android Wine (`adb forward`)
+
+Suggested implementation order:
+
+1. **Wire Protocol (`protocol/wire_protocol.hpp`):**
+   - Bump `kProtocolVersion` to 3 and add `Arm64Regs` (`x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`) alongside `X64Regs` (note `TargetArch::ARM64EC = 2` is already defined).
+   - Carry arch-tagged register blobs in `GetRegs` and `EvtStopped`.
+2. **ARM64EC PE Code-Map Inspection (`agent/pe_inspector.cpp`):**
+   - Read `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG` → `CHPEMetadataPointer` → `IMAGE_ARM64EC_METADATA` (`CodeMap`, `CodeMapCount`) to classify any RVA in a loaded module as **x64 emulated code** vs **ARM64EC native code** (crucial because an ARM64EC process runs x64 game code calling into native ARM64EC `d3d12.dll` code!).
+3. **ARM64EC Breakpoints & Stepping (`agent/debug_session.cpp`):**
+   - Use `0xCC` (1 byte) for x64 code ranges and `0xD43E0000` (`BRK #0xF000`, 4 bytes, little-endian) for ARM64EC native code ranges; save/restore 4 bytes accordingly and mask all 4 bytes in `ReadMemory`.
+   - Use `ARM64EC_NT_CONTEXT` / `CONTEXT_ARM64` when compiled for ARM64EC (`#if defined(_M_ARM64EC) || defined(_M_ARM64)`).
+   - Hardware single-step on ARM64 uses `CPSR` bit 21 (`SS` / `0x00200000`) — verify behavior under Android Wine; if Wine ARM64 doesn't forward `CPSR.SS`, implement a lightweight ARM64 next-PC decoder (`B`, `BL`, `BR`, `BLR`, `RET`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `B.cond`) with one-shot `BRK #0xF000` software stepping.
+4. **ARM64EC Build Target (`CMakeLists.txt`):**
+   - Add an ARM64EC preset/build command for `dbg_agent.exe` using MSVC's installed `arm64ec` toolset (`vcvarsamd64_arm64.bat` + `/arm64EC` + `/MACHINE:ARM64EC`).
+5. **ARM64 Stack Unwinding & Locals (`adapter/dia_symbols.cpp`):**
+   - Implement ARM64 `.pdata` packed & unpacked `.xdata` unwind records (`IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY`), plus `CV_ARM64_*` register IDs (`CV_ARM64_X0..X29`, `CV_ARM64_SP`, `CV_ARM64_LR`, `CV_ARM64_PC`) in `ResolveRegValue`.
+6. **Optional UX Enhancements (`adapter/` & `vsix/`):**
+   - PDB GUID/Age mismatch warning on `EvtModuleLoad` (compare `ModuleInfo.pdbGuid`/`pdbAge` against `IDiaSymbol::get_guid`/`get_age`).
+   - Built-in pretty-printers for MSVC `std::string`, `std::vector`, `std::atomic` in `FormatTypedValue`.
+   - Attach-to-PID tab (using `ListProcesses` RPC) and one-click `adb forward` helper inside `ValkyrieDbg` VSIX.
