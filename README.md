@@ -35,6 +35,7 @@ From a Visual Studio x64 Developer Command Prompt:
 ```bat
 cmake -S . -B build -G "Ninja Multi-Config"
 cmake --build build --config Debug
+cmake --build build --config RelWithDebInfo
 cmake --build build --config Release --target dbg_agent dbg_adapter
 ```
 
@@ -47,12 +48,17 @@ msbuild vsix\ValkyrieDbg.csproj /t:Restore /p:Configuration=Release
 msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release
 ```
 
-Output: `vsix\bin\Release\ValkyrieDbg.vsix` (installs into VS 2022 and VS 18).
+Output: `vsix\bin\Release\ValkyrieDbg.vsix` (v1.0.7 — installs into VS 2022 and VS 18).
 
-## Run the 70-Case Automated Test Suite (Windows + WSL2 Wine 9.0 + VSIX + Diagnostics)
+## Run the 1,962-Case Tiered Automated Test Suite (Windows + WSL2 Wine 9.0 + `/O2` + VSIX)
 
 ```bat
-python tools\run_all_tests.py
+python tools\run_all_tests.py --tier smoke --jobs 8     #   30 cases (~4s)   — fast PR sanity check
+python tools\run_all_tests.py --tier core --jobs 8      #  160 cases (~24s)  — full handcrafted regression suite
+python tools\run_all_tests.py --tier wine --jobs 8      #   22 cases (~15s)  — WSL2 Wine 9.0 integration & soak
+python tools\run_all_tests.py --tier matrix --jobs 8    # 1802 cases (~2.5m) — full cross-axis combinatorial matrix
+python tools\run_all_tests.py --tier full --jobs 8      # 1962 cases (~2.7m) — complete core + matrix verification
+python tools\run_all_tests.py --list-counts             # print tier breakdown
 ```
 
 ## Analyze a User Bug Report / Flight-Recorder Log
@@ -62,7 +68,7 @@ python tools\analyze_log.py "%LocalAppData%\ValkyrieDbg\logs"
 python tools\analyze_log.py ValkyrieDbg_Diagnostics_20261212_231500.zip
 ```
 
-Covers launch/launcher/attach, deferred & `DllMain` breakpoints, `FreeLibrary`+`LoadLibrary` DLL reload, unfiltered `targetDlls=""`, full C++ type inspection (signed/unsigned/float/char/nullptr/double-pointer/references/unions/inheritance/nested structs/lexical blocks/enums/registers), hard stepping & unwinding (prolog `F10`, recursive `F10` Step Over, 8 KB `__chkstk` frames, leaf unwinding, multi-call single line, indirect function pointers, loops, 4-level `Shift+F11`), exceptions (Write/Read AV, Div-by-Zero, `__debugbreak()`, caught C++ `try/catch`, benign `SetThreadName`), 8-thread contention, cross-4 KB-page reads, 7 live **WSL2 Wine 9.0** integration tests, and VSIX binary parity.
+Covers launch/launcher/3-level grandchild/dual-child/attach/clean `Detach` (`terminateDebuggee=false`), deferred & `DllMain` (`PROCESS_ATTACH`/`DETACH`) breakpoints, `FreeLibrary`+`LoadLibrary` DLL reload, multi-DLL & zero-export DLL inspection, `/O2 /Ob2` optimized debugging (live-range `XMM0..15` floats/doubles, 8/16-bit GPRs, `__forceinline` templates, shared header multi-site BPs, `UWOP_SET_FPREG` frame-pointer unwinding), full C++ type inspection (bitfields, `wchar_t*`, typedef chains, shadowed lexical blocks, base-class `this->` & static/global eval, raw pointer `ptr[i]` indexing, UTF-16 surrogates, `NaN`/`Inf` JSON safety), hard stepping & unwinding (prolog `F10`, recursive `F10` Step Over & `Shift+F11` Step Out, 8 KB `__chkstk` frames, `qsort` OS callbacks, cross-page structs), exceptions (Write/Read AV, Div-by-Zero, `UD2` Illegal Instruction, `__debugbreak()`, caught C++ `try/catch`, benign `SetThreadName`), persistent agent reuse & abrupt TCP disconnect recovery, 8-thread contention, 22+ handcrafted & 900+ matrix **WSL2 Wine 9.0** cases (50-step soak `p50=2.43 ms`), and VSIX binary parity.
 
 ## Remote Wine (WSL2 / Linux) & Android Usage
 

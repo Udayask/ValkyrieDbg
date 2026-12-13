@@ -55,6 +55,43 @@ std::string EscapeJsonStr(const std::string& s) {
 constexpr uint8_t kX64Int3 = 0xCC;
 constexpr DWORD kX64TrapFlag = 0x100;
 
+void CopyContextToX64Regs(const CONTEXT& ctx, X64Regs& out) {
+    out.rax = ctx.Rax;
+    out.rbx = ctx.Rbx;
+    out.rcx = ctx.Rcx;
+    out.rdx = ctx.Rdx;
+    out.rsi = ctx.Rsi;
+    out.rdi = ctx.Rdi;
+    out.rbp = ctx.Rbp;
+    out.rsp = ctx.Rsp;
+    out.r8 = ctx.R8;
+    out.r9 = ctx.R9;
+    out.r10 = ctx.R10;
+    out.r11 = ctx.R11;
+    out.r12 = ctx.R12;
+    out.r13 = ctx.R13;
+    out.r14 = ctx.R14;
+    out.r15 = ctx.R15;
+    out.rip = ctx.Rip;
+    out.eflags = ctx.EFlags;
+    out.xmmLow[0] = ctx.Xmm0.Low;
+    out.xmmLow[1] = ctx.Xmm1.Low;
+    out.xmmLow[2] = ctx.Xmm2.Low;
+    out.xmmLow[3] = ctx.Xmm3.Low;
+    out.xmmLow[4] = ctx.Xmm4.Low;
+    out.xmmLow[5] = ctx.Xmm5.Low;
+    out.xmmLow[6] = ctx.Xmm6.Low;
+    out.xmmLow[7] = ctx.Xmm7.Low;
+    out.xmmLow[8] = ctx.Xmm8.Low;
+    out.xmmLow[9] = ctx.Xmm9.Low;
+    out.xmmLow[10] = ctx.Xmm10.Low;
+    out.xmmLow[11] = ctx.Xmm11.Low;
+    out.xmmLow[12] = ctx.Xmm12.Low;
+    out.xmmLow[13] = ctx.Xmm13.Low;
+    out.xmmLow[14] = ctx.Xmm14.Low;
+    out.xmmLow[15] = ctx.Xmm15.Low;
+}
+
 } // namespace
 
 DebugSession::DebugSession(EventCallback onEvent) : m_onEvent(std::move(onEvent)) {}
@@ -155,6 +192,35 @@ void DebugSession::DebugLoopMain() {
             DWORD exitCode = ev.u.ExitProcess.dwExitCode;
             ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continueStatus);
             CleanupProcess(ev.dwProcessId);
+
+            // Fast game launchers (e.g. Steam / test_launcher.exe) can exit 1-15ms BEFORE Windows
+            // delivers CREATE_PROCESS_DEBUG_EVENT for the spawned child game (in both filtered and
+            // unfiltered targetDlls modes). Poll briefly before declaring the debug session ended!
+            if (m_processes.empty() && m_followChildren && !m_terminating) {
+                auto graceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+                while (m_processes.empty() && !m_shutdown && !m_terminating &&
+                       std::chrono::steady_clock::now() < graceEnd) {
+                    DEBUG_EVENT childEv{};
+                    if (WaitForDebugEvent(&childEv, 25)) {
+                        DWORD cStatus = DBG_CONTINUE;
+                        bool cPause = false;
+                        HandleDebugEvent(childEv, cStatus, cPause);
+                        if (cPause && m_attached) {
+                            m_pausedPid = childEv.dwProcessId;
+                            m_pausedTid = childEv.dwThreadId;
+                            m_continueStatus = cStatus;
+                            WaitWhilePaused();
+                            if (m_attached) {
+                                ContinueDebugEvent(m_pausedPid, m_pausedTid, m_continueStatus);
+                            }
+                        } else {
+                            ContinueDebugEvent(childEv.dwProcessId, childEv.dwThreadId, cStatus);
+                        }
+                        break;
+                    }
+                }
+            }
+
             if (m_processes.empty()) {
                 ByteWriter w;
                 w.WriteU32(exitCode);
@@ -171,6 +237,77 @@ void DebugSession::DebugLoopMain() {
             WaitWhilePaused();
             if (m_attached) {
                 ContinueDebugEvent(m_pausedPid, m_pausedTid, m_continueStatus);
+                if (m_pendingBreakOnResume && !m_detachAfterResume && !m_processes.empty()) {
+                    m_pendingBreakOnResume = false;
+                    ProcessRecord* target = nullptr;
+                    for (auto& [pid, proc] : m_processes) {
+                        for (const auto& [base, mod] : proc->modules) {
+                            if (mod.isTarget) { target = proc.get(); break; }
+                        }
+                        if (target) break;
+                    }
+                    if (!target) target = m_processes.begin()->second.get();
+                    if (target && target->hProcess) {
+                        target->pauseRequested = true;
+                        DebugBreakProcess(target->hProcess);
+                    }
+                }
+                if (m_detachAfterResume) {
+                    m_detachAfterResume = false;
+                    // Drain any queued sibling-thread 0xCC hits or in-flight ntdll!DbgUiRemoteBreakin
+                    // before calling DebugActiveProcessStop so the detached process never crashes with 0x80000003!
+                    auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+                    while (std::chrono::steady_clock::now() < drainDeadline) {
+                        bool anyWaitingInit = false;
+                        for (const auto& [dpid, dproc] : m_processes) {
+                            if (dproc && !dproc->sawInitialBreakpoint) { anyWaitingInit = true; break; }
+                        }
+                        DEBUG_EVENT dev{};
+                        if (!WaitForDebugEvent(&dev, anyWaitingInit ? 25 : 15)) {
+                            if (!anyWaitingInit) break;
+                            continue;
+                        }
+                        DWORD st = DBG_CONTINUE;
+                        if (dev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
+                            DWORD ecode = dev.u.Exception.ExceptionRecord.ExceptionCode;
+                            uint64_t eaddr = reinterpret_cast<uint64_t>(dev.u.Exception.ExceptionRecord.ExceptionAddress);
+                            auto* dp = ResolveProcess(dev.dwProcessId);
+                            if (ecode == EXCEPTION_BREAKPOINT && dp) {
+                                if (dp->recentlyRemovedBreakpoints.count(eaddr)) {
+                                    auto tit = dp->threads.find(dev.dwThreadId);
+                                    if (tit != dp->threads.end() && tit->second.handle) {
+                                        CONTEXT rctx{};
+                                        rctx.ContextFlags = CONTEXT_CONTROL;
+                                        if (GetThreadContext(tit->second.handle, &rctx)) {
+                                            rctx.Rip = eaddr;
+                                            SetThreadContext(tit->second.handle, &rctx);
+                                        }
+                                    }
+                                    st = DBG_CONTINUE;
+                                } else if (!dp->sawInitialBreakpoint) {
+                                    dp->sawInitialBreakpoint = true;
+                                    st = DBG_CONTINUE;
+                                } else {
+                                    st = DBG_EXCEPTION_NOT_HANDLED;
+                                }
+                            } else if (ecode != EXCEPTION_SINGLE_STEP) {
+                                st = DBG_EXCEPTION_NOT_HANDLED;
+                            }
+                        } else if (dev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && dev.u.CreateProcessInfo.hFile) {
+                            CloseHandle(dev.u.CreateProcessInfo.hFile);
+                        } else if (dev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && dev.u.LoadDll.hFile) {
+                            CloseHandle(dev.u.LoadDll.hFile);
+                        }
+                        ContinueDebugEvent(dev.dwProcessId, dev.dwThreadId, st);
+                    }
+                    DebugSetProcessKillOnExit(FALSE);
+                    std::vector<uint32_t> pids;
+                    for (const auto& [pid, p] : m_processes) pids.push_back(pid);
+                    for (uint32_t pid : pids) {
+                        DebugActiveProcessStop(pid);
+                    }
+                    ResetAllState();
+                }
             }
         } else if (m_attached) {
             ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continueStatus);
@@ -281,6 +418,7 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 EmitEvent(MsgType::EvtModuleLoad, w);
 
                 if (mod.isTarget) {
+                    proc->sawTargetDll = true;
                     std::fprintf(stderr, "[agent] target DLL loaded (pid=%u): %s @ 0x%llx (pdb=%s)\n",
                                  ev.dwProcessId, mod.dllName.c_str(),
                                  static_cast<unsigned long long>(mod.baseAddress),
@@ -951,33 +1089,17 @@ void DebugSession::EmitDiag(DiagLevel level, const char* comp, const std::string
 }
 
 void DebugSession::EmitStopped(const StoppedInfo& info) {
+    m_pausedForUser = (info.reason != StopReason::TargetDllLoaded && info.reason != StopReason::Entry);
     StoppedInfo copy = info;
     if (!copy.hasRegs && copy.threadId != 0) {
         if (auto* proc = ResolveProcess(copy.pid)) {
             auto tIt = proc->threads.find(copy.threadId);
             if (tIt != proc->threads.end() && tIt->second.handle) {
                 CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+                ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL | CONTEXT_FLOATING_POINT;
                 if (GetThreadContext(tIt->second.handle, &ctx)) {
                     copy.hasRegs = 1;
-                    copy.regs.rax = ctx.Rax;
-                    copy.regs.rbx = ctx.Rbx;
-                    copy.regs.rcx = ctx.Rcx;
-                    copy.regs.rdx = ctx.Rdx;
-                    copy.regs.rsi = ctx.Rsi;
-                    copy.regs.rdi = ctx.Rdi;
-                    copy.regs.rbp = ctx.Rbp;
-                    copy.regs.rsp = ctx.Rsp;
-                    copy.regs.r8 = ctx.R8;
-                    copy.regs.r9 = ctx.R9;
-                    copy.regs.r10 = ctx.R10;
-                    copy.regs.r11 = ctx.R11;
-                    copy.regs.r12 = ctx.R12;
-                    copy.regs.r13 = ctx.R13;
-                    copy.regs.r14 = ctx.R14;
-                    copy.regs.r15 = ctx.R15;
-                    copy.regs.rip = ctx.Rip;
-                    copy.regs.eflags = ctx.EFlags;
+                    CopyContextToX64Regs(ctx, copy.regs);
                 }
             }
         }
@@ -1033,9 +1155,17 @@ void DebugSession::ResetAllState() {
     m_processes.clear();
     m_threadToPid.clear();
     m_rootPid = 0;
-    m_attached = false;
+    {
+        std::lock_guard<std::mutex> lk(m_idleMtx);
+        m_attached = false;
+    }
+    m_idleCv.notify_all();
     m_isPaused = false;
+    m_pausedForUser = false;
+    m_pendingBreakOnResume = false;
     m_resumeRequested = false;
+    m_detachAfterResume = false;
+    m_terminating = false;
     m_pausedPid = 0;
     m_pausedTid = 0;
 }
@@ -1063,6 +1193,7 @@ bool DebugSession::DoLaunch(const std::string& exePath, const std::string& args,
     mutableCmd.push_back('\0');
 
     DWORD creationFlags = followChildren ? DEBUG_PROCESS : DEBUG_ONLY_THIS_PROCESS;
+    m_followChildren = followChildren;
     BOOL ok = CreateProcessA(
         exePath.c_str(),
         mutableCmd.data(),
@@ -1143,13 +1274,14 @@ bool DebugSession::Attach(uint32_t pid, const std::string& targetDllsCsv, std::s
     return ok;
 }
 
-bool DebugSession::Continue(uint32_t threadId) {
+bool DebugSession::Continue(uint32_t /*threadId*/) {
     bool ok = false;
     RunOnDebugThread([&] {
         if (!m_attached || !m_isPaused) {
             return;
         }
-        uint32_t tid = (threadId != 0) ? threadId : m_pausedTid;
+        // Always check m_pausedTid for active BP re-arming (even if UI selected another thread before F5!)
+        uint32_t tid = m_pausedTid;
         auto* proc = ResolveProcess(m_pausedPid);
         if (proc) {
             auto tIt = proc->threads.find(tid);
@@ -1198,6 +1330,22 @@ bool DebugSession::SingleStep(uint32_t threadId, bool freezeOthers) {
 
         if (freezeOthers) {
             SuspendOtherThreads(*proc, tid);
+        } else if (tid != m_pausedTid && m_pausedPid == proc->pid) {
+            // If stepping a sibling thread while m_pausedTid sits on an active 0xCC BP,
+            // keep m_pausedTid suspended for this single step so it doesn't re-hit immediately.
+            auto ptIt = proc->threads.find(m_pausedTid);
+            if (ptIt != proc->threads.end() && ptIt->second.handle) {
+                CONTEXT pctx{};
+                pctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(ptIt->second.handle, &pctx)) {
+                    auto pbp = proc->breakpoints.find(pctx.Rip);
+                    if (pbp != proc->breakpoints.end() && pbp->second.active) {
+                        if (SuspendThread(ptIt->second.handle) != static_cast<DWORD>(-1)) {
+                            proc->suspendedThreads.push_back(m_pausedTid);
+                        }
+                    }
+                }
+            }
         }
 
         auto bpIt = proc->breakpoints.find(ctx.Rip);
@@ -1257,6 +1405,20 @@ bool DebugSession::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t ra
 
         if (freezeOthers) {
             SuspendOtherThreads(*proc, tid);
+        } else if (tid != m_pausedTid && m_pausedPid == proc->pid) {
+            auto ptIt = proc->threads.find(m_pausedTid);
+            if (ptIt != proc->threads.end() && ptIt->second.handle) {
+                CONTEXT pctx{};
+                pctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(ptIt->second.handle, &pctx)) {
+                    auto pbp = proc->breakpoints.find(pctx.Rip);
+                    if (pbp != proc->breakpoints.end() && pbp->second.active) {
+                        if (SuspendThread(ptIt->second.handle) != static_cast<DWORD>(-1)) {
+                            proc->suspendedThreads.push_back(m_pausedTid);
+                        }
+                    }
+                }
+            }
         }
 
         auto bpIt = proc->breakpoints.find(ctx.Rip);
@@ -1285,6 +1447,10 @@ bool DebugSession::Pause() {
             return;
         }
         if (m_isPaused) {
+            if (!m_pausedForUser) {
+                // Currently inside an internal Entry/TargetDllLoaded micro-pause: break immediately once it resumes!
+                m_pendingBreakOnResume = true;
+            }
             ok = true;
             return;
         }
@@ -1310,7 +1476,10 @@ bool DebugSession::Pause() {
 
 bool DebugSession::Terminate() {
     bool ok = false;
+    bool wasAttached = false;
     RunOnDebugThread([&] {
+        wasAttached = m_attached.load();
+        m_terminating = true;
         for (auto& [pid, proc] : m_processes) {
             if (proc && proc->hProcess) {
                 TerminateProcess(proc->hProcess, 0);
@@ -1321,7 +1490,92 @@ bool DebugSession::Terminate() {
         }
         ok = true;
     });
+    // Wait briefly for EXIT_PROCESS_DEBUG_EVENT to drain so immediate relaunch on persistent agent never races!
+    if (wasAttached) {
+        std::unique_lock<std::mutex> lk(m_idleMtx);
+        bool drained = m_idleCv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return !m_attached.load(); });
+        if (!drained) {
+            lk.unlock();
+            RunOnDebugThread([&] {
+                for (auto& [pid, proc] : m_processes) {
+                    if (proc && proc->hProcess) {
+                        TerminateProcess(proc->hProcess, 1);
+                    }
+                    DebugActiveProcessStop(pid);
+                }
+                ResetAllState();
+            });
+        }
+    }
     return ok;
+}
+
+bool DebugSession::Detach() {
+    bool ok = false;
+    bool waitDetach = false;
+    RunOnDebugThread([&] {
+        if (!m_attached) {
+            ok = true;
+            return;
+        }
+        // Restore every patched 0xCC byte, clear trap flags, and resume suspended threads across all processes
+        for (auto& [pid, proc] : m_processes) {
+            if (!proc) continue;
+            ClearRangeStep(*proc);
+            for (const auto& [bpAddr, bp] : proc->breakpoints) {
+                if (bp.active) {
+                    PatchBreakpointByte(*proc, bpAddr, bp.originalByte);
+                    proc->recentlyRemovedBreakpoints.insert(bpAddr);
+                }
+            }
+            proc->breakpoints.clear();
+            proc->rearmBpAddr = 0;
+            proc->rearmThreadId = 0;
+            proc->rearmResumeAfter = false;
+            proc->pauseRequested = false;
+            for (const auto& [tid, tr] : proc->threads) {
+                if (tr.handle) {
+                    CONTEXT ctx{};
+                    ctx.ContextFlags = CONTEXT_CONTROL;
+                    if (GetThreadContext(tr.handle, &ctx) && (ctx.EFlags & kX64TrapFlag)) {
+                        ctx.EFlags &= ~kX64TrapFlag;
+                        SetThreadContext(tr.handle, &ctx);
+                    }
+                }
+            }
+            ResumeSuspendedThreads(*proc);
+        }
+
+        if (m_isPaused) {
+            // Must ContinueDebugEvent BEFORE DebugActiveProcessStop so target doesn't remain halted
+            m_continueStatus = DBG_CONTINUE;
+            m_detachAfterResume = true;
+            m_resumeRequested = true;
+            waitDetach = true;
+        } else {
+            DebugSetProcessKillOnExit(FALSE);
+            std::vector<uint32_t> pids;
+            for (const auto& [pid, p] : m_processes) pids.push_back(pid);
+            for (uint32_t pid : pids) {
+                DebugActiveProcessStop(pid);
+            }
+            ResetAllState();
+        }
+        ok = true;
+    });
+
+    if (waitDetach) {
+        std::unique_lock<std::mutex> lk(m_idleMtx);
+        m_idleCv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return !m_attached.load(); });
+    }
+    return ok;
+}
+
+void DebugSession::OnClientDisconnected() {
+    if (m_attached.load()) {
+        std::fprintf(stderr, "[agent] client dropped while attached; cleaning up debuggee so agent stays ready\n");
+        Terminate();
+    }
 }
 
 bool DebugSession::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, uint32_t& outBpId) {
@@ -1370,7 +1624,7 @@ bool DebugSession::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal
     return ok;
 }
 
-bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address) {
+bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal) {
     bool ok = false;
     RunOnDebugThread([&] {
         auto* proc = ResolveProcess(pid);
@@ -1382,6 +1636,20 @@ bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address) {
         if (it == proc->breakpoints.end()) {
             ok = true;
             return;
+        }
+        // Preserve co-located breakpoints: removing an internal BP must not destroy a user BP (and vice versa)
+        if (isInternal) {
+            it->second.isInternal = false;
+            if (it->second.userVisible) {
+                ok = true;
+                return;
+            }
+        } else {
+            it->second.userVisible = false;
+            if (it->second.isInternal) {
+                ok = true;
+                return;
+            }
         }
         if (it->second.active) {
             PatchBreakpointByte(*proc, address, it->second.originalByte);
@@ -1448,28 +1716,11 @@ bool DebugSession::GetRegs(uint32_t threadId, X64Regs& outRegs) {
             return;
         }
         CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL;
+        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL | CONTEXT_FLOATING_POINT;
         if (!GetThreadContext(it->second.handle, &ctx)) {
             return;
         }
-        outRegs.rax = ctx.Rax;
-        outRegs.rbx = ctx.Rbx;
-        outRegs.rcx = ctx.Rcx;
-        outRegs.rdx = ctx.Rdx;
-        outRegs.rsi = ctx.Rsi;
-        outRegs.rdi = ctx.Rdi;
-        outRegs.rbp = ctx.Rbp;
-        outRegs.rsp = ctx.Rsp;
-        outRegs.r8 = ctx.R8;
-        outRegs.r9 = ctx.R9;
-        outRegs.r10 = ctx.R10;
-        outRegs.r11 = ctx.R11;
-        outRegs.r12 = ctx.R12;
-        outRegs.r13 = ctx.R13;
-        outRegs.r14 = ctx.R14;
-        outRegs.r15 = ctx.R15;
-        outRegs.rip = ctx.Rip;
-        outRegs.eflags = ctx.EFlags;
+        CopyContextToX64Regs(ctx, outRegs);
         ok = true;
     });
     return ok;

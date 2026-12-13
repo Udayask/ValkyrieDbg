@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -145,9 +146,14 @@ private:
         } else if (IsInt()) {
             out += std::to_string(std::get<int64_t>(m_val));
         } else if (IsDouble()) {
-            char buf[64];
-            std::snprintf(buf, sizeof(buf), "%.17g", std::get<double>(m_val));
-            out += buf;
+            double d = std::get<double>(m_val);
+            if (!std::isfinite(d)) {
+                out += "null";
+            } else {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%.17g", d);
+                out += buf;
+            }
         } else if (IsString()) {
             EscapeString(std::get<std::string>(m_val), out);
         } else if (IsArray()) {
@@ -233,22 +239,44 @@ private:
                     case 't': out.push_back('\t'); break;
                     case 'u': {
                         if (pos + 4 > s.size()) return false;
+                        auto parseHex4 = [&](unsigned& outVal) -> bool {
+                            outVal = 0;
+                            for (int i = 0; i < 4; ++i) {
+                                char h = s[pos++];
+                                outVal <<= 4;
+                                if (h >= '0' && h <= '9') outVal |= static_cast<unsigned>(h - '0');
+                                else if (h >= 'a' && h <= 'f') outVal |= static_cast<unsigned>(10 + h - 'a');
+                                else if (h >= 'A' && h <= 'F') outVal |= static_cast<unsigned>(10 + h - 'A');
+                                else return false;
+                            }
+                            return true;
+                        };
                         unsigned code = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = s[pos++];
-                            code <<= 4;
-                            if (h >= '0' && h <= '9') code |= static_cast<unsigned>(h - '0');
-                            else if (h >= 'a' && h <= 'f') code |= static_cast<unsigned>(10 + h - 'a');
-                            else if (h >= 'A' && h <= 'F') code |= static_cast<unsigned>(10 + h - 'A');
-                            else return false;
+                        if (!parseHex4(code)) return false;
+                        // Decode UTF-16 surrogate pair (\uD800..\uDBFF followed by \uDC00..\uDFFF)
+                        if (code >= 0xD800 && code <= 0xDBFF && pos + 6 <= s.size() &&
+                            s[pos] == '\\' && s[pos + 1] == 'u') {
+                            size_t savedPos = pos;
+                            pos += 2;
+                            unsigned low = 0;
+                            if (parseHex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
+                                code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            } else {
+                                pos = savedPos;
+                            }
                         }
                         if (code < 0x80) {
                             out.push_back(static_cast<char>(code));
                         } else if (code < 0x800) {
                             out.push_back(static_cast<char>(0xC0 | (code >> 6)));
                             out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-                        } else {
+                        } else if (code < 0x10000) {
                             out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0 | (code >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
                         }

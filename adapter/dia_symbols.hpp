@@ -52,6 +52,13 @@ struct ExpandableVar {
     uint32_t typeSymIndexId = 0;
     uint64_t address = 0;
     bool isPointerDeref = false;
+    bool fromPointer = false;
+};
+
+struct ResolvedBpSite {
+    uint32_t pid = 0;
+    uint64_t va = 0;
+    uint32_t actualLine = 0;
 };
 
 struct PdbLoadReport {
@@ -89,6 +96,7 @@ public:
     // Breakpoint resolution
     bool ResolveSourceLine(const std::string& filePath, uint32_t line,
                            uint32_t& outPid, uint64_t& outVA, uint32_t& outActualLine);
+    std::vector<ResolvedBpSite> ResolveSourceLineAll(const std::string& filePath, uint32_t line);
     bool ResolveFunction(const std::string& funcName, uint32_t& outPid, uint64_t& outVA);
     bool ResolveEntryPoint(uint32_t pid, const ReadMemFn& readMem, uint64_t& outVA, bool& outIsTargetExe);
 
@@ -102,6 +110,7 @@ public:
 
     // Frame locals/parameters & expandable variable inspection
     void ResetVariableHandles();
+    uint32_t GetExpandableHandlePid(uint32_t handle) const;
     std::vector<VariableView> GetFrameLocals(const UnwoundFrame& frame, const ReadMemFn& readMem);
     std::vector<VariableView> ExpandVariableHandle(uint32_t handle, const ReadMemFn& readMem);
     bool EvaluateExpression(const UnwoundFrame& frame, const std::string& expr,
@@ -145,7 +154,9 @@ private:
     LoadedModule* FindModuleForVA(uint32_t pid, uint64_t va);
     bool UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem);
 
-    uint32_t RegisterExpandable(uint32_t pid, uint64_t moduleBase, uint32_t typeSymId, uint64_t addr, bool isPtrDeref);
+    uint32_t RegisterExpandable(uint32_t pid, uint64_t moduleBase, uint32_t typeSymId, uint64_t addr,
+                                bool isPtrDeref, bool fromPointer = false);
+    bool IndexPointerHandle(uint32_t handle, int64_t index, const ReadMemFn& readMem, VariableView& outVar);
     VariableView FormatTypedValue(LoadedModule& mod, const std::string& name, IDiaSymbol* typeSym,
                                   uint64_t addr, bool hasAddr, uint64_t regVal, bool isEnregistered,
                                   const ReadMemFn& readMem);

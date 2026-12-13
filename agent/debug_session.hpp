@@ -41,9 +41,11 @@ public:
                    uint64_t funcStart, uint64_t funcEnd, bool stepOver, bool freezeOthers);
     bool Pause();
     bool Terminate();
+    bool Detach();
+    void OnClientDisconnected();
 
     bool SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, uint32_t& outBpId);
-    bool RemoveBreakpoint(uint32_t pid, uint64_t address);
+    bool RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal = false);
     bool ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std::vector<uint8_t>& outData);
     bool WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data);
     bool GetRegs(uint32_t threadId, X64Regs& outRegs);
@@ -73,6 +75,7 @@ private:
         bool isRootProcess = false;
         bool sawInitialBreakpoint = false;
         bool hasTargetExe = false;
+        bool sawTargetDll = false;
         bool pauseRequested = false;
 
         uint64_t rearmBpAddr = 0;
@@ -146,13 +149,20 @@ private:
 
     // Debugged session state (owned exclusively by debug loop thread)
     uint32_t m_rootPid = 0;
-    bool m_attached = false;
+    bool m_followChildren = true;
+    bool m_terminating = false;
+    std::atomic<bool> m_attached{false};
     bool m_isPaused = false;
+    bool m_pausedForUser = false;
+    bool m_pendingBreakOnResume = false;
     bool m_resumeRequested = false;
+    bool m_detachAfterResume = false;
     DWORD m_pausedPid = 0;
     DWORD m_pausedTid = 0;
     DWORD m_continueStatus = DBG_CONTINUE;
     uint32_t m_nextBpId = 1;
+    std::mutex m_idleMtx;
+    std::condition_variable m_idleCv;
 
     std::vector<std::string> m_targetDllFilters;
     std::unordered_map<uint32_t, std::unique_ptr<ProcessRecord>> m_processes;

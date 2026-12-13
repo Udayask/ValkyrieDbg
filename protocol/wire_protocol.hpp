@@ -8,8 +8,8 @@
 namespace wdbg {
 
 constexpr uint32_t kWireMagic = 0x57444247u; // "WDBG"
-constexpr uint32_t kProtocolVersion = 2;
-constexpr const char* kValkyrieVersion = "1.0.6";
+constexpr uint32_t kProtocolVersion = 3;
+constexpr const char* kValkyrieVersion = "1.0.7";
 
 enum class DiagLevel : uint8_t {
     Info = 0,
@@ -65,6 +65,7 @@ enum class MsgType : uint16_t {
     ListThreads = 13,
     ListModules = 14,
     StepRange = 15,
+    Detach = 16,
 
     // Async Events (Agent -> Adapter, seq = 0)
     EvtModuleLoad = 100,
@@ -94,6 +95,7 @@ inline const char* MsgTypeName(MsgType t) {
     case MsgType::ListThreads: return "ListThreads";
     case MsgType::ListModules: return "ListModules";
     case MsgType::StepRange: return "StepRange";
+    case MsgType::Detach: return "Detach";
     case MsgType::EvtModuleLoad: return "EvtModuleLoad";
     case MsgType::EvtModuleUnload: return "EvtModuleUnload";
     case MsgType::EvtStopped: return "EvtStopped";
@@ -124,6 +126,7 @@ struct X64Regs {
     uint64_t rip;
     uint32_t eflags;
     uint32_t reserved;
+    uint64_t xmmLow[16];
 };
 #pragma pack(pop)
 

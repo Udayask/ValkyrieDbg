@@ -307,6 +307,14 @@ bool TcpClient::Terminate() {
     return r.ReadU32(status) && status == 0;
 }
 
+bool TcpClient::Detach() {
+    std::vector<uint8_t> resp;
+    if (!SendRpc(MsgType::Detach, {}, resp)) return false;
+    ByteReader r(resp);
+    uint32_t status = 1;
+    return r.ReadU32(status) && status == 0;
+}
+
 bool TcpClient::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, uint32_t& outBpId) {
     ByteWriter w;
     w.WriteU32(pid);
@@ -319,10 +327,11 @@ bool TcpClient::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, u
     return r.ReadU32(status) && r.ReadU32(outBpId) && status == 0;
 }
 
-bool TcpClient::RemoveBreakpoint(uint32_t pid, uint64_t address) {
+bool TcpClient::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal) {
     ByteWriter w;
     w.WriteU32(pid);
     w.WriteU64(address);
+    w.WriteU8(isInternal ? 1 : 0);
     std::vector<uint8_t> resp;
     if (!SendRpc(MsgType::RemoveBreakpoint, w.Data(), resp)) return false;
     ByteReader r(resp);

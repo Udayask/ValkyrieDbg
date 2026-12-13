@@ -156,6 +156,7 @@ void TcpServer::HandleClient(SOCKET clientSock) {
         }
     }
     closesocket(clientSock);
+    m_session.OnClientDisconnected();
 }
 
 void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const std::vector<uint8_t>& payload) {
@@ -249,6 +250,12 @@ void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const
         break;
     }
 
+    case MsgType::Detach: {
+        bool ok = m_session.Detach();
+        w.WriteU32(ok ? 0u : 1u);
+        break;
+    }
+
     case MsgType::SetBreakpoint: {
         uint32_t pid = 0;
         uint64_t addr = 0;
@@ -264,7 +271,10 @@ void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const
     case MsgType::RemoveBreakpoint: {
         uint32_t pid = 0;
         uint64_t addr = 0;
-        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && m_session.RemoveBreakpoint(pid, addr);
+        uint8_t isInternal = 0;
+        bool ok = r.ReadU32(pid) && r.ReadU64(addr);
+        r.ReadU8(isInternal); // optional (defaults to 0 for user BP)
+        if (ok) ok = m_session.RemoveBreakpoint(pid, addr, isInternal != 0);
         w.WriteU32(ok ? 0u : 1u);
         break;
     }

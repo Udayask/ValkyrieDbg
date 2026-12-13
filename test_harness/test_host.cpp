@@ -73,6 +73,10 @@ int main(int argc, char** argv) {
     bool reloadDll = false;
     uint32_t edgeMode = 0;
     int workerCount = 2;
+    bool runOptDll = false;
+    bool loadNoExpDll = false;
+    int waitMs = 0;
+    std::string echoArg;
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--infinite") == 0) {
@@ -83,6 +87,14 @@ int main(int argc, char** argv) {
             triggerHang = true;
         } else if (std::strcmp(argv[i], "--reload-dll") == 0) {
             reloadDll = true;
+        } else if (std::strcmp(argv[i], "--opt") == 0) {
+            runOptDll = true;
+        } else if (std::strcmp(argv[i], "--noexp") == 0) {
+            loadNoExpDll = true;
+        } else if (std::strcmp(argv[i], "--wait-ms") == 0 && i + 1 < argc) {
+            waitMs = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--echo-arg") == 0 && i + 1 < argc) {
+            echoArg = argv[++i];
         } else if (std::strcmp(argv[i], "--edge") == 0 && i + 1 < argc) {
             edgeMode = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--loops") == 0 && i + 1 < argc) {
@@ -90,6 +102,29 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--workers") == 0 && i + 1 < argc) {
             workerCount = std::atoi(argv[++i]);
         }
+    }
+
+    if (!echoArg.empty()) {
+        std::string msg = "[host] echoArg=" + echoArg + "\n";
+        OutputDebugStringA(msg.c_str()); // HOST_ECHO_ARG_BP
+    }
+    if (waitMs > 0) {
+        Sleep(static_cast<DWORD>(waitMs));
+    }
+    if (loadNoExpDll) {
+        HMODULE noExp = LoadLibraryA("fake_noexp.dll");
+        if (noExp) FreeLibrary(noExp);
+    }
+    if (runOptDll) {
+        HMODULE optDll = LoadLibraryA("fake_d3d12_opt.dll");
+        if (!optDll) return 20;
+        using PfnOptRun = uint64_t(__cdecl*)(uint32_t);
+        auto fn = reinterpret_cast<PfnOptRun>(GetProcAddress(optDll, "FakeD3D12OptRun"));
+        if (!fn) return 21;
+        uint64_t optRes = fn(7u);
+        std::printf("[host] opt result=%llu\n", static_cast<unsigned long long>(optRes));
+        FreeLibrary(optDll);
+        return 0;
     }
 
     std::printf("[host] starting (pid=%lu, loops=%d, workers=%d)\n",

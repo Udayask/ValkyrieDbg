@@ -32,6 +32,37 @@ std::string Hex32(uint32_t v) {
     return buf;
 }
 
+std::string QuoteWin32Arg(const std::string& arg) {
+    if (arg.empty()) return "\"\"";
+    bool needsQuotes = false;
+    for (char c : arg) {
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '"') {
+            needsQuotes = true;
+            break;
+        }
+    }
+    if (!needsQuotes) return arg;
+
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            ++backslashes;
+        } else if (c == '"') {
+            out.append(backslashes * 2 + 1, '\\');
+            out.push_back('"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, '\\');
+            backslashes = 0;
+            out.push_back(c);
+        }
+    }
+    out.append(backslashes * 2, '\\');
+    out.push_back('"');
+    return out;
+}
+
 } // namespace
 
 DapServer::DapServer(const std::string& logPath) : DapServer(DapServerOptions{logPath, "", false}) {}
@@ -557,7 +588,7 @@ void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const 
             } else if (a->IsArray()) {
                 for (size_t i = 0; i < a->AsArray().size(); ++i) {
                     if (i > 0) progArgs += " ";
-                    progArgs += a->AsArray()[i].AsString();
+                    progArgs += QuoteWin32Arg(a->AsArray()[i].AsString());
                 }
             }
         }
@@ -599,13 +630,17 @@ void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
         auto it = m_sourceBps.find(key);
         if (it != m_sourceBps.end()) {
             for (const auto& bp : it->second) {
-                if (bp.boundAddress != 0) oldAddrs.push_back({bp.boundPid, bp.boundAddress});
+                if (!bp.boundSites.empty()) {
+                    for (const auto& s : bp.boundSites) oldAddrs.push_back(s);
+                } else if (bp.boundAddress != 0) {
+                    oldAddrs.push_back({bp.boundPid, bp.boundAddress});
+                }
             }
             it->second.clear();
         }
     }
     for (const auto& [pid, addr] : oldAddrs) {
-        m_client->RemoveBreakpoint(pid, addr);
+        m_client->RemoveBreakpoint(pid, addr, /*isInternal=*/false);
     }
 
     Json bpArray = Json::MakeArray();
@@ -623,18 +658,22 @@ void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
             pb.requestedLine = reqLine;
             pb.actualLine = reqLine;
 
-            uint32_t targetPid = 0;
-            uint64_t va = 0;
-            uint32_t actualLine = reqLine;
             std::string failReason;
-            if (m_symbols.ResolveSourceLine(srcPath, reqLine, targetPid, va, actualLine)) {
-                uint32_t agentBpId = 0;
-                if (m_client->SetBreakpoint(targetPid, va, false, agentBpId)) {
-                    pb.boundPid = targetPid;
-                    pb.boundAddress = va;
-                    pb.actualLine = actualLine;
-                    pb.verified = true;
-                } else {
+            auto sites = m_symbols.ResolveSourceLineAll(srcPath, reqLine);
+            if (!sites.empty()) {
+                for (const auto& s : sites) {
+                    uint32_t agentBpId = 0;
+                    if (m_client->SetBreakpoint(s.pid, s.va, false, agentBpId)) {
+                        if (!pb.verified) {
+                            pb.boundPid = s.pid;
+                            pb.boundAddress = s.va;
+                            pb.actualLine = s.actualLine;
+                            pb.verified = true;
+                        }
+                        pb.boundSites.push_back({s.pid, s.va});
+                    }
+                }
+                if (!pb.verified) {
                     failReason = "agent_set_bp_failed";
                 }
             } else {
@@ -1008,8 +1047,8 @@ void DapServer::HandleVariables(int64_t seq, const Json& args) {
         ef["variablesReference"] = 0;
         varsArr.PushBack(std::move(ef));
     } else if (ref >= 1000) {
-        uint32_t activePid = 0;
-        {
+        uint32_t activePid = m_symbols.GetExpandableHandlePid(ref);
+        if (activePid == 0) {
             std::lock_guard<std::mutex> lk(m_stateMtx);
             activePid = m_lastStoppedPid;
         }
@@ -1197,8 +1236,12 @@ void DapServer::HandlePause(int64_t seq) {
 void DapServer::HandleTerminateOrDisconnect(int64_t seq, const std::string& cmd, const Json& args) {
     bool terminate = (cmd == "terminate") ||
                      (args.Find("terminateDebuggee") ? args.Find("terminateDebuggee")->AsBool(true) : true);
-    if (terminate && m_client && m_client->IsConnected()) {
-        m_client->Terminate();
+    if (m_client && m_client->IsConnected()) {
+        if (terminate) {
+            m_client->Terminate();
+        } else {
+            m_client->Detach();
+        }
     }
     SendResponse(seq, cmd, true);
     if (cmd == "disconnect") {
@@ -1239,7 +1282,8 @@ void DapServer::RebindAllPendingBreakpoints() {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         for (const auto& [k, list] : m_sourceBps) {
             for (const auto& bp : list) {
-                if (!bp.verified) toResolveSrc.push_back(bp);
+                // Re-check all source BPs on module load so shared .hpp inline functions & multi-child DLLs also bind!
+                toResolveSrc.push_back(bp);
             }
         }
         for (const auto& fb : m_funcBps) {
@@ -1248,21 +1292,32 @@ void DapServer::RebindAllPendingBreakpoints() {
     }
 
     for (auto& bp : toResolveSrc) {
-        uint32_t targetPid = 0;
-        uint64_t va = 0;
-        uint32_t actualLine = bp.requestedLine;
-        if (m_symbols.ResolveSourceLine(bp.sourcePath, bp.requestedLine, targetPid, va, actualLine)) {
+        auto sites = m_symbols.ResolveSourceLineAll(bp.sourcePath, bp.requestedLine);
+        bool newlyVerified = false;
+        uint32_t primaryLine = bp.actualLine;
+        for (const auto& s : sites) {
+            bool alreadyBound = false;
+            for (const auto& ex : bp.boundSites) {
+                if (ex.first == s.pid && ex.second == s.va) { alreadyBound = true; break; }
+            }
+            if (alreadyBound) continue;
+
             uint32_t agentBpId = 0;
-            if (m_client->SetBreakpoint(targetPid, va, false, agentBpId)) {
+            if (m_client->SetBreakpoint(s.pid, s.va, false, agentBpId)) {
                 {
                     std::lock_guard<std::mutex> lk(m_stateMtx);
                     auto& list = m_sourceBps[NormalizePathKey(bp.sourcePath)];
                     for (auto& entry : list) {
                         if (entry.dapId == bp.dapId) {
-                            entry.boundPid = targetPid;
-                            entry.boundAddress = va;
-                            entry.actualLine = actualLine;
-                            entry.verified = true;
+                            if (!entry.verified) {
+                                entry.boundPid = s.pid;
+                                entry.boundAddress = s.va;
+                                entry.actualLine = s.actualLine;
+                                entry.verified = true;
+                                newlyVerified = true;
+                                primaryLine = s.actualLine;
+                            }
+                            entry.boundSites.push_back({s.pid, s.va});
                             break;
                         }
                     }
@@ -1272,20 +1327,22 @@ void DapServer::RebindAllPendingBreakpoints() {
                     d["id"] = bp.dapId;
                     d["file"] = std::filesystem::path(bp.sourcePath).filename().string();
                     d["reqLine"] = bp.requestedLine;
-                    d["actualLine"] = actualLine;
-                    d["pid"] = targetPid;
-                    d["va"] = Hex64(va);
+                    d["actualLine"] = s.actualLine;
+                    d["pid"] = s.pid;
+                    d["va"] = Hex64(s.va);
                     m_diag.Info("bp", "deferred_bp_rebound", d);
                 }
-                Json evBody = Json::MakeObject();
-                evBody["reason"] = "changed";
-                Json jbp = Json::MakeObject();
-                jbp["id"] = bp.dapId;
-                jbp["verified"] = true;
-                jbp["line"] = actualLine;
-                evBody["breakpoint"] = std::move(jbp);
-                SendEvent("breakpoint", evBody);
             }
+        }
+        if (newlyVerified) {
+            Json evBody = Json::MakeObject();
+            evBody["reason"] = "changed";
+            Json jbp = Json::MakeObject();
+            jbp["id"] = bp.dapId;
+            jbp["verified"] = true;
+            jbp["line"] = primaryLine;
+            evBody["breakpoint"] = std::move(jbp);
+            SendEvent("breakpoint", evBody);
         }
     }
 
@@ -1398,11 +1455,23 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
             std::lock_guard<std::mutex> lk(m_stateMtx);
             for (auto& [k, list] : m_sourceBps) {
                 for (auto& bp : list) {
-                    if (bp.verified && bp.boundPid == pid &&
-                        (imgSize == 0 || (bp.boundAddress >= base && bp.boundAddress < base + imgSize))) {
-                        bp.verified = false;
-                        bp.boundAddress = 0;
-                        bp.boundPid = 0;
+                    bp.boundSites.erase(
+                        std::remove_if(bp.boundSites.begin(), bp.boundSites.end(),
+                                       [&](const std::pair<uint32_t, uint64_t>& s) {
+                                           return s.first == pid &&
+                                                  (imgSize == 0 || (s.second >= base && s.second < base + imgSize));
+                                       }),
+                        bp.boundSites.end());
+                    if (bp.boundSites.empty()) {
+                        if (bp.verified && bp.boundPid == pid &&
+                            (imgSize == 0 || (bp.boundAddress >= base && bp.boundAddress < base + imgSize))) {
+                            bp.verified = false;
+                            bp.boundAddress = 0;
+                            bp.boundPid = 0;
+                        }
+                    } else {
+                        bp.boundPid = bp.boundSites[0].first;
+                        bp.boundAddress = bp.boundSites[0].second;
                     }
                 }
             }
@@ -1565,7 +1634,7 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
     }
 
     // 2b. Check if we hit our one-shot stopOnEntry breakpoint (main / WinMain / AddressOfEntryPoint)
-    if (stop.reason == StopReason::InternalBreakpoint) {
+    if (stop.reason == StopReason::InternalBreakpoint || stop.reason == StopReason::Breakpoint) {
         uint32_t entryBpPid = 0;
         uint64_t entryBpAddr = 0;
         {
@@ -1574,20 +1643,23 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
             entryBpAddr = m_entryBpAddr;
         }
         if (entryBpAddr != 0 && stop.pid == entryBpPid && stop.address == entryBpAddr) {
-            m_client->RemoveBreakpoint(entryBpPid, entryBpAddr);
+            m_client->RemoveBreakpoint(entryBpPid, entryBpAddr, /*isInternal=*/true);
             {
                 std::lock_guard<std::mutex> lk(m_stateMtx);
                 m_entryBpPid = 0;
                 m_entryBpAddr = 0;
                 m_entryStopTriggered = true;
             }
-            Json body = Json::MakeObject();
-            body["reason"] = "step";
-            body["description"] = "Stopped at entry point";
-            body["threadId"] = stop.threadId;
-            body["allThreadsStopped"] = true;
-            SendEvent("stopped", body);
-            return;
+            if (stop.reason == StopReason::InternalBreakpoint) {
+                Json body = Json::MakeObject();
+                body["reason"] = "step";
+                body["description"] = "Stopped at entry point";
+                body["threadId"] = stop.threadId;
+                body["allThreadsStopped"] = true;
+                SendEvent("stopped", body);
+                return;
+            }
+            // If co-located with a user BP, fall through to report "breakpoint" with the user BP intact!
         }
     }
 
@@ -1616,26 +1688,32 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
 
     if (curStep != StepMode::None &&
         (stop.reason == StopReason::SingleStep || stop.reason == StopReason::InternalBreakpoint)) {
-        if (stop.reason == StopReason::InternalBreakpoint && tempBp != 0) {
-            m_client->RemoveBreakpoint(stepPid, tempBp);
-            std::lock_guard<std::mutex> lk(m_stateMtx);
-            m_tempStepBpAddr = 0;
-        }
-
-        // If another thread hit our temporary return breakpoint, ignore and continue
-        if (stop.reason == StopReason::InternalBreakpoint && stop.threadId != stepTid) {
-            uint32_t dummyId = 0;
-            m_client->SetBreakpoint(stepPid, tempBp, true, dummyId);
-            {
-                std::lock_guard<std::mutex> lk(m_stateMtx);
-                m_tempStepBpAddr = tempBp;
-            }
+        // If another thread hit our temporary return breakpoint, keep tempBp armed and let Continue step past it!
+        if (stop.reason == StopReason::InternalBreakpoint && tempBp != 0 && stop.threadId != stepTid) {
+            ClearStoppedCaches();
             m_client->Continue(stop.threadId);
             return;
         }
 
         X64Regs regs{};
-        if (GetRegsCached(stepTid, regs)) {
+        bool gotRegs = GetRegsCached(stepTid, regs);
+
+        // In recursive StepOut, inner frames return to the exact same retAddr with regs.rsp <= startRsp.
+        // Keep tempBp armed and let Continue single-step past + re-arm until we unwind above startRsp!
+        if (stop.reason == StopReason::InternalBreakpoint && curStep == StepMode::StepOut &&
+            tempBp != 0 && gotRegs && regs.rsp <= startRsp) {
+            ClearStoppedCaches();
+            m_client->Continue(stop.threadId);
+            return;
+        }
+
+        if (stop.reason == StopReason::InternalBreakpoint && tempBp != 0) {
+            m_client->RemoveBreakpoint(stepPid, tempBp, /*isInternal=*/true);
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_tempStepBpAddr = 0;
+        }
+
+        if (gotRegs) {
             SourceLocation loc = m_symbols.ResolveAddress(stepPid, regs.rip);
 
             if (curStep == StepMode::StepOut) {
@@ -1697,7 +1775,7 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
 
     // Any real breakpoint / pause / exception cancels active step mode
     if (tempBp != 0) {
-        m_client->RemoveBreakpoint(stepPid, tempBp);
+        m_client->RemoveBreakpoint(stepPid, tempBp, /*isInternal=*/true);
     }
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);

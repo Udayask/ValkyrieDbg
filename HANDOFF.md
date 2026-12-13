@@ -10,9 +10,10 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.6) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
-- **Automated Regression Suite (`tools/run_all_tests.py`) — 70/70 passing in ~53 s**
-  - Measured Windows ↔ WSL2 Wine 9.0 steady-state latency: `next` **~2.2–2.3 ms**, `stackTrace` **~0.7–4.8 ms**, `locals` **~4.0–4.9 ms**.
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.7) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py`) — 1,962 / 1,962 passing in ~163 s (`--tier full --jobs 8`)**
+  - Tiers: `smoke` (30), `core` (160 handcrafted cases, ~24 s), `wine` (22), `soak` (8), `matrix` (1,802 cross-axis combinations across Windows/Wine × `/Od`/`/O2` × direct/launcher/grandchild3/dual/attach × filter/option modes), `full` (1,962).
+  - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.43 ms**, **p95 = 3.96 ms**, **max = 5.19 ms** (`stackTrace` **~1.05 ms**, `locals` **~4.0–6.5 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Next milestone**
 
 ---
@@ -29,9 +30,10 @@
 "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
 cmake -S C:\Learning\wine-dll-debugger -B C:\Learning\wine-dll-debugger\build -G "Ninja Multi-Config"
 cmake --build C:\Learning\wine-dll-debugger\build --config Debug
+cmake --build C:\Learning\wine-dll-debugger\build --config RelWithDebInfo
 cmake --build C:\Learning\wine-dll-debugger\build --config Release --target dbg_agent dbg_adapter
 ```
-Outputs go to `build\bin\Debug\` and `build\bin\Release\` (`msdia140.dll` is copied automatically beside `dbg_adapter.exe`).
+Outputs go to `build\bin\Debug\`, `build\bin\RelWithDebInfo\`, and `build\bin\Release\` (`msdia140.dll` is copied automatically beside `dbg_adapter.exe`).
 
 ### Build the VSIX Extension (`ValkyrieDbg.vsix`)
 ```powershell
@@ -41,9 +43,10 @@ Outputs go to `build\bin\Debug\` and `build\bin\Release\` (`msdia140.dll` is cop
 Output: `vsix\bin\Release\ValkyrieDbg.vsix`.  
 *(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
 
-### Run Full 70-Case Automated Verification (Windows + WSL2 Wine 9.0 + VSIX + Diagnostics)
+### Run Automated Verification (Windows + WSL2 Wine 9.0 + `/O2` + VSIX + Diagnostics)
 ```bat
-python C:\Learning\wine-dll-debugger\tools\run_all_tests.py
+python C:\Learning\wine-dll-debugger\tools\run_all_tests.py --tier core --jobs 8   # 160 handcrafted cases (~24s)
+python C:\Learning\wine-dll-debugger\tools\run_all_tests.py --tier full --jobs 8   # 1,962 cases (~2.7m)
 ```
 
 ---
@@ -52,19 +55,19 @@ python C:\Learning\wine-dll-debugger\tools\run_all_tests.py
 
 ```text
 protocol/
-  wire_protocol.hpp         # Binary TCP protocol v2 (TargetArch, per-PID routing, StepRange, embedded X64Regs in EvtStopped)
+  wire_protocol.hpp         # Binary TCP protocol v3 (TargetArch, per-PID routing, Detach RPC, isInternal BP flag, StepRange, X64Regs with xmmLow[16])
 agent/                      # dbg_agent.exe — pure Win32 Debug API + Winsock2 (static CRT /MT)
   main.cpp                  # CLI: --port <port>
-  pe_inspector.hpp/.cpp     # Reads PE Export name + CodeView RSDS PDB GUID/Age/path via ReadProcessMemory
-  debug_session.hpp/.cpp    # Dedicated Win32 debug-loop thread (DEBUG_PROCESS multi-process, TargetDllLoaded sync, StepRange, stale-BP guard)
-  tcp_server.hpp/.cpp       # Single-send() coalesced TCP framing server
+  pe_inspector.hpp/.cpp     # Reads PE Export name + GetMappedFileNameA + CodeView RSDS PDB GUID/Age/path via ReadProcessMemory (handles zero-export DLLs)
+  debug_session.hpp/.cpp    # Dedicated Win32 debug-loop thread (DEBUG_PROCESS multi-process, fast-launcher grace poll, Detach 150ms drain, Pause-during-micro-pause latch, ref-counted user/internal BPs, XMM context)
+  tcp_server.hpp/.cpp       # Single-send() coalesced TCP framing server + OnClientDisconnected() cleanup
 adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA SDK (static CRT /MT)
   main.cpp                  # CLI: [--log <path>] [--log-dir <dir>] [--verbose-log]
   diag_log.hpp              # Structured JSONL Flight Recorder (ISO timestamps, t_ms/dt_ms, rotating 10-session pruning)
-  json.hpp                  # Self-contained JSON parser/serializer (zero external deps)
-  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + RPC latency telemetry
-  dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; PDB resolution + GUID/Age verification, x64 .pdata unwinder, .xdata/addr caches, recursive UDT/enum/ptr/array evaluator
-  dap_server.hpp/.cpp       # DAP state machine, 4 KB per-stop memory page cache, cached regs/locals, deadlock-aware Pause, EvtDiagLog ingestion
+  json.hpp                  # Self-contained JSON parser/serializer (std::isfinite guard, UTF-16 surrogate pair decoding)
+  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + Detach RPC + RPC latency telemetry
+  dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; 2-pass exact/inlinee source BP resolution (+15 snap bound), live-range findChildrenExByVA + XMM/8/16-bit reg decoding, bitfields/wchar_t*/typedefs/base-class/static/ptr[i], UWOP_SET_FPREG unwind fix
+  dap_server.hpp/.cpp       # DAP state machine, multi-site BP binding, recursive/multi-thread StepOut, clean Detach, Win32 arg quoting, 4 KB per-stop memory page cache, deadlock-aware Pause, EvtDiagLog ingestion
 vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 18)
   ValkyrieDbg.csproj        # PackageReference VSSDK project bundling Release Native\ binaries + logos
   source.extension.vsixmanifest
@@ -74,11 +77,16 @@ vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 
   LaunchDialog.xaml/.cs     # Flashy dark-glass Skunkworks WPF launch dialog
   Resources/                # SkunkworksLogo.png (256), SkunkworksLogo128.png (128), SkunkworksIcon16.png (16)
 test_harness/
-  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, nested structs/enums/unions/inheritance/refs, recursion, 8 KB __chkstk frame, leaf func, cross-page struct, AV/Div0/__debugbreak/try-catch, --hang)
-  test_host.cpp             # Dynamic LoadLibrary, --reload-dll, --edge 1..7, 2-8 worker threads, benign SetThreadName SEH noise, --crash, --hang, --infinite
-  test_launcher.cpp         # Spawns test_host.exe and exits immediately (simulates Steam/game launcher)
+  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, --edge 1..22: bitfields, wchar_t*, typedefs, shadowed blocks, base-class, static, ptr[i], NaN/Inf, UTF-16 surrogates, AVX/UWOP_SET_FPREG, qsort, UD2, DllMain detach)
+  fake_d3d12_opt.cpp        # /O2 /Ob2 optimized target (XMM double/float params, 8-bit GPRs, __forceinline templates)
+  fake_dxgi.hpp/.cpp        # Secondary DLL + duplicate filename (d3d12_sub/ & dxgi_sub/shared_util.cpp) + shared_inline.hpp
+  fake_noexp.cpp            # Zero-export DLL for PE name fallback verification
+  test_host.cpp             # Dynamic LoadLibrary, --opt, --noexp, --reload-dll, --edge 1..22, --echo-arg, --wait-ms, 2-8 worker threads, --crash, --hang, --infinite
+  test_launcher.cpp         # Spawns test_host.exe (--grandchild 3-level tree, --dual concurrent children)
 tools/
-  run_all_tests.py          # Master 70-case Windows + WSL2 Wine 9.0 + VSIX + Flight Recorder test suite
+  run_all_tests.py          # Tiered parallel test runner (--tier smoke|core|wine|soak|matrix|full --jobs N)
+  tests_extended.py         # Handcrafted regression cases 71..160 (/O2, C++ edge types, multi-DLL, Detach, persistent agent, 15 Wine cases + 50-step soak)
+  tests_matrix.py           # Declarative 1,802-case combinatorial matrix with warm persistent Windows/Wine agent pools
   analyze_log.py            # 1-page diagnostic triage CLI for .jsonl logs and exported ValkyrieDbg_Diagnostics_*.zip bundles
   e2e_test.py / e2e_launcher_test.py / e2e_wine_test.py
 ```
@@ -106,7 +114,12 @@ tools/
     - `launch.json` MUST include `"languageMappings"` with C++ GUID `3A12D0B7-C26C-11D0-B442-00A0244A1DD2`, otherwise VS never sends `setBreakpoints` for `.cpp` files.
     - `stopOnEntry` MUST emit DAP `"reason": "step"` (VS `DebugAdapterHost` auto-continues `"reason": "entry"`).
     - Visual Studio's **Debug** menu in VSCT is `guidVSDebugGroup` (`{C9DD4A58-47FB-11D2-83E7-00C04F9902C1}`) / `IDM_DEBUG_MENU` (`0x0401`), **not** `guidSHLMainMenu`.
-11. **Deadlock-aware `Pause` (`adapter/dap_server.cpp`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL.
+11. **Deadlock-aware `Pause` & micro-pause latch (`adapter/dap_server.cpp`, `agent/debug_session.cpp`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL. If `Pause()` arrives while the agent is in an internal micro-pause (`TargetDllLoaded` / `Entry`), `m_pendingBreakOnResume` latches it and fires `DebugBreakProcess` immediately on `Continue()`.
+12. **Clean `Detach()` drain (`agent/debug_session.cpp`, Protocol v3):** Unpatching `0xCC` bytes and immediately calling `DebugActiveProcessStop` leaves queued sibling `0xCC` hits or in-flight `ntdll!DbgUiRemoteBreakin` threads unhandled, crashing the detached target with `0x80000003`. `Detach()` records removed BPs in `recentlyRemovedBreakpoints`, resumes threads, continues the debug event, drains queued debug events for up to 150 ms (rewinding stale `0xCC` `RIP`s), then calls `DebugSetProcessKillOnExit(FALSE)` + `DebugActiveProcessStop(pid)`.
+13. **Fast-launcher child-spawn grace poll (`agent/debug_session.cpp`):** When a fast launcher calls `CreateProcess` and exits before `WaitForDebugEvent` delivers the child's `CREATE_PROCESS_DEBUG_EVENT`, `EXIT_PROCESS_DEBUG_EVENT` empties `m_processes` prematurely. When `m_followChildren && !m_terminating`, the debug loop polls for up to 150 ms for a queued child `CREATE_PROCESS_DEBUG_EVENT` before emitting `EvtProcessExit`.
+14. **`/O2` live-range locals, inlinees & snap bounds (`adapter/dia_symbols.cpp`):** Use `findChildrenExByVA(..., frame.rip)` instead of `findChildren(SymTagData)` so `/O2` variables in `XMM0..15` (`CV_AMD64_XMM0L` / `XMM0_0`) and 8/16-bit GPRs read live register values instead of unwritten shadow stack slots. Always enforce `actualLine >= line && actualLine <= line + 15` on BOTH `findLinesByLinenum` AND `findInlineeLinesByLinenum` so `/O2` breakpoints never jump >100 lines into unrelated functions.
+15. **Ref-counted user vs internal breakpoints (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Internal BPs (`stopOnEntry`, `StepOut` temp BPs) pass `isInternal = true` on removal so clearing them never deletes a co-located user breakpoint.
+16. **Pooled agent pipe hygiene (`tools/tests_matrix.py`):** Never attach `stderr=subprocess.PIPE` to a persistent `dbg_agent.exe` without a reader thread—Windows' 4 KB anonymous pipe fills up after ~5 sessions and deadlocks the debug loop (`DEVNULL` is required). Under WSL2, terminate Wine agents with `wsl -- pkill -f "dbg_agent.exe --port <port>"` since killing `wsl.exe` leaves the Linux Wine process running.
 
 ---
 
@@ -115,7 +128,7 @@ tools/
 Suggested implementation order:
 
 1. **Wire Protocol (`protocol/wire_protocol.hpp`):**
-   - Bump `kProtocolVersion` to 3 and add `Arm64Regs` (`x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`) alongside `X64Regs` (note `TargetArch::ARM64EC = 2` is already defined).
+   - Bump `kProtocolVersion` to 4 and add `Arm64Regs` (`x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`) alongside `X64Regs` (note `TargetArch::ARM64EC = 2` is already defined).
    - Carry arch-tagged register blobs in `GetRegs` and `EvtStopped`.
 2. **ARM64EC PE Code-Map Inspection (`agent/pe_inspector.cpp`):**
    - Read `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG` → `CHPEMetadataPointer` → `IMAGE_ARM64EC_METADATA` (`CodeMap`, `CodeMapCount`) to classify any RVA in a loaded module as **x64 emulated code** vs **ARM64EC native code** (crucial because an ARM64EC process runs x64 game code calling into native ARM64EC `d3d12.dll` code!).

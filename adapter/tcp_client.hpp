@@ -40,8 +40,9 @@ public:
                    uint64_t funcStart, uint64_t funcEnd, bool stepOver, bool freezeOthers);
     bool Pause();
     bool Terminate();
+    bool Detach();
     bool SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, uint32_t& outBpId);
-    bool RemoveBreakpoint(uint32_t pid, uint64_t address);
+    bool RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal = false);
     bool ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std::vector<uint8_t>& outData);
     bool WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data);
     bool GetRegs(uint32_t threadId, X64Regs& outRegs);

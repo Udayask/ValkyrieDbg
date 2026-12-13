@@ -6,7 +6,7 @@ import time
 
 
 class DapClient:
-    def __init__(self, adapter_exe, log_path):
+    def __init__(self, adapter_exe, log_path=""):
         self.proc = subprocess.Popen(
             [adapter_exe, "--log", log_path],
             stdin=subprocess.PIPE,

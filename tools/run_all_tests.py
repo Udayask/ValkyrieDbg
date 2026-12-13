@@ -1,13 +1,18 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
 from e2e_test import DapClient, find_line
+import tests_extended
+import tests_matrix
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
@@ -24,13 +29,18 @@ WINE_REL_LINUX = "/mnt/c/Learning/wine-dll-debugger/build/bin/Release"
 WINE_DBG_WIN = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\Debug"
 
 NEXT_PORT = 47250
+_PORT_LOCK = threading.Lock()
+_WINE_SEM = threading.Semaphore(3)
 
 
 def alloc_port():
     global NEXT_PORT
-    p = NEXT_PORT
-    NEXT_PORT += 1
-    return p
+    with _PORT_LOCK:
+        p = NEXT_PORT
+        NEXT_PORT += 1
+        if NEXT_PORT > 60000:
+            NEXT_PORT = 47250
+        return p
 
 
 def start_session(port, program, args=None, target_dlls="test_host.exe,fake_d3d12.dll",
@@ -1334,7 +1344,7 @@ def tc66_jsonl_flight_recorder_and_interleaved_agent_logs():
         assert required_comp in comps, f"Missing component {required_comp!r} in {comps}"
 
     hdrs = [r for r in records if r["comp"] == "session" and r["msg"] == "session_start"]
-    assert hdrs and hdrs[0]["data"]["diaOk"] is True and hdrs[0]["data"]["version"] == "1.0.6"
+    assert hdrs and hdrs[0]["data"]["diaOk"] is True and hdrs[0]["data"]["version"] == "1.0.7"
 
     pdb_recs = [r for r in records if r["comp"] == "pdb" and r["data"].get("dll", "").lower() == "fake_d3d12.dll"]
     assert pdb_recs and pdb_recs[0]["data"]["pdbLoaded"] is True and pdb_recs[0]["data"]["guidMatched"] is True
@@ -1589,32 +1599,123 @@ ALL_TESTS = [
     ("70. analyze_log.py JSONL & Zip triage report", tc70_analyze_log_cli_jsonl_and_zip),
 ]
 
+tests_extended.bind_helpers(
+    alloc_port, start_session, cleanup_session, top_frame, get_locals_map, eval_ok, eval_expect_fail
+)
+
+CORE_TESTS = ALL_TESTS + tests_extended.EXTENDED_TESTS
+
+SMOKE_NUMS = {
+    "01.", "02.", "04.", "07.", "09.", "16.", "25.", "35.", "40.", "48.", "53.",
+    "58.", "60.", "65.", "66.", "71.", "73.", "80.", "81.", "83.", "86.",
+    "95.", "99.", "113.", "123.", "131.", "134.", "135.", "146.", "153.",
+}
+
+SOAK_NUMS = {"56.", "64.", "124.", "134.", "135.", "140.", "146.", "160."}
+
+
+def select_tests(tier, filter_arg):
+    if tier == "smoke":
+        base = [(n, fn) for n, fn in CORE_TESTS if any(n.startswith(p) for p in SMOKE_NUMS)]
+    elif tier == "core":
+        base = list(CORE_TESTS)
+    elif tier == "wine":
+        base = [(n, fn) for n, fn in CORE_TESTS if "[wine" in n.lower()]
+    elif tier == "soak":
+        base = [(n, fn) for n, fn in CORE_TESTS if any(n.startswith(p) for p in SOAK_NUMS)]
+    elif tier == "matrix":
+        base = tests_matrix.build_combinatorial_matrix()
+    elif tier == "full":
+        base = list(CORE_TESTS) + tests_matrix.build_combinatorial_matrix()
+    else:
+        raise ValueError(f"Unknown tier: {tier}")
+
+    if filter_arg:
+        fl = filter_arg.lower()
+        base = [(n, fn) for n, fn in base if fl in n.lower()]
+    return base
+
+
+def _run_one(name, fn):
+    is_wine_core = ("[wine 9.0]" in name.lower())
+    t0 = time.perf_counter()
+    try:
+        if is_wine_core:
+            with _WINE_SEM:
+                fn()
+        else:
+            fn()
+        dt = (time.perf_counter() - t0) * 1000.0
+        return name, True, dt, ""
+    except Exception as e:
+        dt = (time.perf_counter() - t0) * 1000.0
+        tb = traceback.format_exc(limit=3)
+        return name, False, dt, f"{e}\n{tb}"
+
 
 def main():
-    filter_arg = sys.argv[1].lower() if len(sys.argv) > 1 else ""
-    selected = [(n, fn) for n, fn in ALL_TESTS if not filter_arg or filter_arg in n.lower()]
+    parser = argparse.ArgumentParser(description="ValkyrieDbg Automated Test Suite (Smoke / Core 160 / Wine / Soak / Full ~2000+ Matrix)")
+    parser.add_argument("filter", nargs="?", default="", help="Optional case-insensitive substring filter")
+    parser.add_argument("--tier", choices=["smoke", "core", "wine", "soak", "matrix", "full"], default="core",
+                        help="Test tier to execute (default: core = 160 handcrafted tests)")
+    parser.add_argument("--jobs", type=int, default=8, help="Parallel worker threads (default: 8)")
+    parser.add_argument("--list-counts", action="store_true", help="Print test counts per tier and exit")
+    parser.add_argument("--fail-fast", action="store_true", help="Stop submitting/reporting after first failure")
+    args = parser.parse_args()
+
+    if args.list_counts:
+        for t in ("smoke", "core", "wine", "soak", "matrix", "full"):
+            print(f"  tier={t:8s}: {len(select_tests(t, args.filter)):5d} cases")
+        return
+
+    selected = select_tests(args.tier, args.filter)
+    jobs = max(1, min(args.jobs, len(selected) or 1))
+    print(f"=== ValkyrieDbg Suite: tier={args.tier} | cases={len(selected)} | jobs={jobs} ===", flush=True)
+
     passed = 0
     failed = []
     t_all = time.perf_counter()
+    print_lock = threading.Lock()
+    quiet_matrix = (len(selected) > 200)
 
-    for name, fn in selected:
-        t0 = time.perf_counter()
-        try:
-            fn()
-            dt = (time.perf_counter() - t0) * 1000.0
-            print(f"[PASS] {name} ({dt:.0f} ms)", flush=True)
-            passed += 1
-        except Exception as e:
-            dt = (time.perf_counter() - t0) * 1000.0
-            print(f"[FAIL] {name} ({dt:.0f} ms): {e}", flush=True)
-            traceback.print_exc(limit=3)
-            failed.append((name, str(e)))
+    try:
+        if jobs == 1:
+            for idx, (name, fn) in enumerate(selected, 1):
+                n, ok, dt, err = _run_one(name, fn)
+                if ok:
+                    passed += 1
+                    if not quiet_matrix or idx % 50 == 0 or idx == len(selected):
+                        print(f"[PASS] ({idx}/{len(selected)}) {n} ({dt:.0f} ms)", flush=True)
+                else:
+                    print(f"[FAIL] {n} ({dt:.0f} ms): {err}", flush=True)
+                    failed.append((n, err.splitlines()[0] if err else ""))
+                    if args.fail_fast:
+                        break
+        else:
+            done_cnt = 0
+            with ThreadPoolExecutor(max_workers=jobs) as ex:
+                futs = [ex.submit(_run_one, name, fn) for name, fn in selected]
+                for fut in as_completed(futs):
+                    n, ok, dt, err = fut.result()
+                    done_cnt += 1
+                    with print_lock:
+                        if ok:
+                            passed += 1
+                            if not quiet_matrix or done_cnt % 50 == 0 or done_cnt == len(selected):
+                                print(f"[PASS] ({done_cnt}/{len(selected)}) {n} ({dt:.0f} ms)", flush=True)
+                        else:
+                            print(f"[FAIL] ({done_cnt}/{len(selected)}) {n} ({dt:.0f} ms): {err}", flush=True)
+                            failed.append((n, err.splitlines()[0] if err else ""))
+    finally:
+        tests_matrix.shutdown_pools()
 
     total_s = time.perf_counter() - t_all
-    print(f"\n=== SUMMARY: {passed}/{len(selected)} passed in {total_s:.2f}s ===")
+    print(f"\n=== SUMMARY ({args.tier}): {passed}/{len(selected)} passed in {total_s:.2f}s ===")
     if failed:
-        for n, err in failed:
+        for n, err in failed[:30]:
             print(f"  FAILED: {n} -> {err}")
+        if len(failed) > 30:
+            print(f"  ... and {len(failed) - 30} more failures")
         sys.exit(1)
 
 

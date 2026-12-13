@@ -50,6 +50,7 @@ private:
         uint32_t actualLine = 0;
         uint32_t boundPid = 0;
         uint64_t boundAddress = 0;
+        std::vector<std::pair<uint32_t, uint64_t>> boundSites;
         bool verified = false;
     };
 

@@ -1,7 +1,9 @@
 #include "pe_inspector.hpp"
 
+#define PSAPI_VERSION 2
 #include <algorithm>
 #include <cstring>
+#include <psapi.h>
 #include <vector>
 
 namespace wdbg {
@@ -113,13 +115,21 @@ bool InspectRemotePeModule(HANDLE hProcess, uint64_t baseAddress, HANDLE hFileFa
         }
     }
 
-    // 2. Fallback to file handle path if Export Directory was absent (e.g., EXE or non-exporting DLL)
+    // 2. Fallback to file handle path or mapped image name if Export Directory was absent (e.g., EXE or zero-export DLL)
     if (outInfo.dllName.empty() && hFileFallback && hFileFallback != INVALID_HANDLE_VALUE) {
         char pathBuf[MAX_PATH * 2]{};
         DWORD len = GetFinalPathNameByHandleA(hFileFallback, pathBuf, static_cast<DWORD>(sizeof(pathBuf) - 1),
                                               FILE_NAME_NORMALIZED);
         if (len > 0 && len < sizeof(pathBuf)) {
             outInfo.dllName = ExtractFileName(std::string(pathBuf, len));
+        }
+    }
+    if (outInfo.dllName.empty()) {
+        char mappedBuf[MAX_PATH * 2]{};
+        DWORD len = GetMappedFileNameA(hProcess, reinterpret_cast<LPVOID>(baseAddress), mappedBuf,
+                                       static_cast<DWORD>(sizeof(mappedBuf) - 1));
+        if (len > 0 && len < sizeof(mappedBuf)) {
+            outInfo.dllName = ExtractFileName(std::string(mappedBuf, len));
         }
     }
 
@@ -158,6 +168,20 @@ bool InspectRemotePeModule(HANDLE hProcess, uint64_t baseAddress, HANDLE hFileFa
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    // 4. Final fallback for zero-export DLLs on Wine if both GetFinalPathNameByHandleA & GetMappedFileNameA failed:
+    // derive `<stem>.dll` from CodeView PDB filename!
+    if (outInfo.dllName.empty() && !outInfo.pdbPath.empty()) {
+        std::string pdbFile = ExtractFileName(outInfo.pdbPath);
+        if (pdbFile.size() > 4) {
+            std::string ext = pdbFile.substr(pdbFile.size() - 4);
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (ext == ".pdb") {
+                outInfo.dllName = pdbFile.substr(0, pdbFile.size() - 4) + ".dll";
             }
         }
     }

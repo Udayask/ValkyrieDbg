@@ -367,75 +367,117 @@ SymbolManager::LoadedModule* SymbolManager::FindModuleForVA(uint32_t pid, uint64
     return nullptr;
 }
 
-bool SymbolManager::ResolveSourceLine(const std::string& filePath, uint32_t line,
-                                      uint32_t& outPid, uint64_t& outVA, uint32_t& outActualLine) {
+std::vector<ResolvedBpSite> SymbolManager::ResolveSourceLineAll(const std::string& filePath, uint32_t line) {
     std::string wantFull = NormalizePathLower(filePath);
     std::string wantName = FileNameLower(filePath);
 
-    for (auto& [key, mod] : m_modules) {
-        if (!mod->diaSession || !mod->globalScope) continue;
+    std::vector<ResolvedBpSite> results;
+    std::unordered_map<uint64_t, bool> seenKey;
 
-        ComPtr<IDiaEnumSourceFiles> enumFiles;
-        if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) {
-            continue;
-        }
+    auto collectPass = [&](bool exactPathOnly) {
+        for (auto& [key, mod] : m_modules) {
+            if (!mod->diaSession || !mod->globalScope) continue;
 
-        ComPtr<IDiaSourceFile> srcFile;
-        ULONG fetched = 0;
-        while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
-            BSTR bName = nullptr;
-            if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
-                std::string candidate = NormalizePathLower(BstrToUtf8(bName));
-                bool matches = (candidate == wantFull) || (FileNameLower(candidate) == wantName);
-                if (matches) {
+            ComPtr<IDiaEnumSourceFiles> enumFiles;
+            if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) {
+                continue;
+            }
+
+            ComPtr<IDiaSourceFile> srcFile;
+            ULONG fetched = 0;
+            while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
+                BSTR bName = nullptr;
+                if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
+                    std::string candidate = NormalizePathLower(BstrToUtf8(bName));
+                    bool matches = exactPathOnly ? (candidate == wantFull) : (FileNameLower(candidate) == wantName);
+                    if (!matches) continue;
+
                     ComPtr<IDiaEnumSymbols> compilands;
                     if (SUCCEEDED(srcFile->get_compilands(compilands.Put())) && compilands) {
                         ComPtr<IDiaSymbol> comp;
                         ULONG cf = 0;
                         while (SUCCEEDED(compilands->Next(1, comp.Put(), &cf)) && cf == 1) {
-                            // Try requested line first; if DIA snaps backward (blank/comment line),
-                            // scan forward up to 15 lines so breakpoints snap forward like native VS.
-                            uint64_t fallbackVA = 0;
-                            uint32_t fallbackLine = 0;
+                            std::vector<ResolvedBpSite> bestSites;
+                            std::vector<ResolvedBpSite> fallbackSites;
+                            auto addSite = [&](uint64_t va, uint32_t actLine, std::vector<ResolvedBpSite>& dst) {
+                                uint64_t dedup = va ^ (static_cast<uint64_t>(key.pid) * 0x9E3779B97F4A7C15ULL);
+                                if (!seenKey[dedup]) {
+                                    seenKey[dedup] = true;
+                                    dst.push_back(ResolvedBpSite{key.pid, va, actLine});
+                                }
+                            };
                             for (uint32_t probe = line; probe <= line + 15; ++probe) {
+                                bool foundAtProbe = false;
                                 ComPtr<IDiaEnumLineNumbers> lines;
                                 if (SUCCEEDED(mod->diaSession->findLinesByLinenum(
                                         comp.Get(), srcFile.Get(), probe, 0, lines.Put())) &&
                                     lines) {
                                     ComPtr<IDiaLineNumber> ln;
                                     ULONG lf = 0;
-                                    if (SUCCEEDED(lines->Next(1, ln.Put(), &lf)) && lf == 1) {
+                                    while (SUCCEEDED(lines->Next(1, ln.Put(), &lf)) && lf == 1) {
                                         ULONGLONG va = 0;
                                         DWORD actualLine = probe;
                                         if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
                                             ln->get_lineNumber(&actualLine);
-                                            if (actualLine >= line) {
-                                                outPid = key.pid;
-                                                outVA = va;
-                                                outActualLine = actualLine;
-                                                return true;
-                                            }
-                                            if (fallbackVA == 0) {
-                                                fallbackVA = va;
-                                                fallbackLine = actualLine;
+                                            if (actualLine >= line && actualLine <= line + 15) {
+                                                addSite(va, actualLine, bestSites);
+                                                foundAtProbe = true;
+                                            } else if (fallbackSites.empty() &&
+                                                       actualLine + 15 >= line && actualLine <= line + 15) {
+                                                addSite(va, actualLine, fallbackSites);
                                             }
                                         }
                                     }
                                 }
+                                // Also resolve /O2 __forceinline & template inline sites via SymTagInlineSite!
+                                ComPtr<IDiaEnumLineNumbers> inlLines;
+                                if (SUCCEEDED(mod->diaSession->findInlineeLinesByLinenum(
+                                        comp.Get(), srcFile.Get(), probe, 0, inlLines.Put())) &&
+                                    inlLines) {
+                                    ComPtr<IDiaLineNumber> ln;
+                                    ULONG lf = 0;
+                                    while (SUCCEEDED(inlLines->Next(1, ln.Put(), &lf)) && lf == 1) {
+                                        ULONGLONG va = 0;
+                                        DWORD actualLine = probe;
+                                        if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
+                                            ln->get_lineNumber(&actualLine);
+                                            if (actualLine >= line && actualLine <= line + 15) {
+                                                addSite(va, actualLine, bestSites);
+                                                foundAtProbe = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (foundAtProbe) break;
                             }
-                            if (fallbackVA != 0) {
-                                outPid = key.pid;
-                                outVA = fallbackVA;
-                                outActualLine = fallbackLine;
-                                return true;
+                            const auto& chosen = !bestSites.empty() ? bestSites : fallbackSites;
+                            for (const auto& s : chosen) {
+                                results.push_back(s);
                             }
                         }
                     }
                 }
             }
         }
+    };
+
+    // Pass 1: exact full path match (disambiguates duplicate filenames across DLLs)
+    collectPass(true);
+    // Pass 2: filename-only fallback (essential when Wine / remote path differs from local path)
+    if (results.empty()) {
+        collectPass(false);
     }
-    return false;
+    return results;
+}
+
+bool SymbolManager::ResolveSourceLine(const std::string& filePath, uint32_t line,
+                                      uint32_t& outPid, uint64_t& outVA, uint32_t& outActualLine) {
+    auto sites = ResolveSourceLineAll(filePath, line);
+    if (sites.empty()) return false;
+    outPid = sites[0].pid;
+    outVA = sites[0].va;
+    outActualLine = sites[0].actualLine;
+    return true;
 }
 
 bool SymbolManager::ResolveFunction(const std::string& funcName, uint32_t& outPid, uint64_t& outVA) {
@@ -711,7 +753,7 @@ bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemF
         bool usedFrameReg = false;
         uint64_t fpEstablishRsp = ioRegs.rsp;
 
-        // If a frame register is active and we are past its establishment, establish the baseline RSP
+        // Pre-compute frame-pointer baseline RSP for UWOP_SAVE_NONVOL without clobbering ioRegs.rsp prematurely
         if (frameReg != 0) {
             for (size_t i = 0; i < countOfCodes; ) {
                 uint8_t codeOff = uBuf[4 + i * 2];
@@ -721,7 +763,6 @@ bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemF
                 if (op == 3 /* UWOP_SET_FPREG */ && prologOffset >= codeOff) {
                     if (uint64_t* fpPtr = GetX64RegByUnwindIndex(ioRegs, frameReg)) {
                         fpEstablishRsp = *fpPtr - static_cast<uint64_t>(frameOff) * 16;
-                        ioRegs.rsp = fpEstablishRsp;
                         usedFrameReg = true;
                     }
                     break;
@@ -777,7 +818,9 @@ bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemF
                     break;
                 }
                 case 3: { // UWOP_SET_FPREG
-                    if (uint64_t* fpPtr = GetX64RegByUnwindIndex(ioRegs, frameReg)) {
+                    if (usedFrameReg) {
+                        ioRegs.rsp = fpEstablishRsp;
+                    } else if (uint64_t* fpPtr = GetX64RegByUnwindIndex(ioRegs, frameReg)) {
                         ioRegs.rsp = *fpPtr - static_cast<uint64_t>(frameOff) * 16;
                     }
                     break;
@@ -878,31 +921,53 @@ void SymbolManager::ResetVariableHandles() {
     m_nextVarHandle = 1000;
 }
 
-uint32_t SymbolManager::RegisterExpandable(uint32_t pid, uint64_t moduleBase, uint32_t typeSymId, uint64_t addr, bool isPtrDeref) {
+uint32_t SymbolManager::GetExpandableHandlePid(uint32_t handle) const {
+    auto it = m_expandables.find(handle);
+    return (it != m_expandables.end()) ? it->second.pid : 0;
+}
+
+uint32_t SymbolManager::RegisterExpandable(uint32_t pid, uint64_t moduleBase, uint32_t typeSymId, uint64_t addr,
+                                           bool isPtrDeref, bool fromPointer) {
     uint32_t h = m_nextVarHandle++;
-    m_expandables[h] = ExpandableVar{pid, moduleBase, typeSymId, addr, isPtrDeref};
+    m_expandables[h] = ExpandableVar{pid, moduleBase, typeSymId, addr, isPtrDeref, fromPointer};
     return h;
 }
 
 bool SymbolManager::ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal) const {
     switch (cvRegId) {
-    case CV_AMD64_RAX: case CV_AMD64_EAX: outVal = regs.rax; return true;
-    case CV_AMD64_RBX: case CV_AMD64_EBX: outVal = regs.rbx; return true;
-    case CV_AMD64_RCX: case CV_AMD64_ECX: outVal = regs.rcx; return true;
-    case CV_AMD64_RDX: case CV_AMD64_EDX: outVal = regs.rdx; return true;
-    case CV_AMD64_RSI: case CV_AMD64_ESI: outVal = regs.rsi; return true;
-    case CV_AMD64_RDI: case CV_AMD64_EDI: outVal = regs.rdi; return true;
-    case CV_AMD64_RBP: case CV_AMD64_EBP: outVal = regs.rbp; return true;
-    case CV_AMD64_RSP: case CV_AMD64_ESP: outVal = regs.rsp; return true;
-    case CV_AMD64_R8:  case CV_AMD64_R8D:  outVal = regs.r8; return true;
-    case CV_AMD64_R9:  case CV_AMD64_R9D:  outVal = regs.r9; return true;
-    case CV_AMD64_R10: case CV_AMD64_R10D: outVal = regs.r10; return true;
-    case CV_AMD64_R11: case CV_AMD64_R11D: outVal = regs.r11; return true;
-    case CV_AMD64_R12: case CV_AMD64_R12D: outVal = regs.r12; return true;
-    case CV_AMD64_R13: case CV_AMD64_R13D: outVal = regs.r13; return true;
-    case CV_AMD64_R14: case CV_AMD64_R14D: outVal = regs.r14; return true;
-    case CV_AMD64_R15: case CV_AMD64_R15D: outVal = regs.r15; return true;
+    case CV_AMD64_RAX: case CV_AMD64_EAX: case CV_AMD64_AX: case CV_AMD64_AL: outVal = regs.rax; return true;
+    case CV_AMD64_RBX: case CV_AMD64_EBX: case CV_AMD64_BX: case CV_AMD64_BL: outVal = regs.rbx; return true;
+    case CV_AMD64_RCX: case CV_AMD64_ECX: case CV_AMD64_CX: case CV_AMD64_CL: outVal = regs.rcx; return true;
+    case CV_AMD64_RDX: case CV_AMD64_EDX: case CV_AMD64_DX: case CV_AMD64_DL: outVal = regs.rdx; return true;
+    case CV_AMD64_RSI: case CV_AMD64_ESI: case CV_AMD64_SI: case CV_AMD64_SIL: outVal = regs.rsi; return true;
+    case CV_AMD64_RDI: case CV_AMD64_EDI: case CV_AMD64_DI: case CV_AMD64_DIL: outVal = regs.rdi; return true;
+    case CV_AMD64_RBP: case CV_AMD64_EBP: case CV_AMD64_BP: case CV_AMD64_BPL: outVal = regs.rbp; return true;
+    case CV_AMD64_RSP: case CV_AMD64_ESP: case CV_AMD64_SP: case CV_AMD64_SPL: outVal = regs.rsp; return true;
+    case CV_AMD64_R8:  case CV_AMD64_R8D:  case CV_AMD64_R8W:  case CV_AMD64_R8B:  outVal = regs.r8; return true;
+    case CV_AMD64_R9:  case CV_AMD64_R9D:  case CV_AMD64_R9W:  case CV_AMD64_R9B:  outVal = regs.r9; return true;
+    case CV_AMD64_R10: case CV_AMD64_R10D: case CV_AMD64_R10W: case CV_AMD64_R10B: outVal = regs.r10; return true;
+    case CV_AMD64_R11: case CV_AMD64_R11D: case CV_AMD64_R11W: case CV_AMD64_R11B: outVal = regs.r11; return true;
+    case CV_AMD64_R12: case CV_AMD64_R12D: case CV_AMD64_R12W: case CV_AMD64_R12B: outVal = regs.r12; return true;
+    case CV_AMD64_R13: case CV_AMD64_R13D: case CV_AMD64_R13W: case CV_AMD64_R13B: outVal = regs.r13; return true;
+    case CV_AMD64_R14: case CV_AMD64_R14D: case CV_AMD64_R14W: case CV_AMD64_R14B: outVal = regs.r14; return true;
+    case CV_AMD64_R15: case CV_AMD64_R15D: case CV_AMD64_R15W: case CV_AMD64_R15B: outVal = regs.r15; return true;
     case CV_AMD64_RIP: outVal = regs.rip; return true;
+    case CV_AMD64_XMM0:  case CV_AMD64_XMM0L:  case CV_AMD64_XMM0_0:  outVal = regs.xmmLow[0]; return true;
+    case CV_AMD64_XMM1:  case CV_AMD64_XMM1L:  case CV_AMD64_XMM1_0:  outVal = regs.xmmLow[1]; return true;
+    case CV_AMD64_XMM2:  case CV_AMD64_XMM2L:  case CV_AMD64_XMM2_0:  outVal = regs.xmmLow[2]; return true;
+    case CV_AMD64_XMM3:  case CV_AMD64_XMM3L:  case CV_AMD64_XMM3_0:  outVal = regs.xmmLow[3]; return true;
+    case CV_AMD64_XMM4:  case CV_AMD64_XMM4L:  case CV_AMD64_XMM4_0:  outVal = regs.xmmLow[4]; return true;
+    case CV_AMD64_XMM5:  case CV_AMD64_XMM5L:  case CV_AMD64_XMM5_0:  outVal = regs.xmmLow[5]; return true;
+    case CV_AMD64_XMM6:  case CV_AMD64_XMM6L:  case CV_AMD64_XMM6_0:  outVal = regs.xmmLow[6]; return true;
+    case CV_AMD64_XMM7:  case CV_AMD64_XMM7L:  case CV_AMD64_XMM7_0:  outVal = regs.xmmLow[7]; return true;
+    case CV_AMD64_XMM8:  case CV_AMD64_XMM8L:  case CV_AMD64_XMM8_0:  outVal = regs.xmmLow[8]; return true;
+    case CV_AMD64_XMM9:  case CV_AMD64_XMM9L:  case CV_AMD64_XMM9_0:  outVal = regs.xmmLow[9]; return true;
+    case CV_AMD64_XMM10: case CV_AMD64_XMM10L: case CV_AMD64_XMM10_0: outVal = regs.xmmLow[10]; return true;
+    case CV_AMD64_XMM11: case CV_AMD64_XMM11L: case CV_AMD64_XMM11_0: outVal = regs.xmmLow[11]; return true;
+    case CV_AMD64_XMM12: case CV_AMD64_XMM12L: case CV_AMD64_XMM12_0: outVal = regs.xmmLow[12]; return true;
+    case CV_AMD64_XMM13: case CV_AMD64_XMM13L: case CV_AMD64_XMM13_0: outVal = regs.xmmLow[13]; return true;
+    case CV_AMD64_XMM14: case CV_AMD64_XMM14L: case CV_AMD64_XMM14_0: outVal = regs.xmmLow[14]; return true;
+    case CV_AMD64_XMM15: case CV_AMD64_XMM15L: case CV_AMD64_XMM15_0: outVal = regs.xmmLow[15]; return true;
     default: return false;
     }
 }
@@ -986,6 +1051,20 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
         v.value = "<no type>";
         return v;
     }
+
+    // Unwrap SymTagTypedef chains while preserving the typedef name in v.typeName
+    ComPtr<IDiaSymbol> resolvedHolder;
+    IDiaSymbol* effType = typeSym;
+    for (int depth = 0; depth < 8 && effType; ++depth) {
+        DWORD t = 0;
+        effType->get_symTag(&t);
+        if (t != SymTagTypedef) break;
+        ComPtr<IDiaSymbol> next;
+        if (FAILED(effType->get_type(next.Put())) || !next) break;
+        resolvedHolder = std::move(next);
+        effType = resolvedHolder.Get();
+    }
+    typeSym = effType;
 
     DWORD tag = 0;
     typeSym->get_symTag(&tag);
@@ -1106,11 +1185,23 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
         if (ptrVal != 0) {
             ComPtr<IDiaSymbol> inner;
             if (SUCCEEDED(typeSym->get_type(inner.Put())) && inner) {
+                // Unwrap typedef on pointee type too (e.g. typedef const wchar_t* LPCWSTR)
+                ComPtr<IDiaSymbol> innerResolved;
+                IDiaSymbol* effInner = inner.Get();
+                for (int d = 0; d < 8 && effInner; ++d) {
+                    DWORD t = 0;
+                    effInner->get_symTag(&t);
+                    if (t != SymTagTypedef) break;
+                    ComPtr<IDiaSymbol> nxt;
+                    if (FAILED(effInner->get_type(nxt.Put())) || !nxt) break;
+                    innerResolved = std::move(nxt);
+                    effInner = innerResolved.Get();
+                }
                 DWORD innerTag = 0;
-                inner->get_symTag(&innerTag);
+                effInner->get_symTag(&innerTag);
                 if (innerTag == SymTagBaseType) {
                     DWORD bt = 0;
-                    inner->get_baseType(&bt);
+                    effInner->get_baseType(&bt);
                     if (bt == btChar) {
                         std::vector<uint8_t> strBuf;
                         if (readMem(ptrVal, 128, strBuf) && !strBuf.empty()) {
@@ -1119,13 +1210,29 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
                             std::string preview(reinterpret_cast<const char*>(strBuf.data()), slen);
                             v.value += " \"" + preview + "\"";
                         }
+                    } else if (bt == btWChar) {
+                        std::vector<uint8_t> wBuf;
+                        if (readMem(ptrVal, 256, wBuf) && wBuf.size() >= 2) {
+                            size_t wCount = wBuf.size() / 2;
+                            std::wstring ws;
+                            ws.reserve(std::min<size_t>(wCount, 128));
+                            for (size_t wi = 0; wi < wCount; ++wi) {
+                                wchar_t ch = 0;
+                                std::memcpy(&ch, wBuf.data() + wi * 2, 2);
+                                if (ch == 0) break;
+                                ws.push_back(ch);
+                            }
+                            v.value += " L\"" + WideToUtf8(ws.c_str()) + "\"";
+                        }
                     }
                 }
-                if (innerTag == SymTagUDT || innerTag == SymTagPointerType || innerTag == SymTagBaseType) {
+                if (innerTag == SymTagUDT || innerTag == SymTagPointerType || innerTag == SymTagBaseType || innerTag == SymTagEnum) {
+                    BOOL isRef = FALSE;
+                    typeSym->get_reference(&isRef);
                     DWORD innerSymId = 0;
-                    if (SUCCEEDED(inner->get_symIndexId(&innerSymId))) {
+                    if (SUCCEEDED(effInner->get_symIndexId(&innerSymId))) {
                         v.variablesReference = RegisterExpandable(mod.info.pid, mod.info.baseAddress, innerSymId, ptrVal,
-                                                                  innerTag != SymTagUDT);
+                                                                  innerTag != SymTagUDT, /*fromPointer=*/(isRef == FALSE));
                     }
                 }
             }
@@ -1159,8 +1266,11 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
     std::unordered_map<std::string, bool> seenNames;
 
     auto collectDataInScope = [&](IDiaSymbol* scope) {
+        // Use findChildrenExByVA so /O2 live-range register locations (e.g. XMM0/R8D) take precedence over dead/unwritten slots!
         ComPtr<IDiaEnumSymbols> children;
-        if (FAILED(scope->findChildren(SymTagData, nullptr, nsNone, children.Put())) || !children) return;
+        if (FAILED(scope->findChildrenExByVA(SymTagData, nullptr, nsNone, frame.rip, children.Put())) || !children) {
+            if (FAILED(scope->findChildren(SymTagData, nullptr, nsNone, children.Put())) || !children) return;
+        }
 
         ComPtr<IDiaSymbol> sym;
         ULONG fetched = 0;
@@ -1215,9 +1325,7 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
         }
     };
 
-    collectDataInScope(funcSym.Get());
-
-    // Also inspect lexical sub-blocks containing frame.rip
+    // Collect innermost lexical sub-blocks FIRST so shadowed inner variables take precedence over outer ones!
     std::function<void(IDiaSymbol*)> walkBlocks = [&](IDiaSymbol* parent) {
         ComPtr<IDiaEnumSymbols> blocks;
         if (FAILED(parent->findChildren(SymTagBlock, nullptr, nsNone, blocks.Put())) || !blocks) return;
@@ -1228,12 +1336,13 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
             blk->get_virtualAddress(&bStart);
             blk->get_length(&bLen);
             if (frame.rip >= bStart && frame.rip < bStart + bLen) {
-                collectDataInScope(blk.Get());
                 walkBlocks(blk.Get());
+                collectDataInScope(blk.Get());
             }
         }
     };
     walkBlocks(funcSym.Get());
+    collectDataInScope(funcSym.Get());
 
     return vars;
 }
@@ -1250,6 +1359,16 @@ std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, c
 
     ComPtr<IDiaSymbol> typeSym;
     if (FAILED(mod.diaSession->symbolById(exp.typeSymIndexId, typeSym.Put())) || !typeSym) return out;
+
+    // Unwrap SymTagTypedef if present
+    for (int d = 0; d < 8 && typeSym; ++d) {
+        DWORD t = 0;
+        typeSym->get_symTag(&t);
+        if (t != SymTagTypedef) break;
+        ComPtr<IDiaSymbol> nxt;
+        if (FAILED(typeSym->get_type(nxt.Put())) || !nxt) break;
+        typeSym = std::move(nxt);
+    }
 
     DWORD tag = 0;
     typeSym->get_symTag(&tag);
@@ -1306,7 +1425,7 @@ std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, c
 
                 DWORD locType = 0;
                 mem->get_locationType(&locType);
-                if (locType != LocIsThisRel) continue;
+                if (locType != LocIsThisRel && locType != LocIsBitField) continue;
 
                 LONG off = 0;
                 mem->get_offset(&off);
@@ -1315,13 +1434,73 @@ std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, c
 
                 ComPtr<IDiaSymbol> memType;
                 mem->get_type(memType.Put());
-                out.push_back(FormatTypedValue(mod, mName, memType.Get(),
-                                               exp.address + static_cast<uint64_t>(off), true, 0, false, readMem));
+
+                if (locType == LocIsBitField) {
+                    DWORD bitPos = 0;
+                    ULONGLONG bitLen = 0;
+                    mem->get_bitPosition(&bitPos);
+                    mem->get_length(&bitLen);
+                    ULONGLONG storageBytes = 4;
+                    DWORD baseType = btUInt;
+                    if (memType) {
+                        memType->get_length(&storageBytes);
+                        memType->get_baseType(&baseType);
+                    }
+                    if (storageBytes == 0 || storageBytes > 8) storageBytes = 4;
+
+                    VariableView bv{};
+                    bv.name = mName;
+                    bv.address = exp.address + static_cast<uint64_t>(off);
+                    bv.typeName = DescribeType(memType.Get()) + " : " + std::to_string(bitLen);
+                    std::vector<uint8_t> rawBuf;
+                    if (bitLen > 0 && bitLen <= 64 &&
+                        readMem(bv.address, static_cast<uint32_t>(storageBytes), rawBuf) &&
+                        rawBuf.size() == storageBytes) {
+                        uint64_t raw = 0;
+                        std::memcpy(&raw, rawBuf.data(), static_cast<size_t>(storageBytes));
+                        uint64_t mask = (bitLen == 64) ? ~0ULL : ((1ULL << bitLen) - 1ULL);
+                        uint64_t extracted = (raw >> bitPos) & mask;
+                        if ((baseType == btInt || baseType == btLong) && bitLen < 64 &&
+                            (extracted & (1ULL << (bitLen - 1)))) {
+                            int64_t signedVal = static_cast<int64_t>(extracted | ~mask);
+                            bv.value = std::to_string(signedVal);
+                        } else {
+                            bv.value = std::to_string(extracted) + " (" + Hex64(extracted) + ")";
+                        }
+                    } else {
+                        bv.value = "<unreadable>";
+                    }
+                    out.push_back(std::move(bv));
+                } else {
+                    out.push_back(FormatTypedValue(mod, mName, memType.Get(),
+                                                   exp.address + static_cast<uint64_t>(off), true, 0, false, readMem));
+                }
             }
         }
     }
 
     return out;
+}
+
+bool SymbolManager::IndexPointerHandle(uint32_t handle, int64_t index, const ReadMemFn& readMem, VariableView& outVar) {
+    auto it = m_expandables.find(handle);
+    if (it == m_expandables.end() || !it->second.fromPointer) return false;
+
+    const ExpandableVar exp = it->second;
+    if (exp.address == 0) return false;
+    auto modIt = m_modules.find(ModuleKey{exp.pid, exp.moduleBase});
+    if (modIt == m_modules.end() || !modIt->second->diaSession) return false;
+    LoadedModule& mod = *modIt->second;
+
+    ComPtr<IDiaSymbol> elemType;
+    if (FAILED(mod.diaSession->symbolById(exp.typeSymIndexId, elemType.Put())) || !elemType) return false;
+    ULONGLONG elemSize = 0;
+    elemType->get_length(&elemSize);
+    if (elemSize == 0) return false;
+
+    uint64_t elemAddr = static_cast<uint64_t>(static_cast<int64_t>(exp.address) + index * static_cast<int64_t>(elemSize));
+    outVar = FormatTypedValue(mod, "[" + std::to_string(index) + "]", elemType.Get(), elemAddr, true, 0, false, readMem);
+    return true;
 }
 
 bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::string& expr,
@@ -1381,20 +1560,73 @@ bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::str
         }
     }
 
-    // Implicit `this->member` lookup (very convenient in Visual Studio hovers inside C++ methods!)
+    // Implicit `this->member` lookup (including inherited [BaseClass] members!)
     if (!found) {
+        std::function<bool(uint32_t, int)> searchThisRef = [&](uint32_t ref, int depth) -> bool {
+            if (ref == 0 || depth > 4) return false;
+            auto fields = ExpandVariableHandle(ref, readMem);
+            for (const auto& f : fields) {
+                if (f.name == tokens[0]) {
+                    cur = f;
+                    return true;
+                }
+            }
+            for (const auto& f : fields) {
+                if (!f.name.empty() && f.name.front() == '[' && f.name.back() == ']' && f.variablesReference != 0) {
+                    if (searchThisRef(f.variablesReference, depth + 1)) return true;
+                }
+            }
+            return false;
+        };
         for (const auto& lv : locals) {
             if (lv.name == "this" && lv.variablesReference != 0) {
-                auto thisFields = ExpandVariableHandle(lv.variablesReference, readMem);
-                for (const auto& f : thisFields) {
-                    if (f.name == tokens[0]) {
-                        cur = f;
-                        found = true;
-                        tokIdx = 1;
-                        break;
+                if (searchThisRef(lv.variablesReference, 0)) {
+                    found = true;
+                    tokIdx = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Global / file-static / static-member lookup in active module (or any loaded target module)
+    if (!found) {
+        std::wstring wRoot = Utf8ToWide(tokens[0]);
+        auto tryGlobalInMod = [&](LoadedModule* m) -> bool {
+            if (!m || !m->globalScope) return false;
+            ComPtr<IDiaEnumSymbols> syms;
+            if (FAILED(m->globalScope->findChildren(SymTagData, wRoot.c_str(), nsfCaseSensitive, syms.Put())) || !syms) {
+                return false;
+            }
+            ComPtr<IDiaSymbol> sym;
+            ULONG fetched = 0;
+            while (SUCCEEDED(syms->Next(1, sym.Put(), &fetched)) && fetched == 1) {
+                DWORD locType = 0;
+                sym->get_locationType(&locType);
+                if (locType == LocIsStatic) {
+                    ULONGLONG va = 0;
+                    if (SUCCEEDED(sym->get_virtualAddress(&va)) && va != 0) {
+                        ComPtr<IDiaSymbol> tSym;
+                        sym->get_type(tSym.Put());
+                        cur = FormatTypedValue(*m, tokens[0], tSym.Get(), va, true, 0, false, readMem);
+                        return true;
                     }
                 }
-                if (found) break;
+            }
+            return false;
+        };
+
+        LoadedModule* curMod = FindModuleForVA(frame.pid, frame.rip);
+        if (tryGlobalInMod(curMod)) {
+            found = true;
+            tokIdx = 1;
+        } else {
+            for (auto& [k, m] : m_modules) {
+                if (k.pid == frame.pid && m.get() != curMod && tryGlobalInMod(m.get())) {
+                    found = true;
+                    tokIdx = 1;
+                    break;
+                }
             }
         }
     }
@@ -1402,6 +1634,23 @@ bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::str
 
     while (tokIdx < tokens.size()) {
         if (cur.variablesReference == 0) return false;
+        const std::string& tok = tokens[tokIdx];
+
+        // Support raw pointer indexing: ptr[i]
+        if (tok.size() >= 3 && tok.front() == '[' && tok.back() == ']') {
+            std::string idxStr = tok.substr(1, tok.size() - 2);
+            char* endPtr = nullptr;
+            long long idx = std::strtoll(idxStr.c_str(), &endPtr, 0);
+            if (endPtr && *endPtr == '\0') {
+                VariableView indexed{};
+                if (IndexPointerHandle(cur.variablesReference, static_cast<int64_t>(idx), readMem, indexed)) {
+                    cur = std::move(indexed);
+                    ++tokIdx;
+                    continue;
+                }
+            }
+        }
+
         auto children = ExpandVariableHandle(cur.variablesReference, readMem);
         // If pointer-to-primitive wrapped in "*", unwrap automatically if needed
         if (children.size() == 1 && children[0].name == "*" && children[0].variablesReference != 0) {
@@ -1409,10 +1658,26 @@ bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::str
         }
         bool matched = false;
         for (const auto& ch : children) {
-            if (ch.name == tokens[tokIdx]) {
+            if (ch.name == tok) {
                 cur = ch;
                 matched = true;
                 break;
+            }
+        }
+        // Also search inherited [BaseClass] children transparently (e.g. derived.baseField!)
+        if (!matched) {
+            for (const auto& ch : children) {
+                if (!ch.name.empty() && ch.name.front() == '[' && ch.name.back() == ']' && ch.variablesReference != 0) {
+                    auto baseKids = ExpandVariableHandle(ch.variablesReference, readMem);
+                    for (const auto& bk : baseKids) {
+                        if (bk.name == tok) {
+                            cur = bk;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
+                }
             }
         }
         if (!matched) return false;

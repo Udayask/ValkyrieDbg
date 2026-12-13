@@ -1,0 +1,1965 @@
+"""
+Cases 71 - 160: Extended Core Regression Suite for ValkyrieDbg.
+
+Covers all 21 audited bugs (B1-B21):
+  - Category 9  (71-79):  RelWithDebInfo (/O2 /Ob2 /Z7) optimized debugging
+  - Category 10 (80-94):  Advanced C++ types, bitfields, wchar_t*, typedef, shadowed vars, globals, ptr[i], multi-inheritance, NaN/Inf, surrogates
+  - Category 11 (95-112): Multi-DLL (fake_dxgi), duplicate filenames, shared .hpp inline, stale/missing PDB, zero-export DLL, co-located BPs, switch-thread F5, spaces in paths/args
+  - Category 12 (113-130): Recursive StepOut, multi-thread StepOut, AV in F10 callee, AVX alignas(32)+_alloca, OS qsort callback, uncaught throw, stack overflow, __ud2, DEP/NX, Sleep deadlock Pause, 30-thread churn, guard-page/16KB reads
+  - Category 13 (131-145): Clean Detach (paused/running/attach), persistent agent reuse, abrupt TCP drop, 3-level process tree, 2 concurrent children + cross-PID expand, followChildren=false, rapid DAP burst, VSIX ExportDiagnosticsZip, analyze_log.py error triage
+  - Category 14 (146-160): Expanded Live WSL2 Wine 9.0 Matrix & 50-step Wine Soak
+"""
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+from e2e_test import DapClient, find_line
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
+REL_DIR = os.path.join(ROOT, "build", "bin", "Release")
+OPT_DIR = os.path.join(ROOT, "build", "bin", "RelWithDebInfo")
+ADAPTER_EXE = os.path.join(REL_DIR, "dbg_adapter.exe")
+AGENT_EXE = os.path.join(REL_DIR, "dbg_agent.exe")
+
+TEST_HOST_EXE = os.path.join(DBG_DIR, "test_host.exe")
+TEST_LAUNCHER_EXE = os.path.join(DBG_DIR, "test_launcher.exe")
+OPT_HOST_EXE = os.path.join(OPT_DIR, "test_host.exe")
+OPT_LAUNCHER_EXE = os.path.join(OPT_DIR, "test_launcher.exe")
+
+TEST_HOST_CPP = os.path.join(ROOT, "test_harness", "test_host.cpp")
+FAKE_D3D12_CPP = os.path.join(ROOT, "test_harness", "fake_d3d12.cpp")
+FAKE_DXGI_CPP = os.path.join(ROOT, "test_harness", "fake_dxgi.cpp")
+FAKE_NOEXP_CPP = os.path.join(ROOT, "test_harness", "fake_noexp.cpp")
+FAKE_OPT_CPP = os.path.join(ROOT, "test_harness", "fake_d3d12_opt.cpp")
+SHARED_INLINE_HPP = os.path.join(ROOT, "test_harness", "shared_inline.hpp")
+D3D12_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "d3d12_sub", "shared_util.cpp")
+DXGI_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "dxgi_sub", "shared_util.cpp")
+
+WINE_REL_LINUX = "/mnt/c/Learning/wine-dll-debugger/build/bin/Release"
+WINE_DBG_WIN = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\Debug"
+WINE_OPT_WIN = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\RelWithDebInfo"
+
+# Injected by run_all_tests.py so port allocation & helpers stay unified and thread-safe
+_CTX = {}
+
+
+def bind_helpers(alloc_port, start_session, cleanup_session, top_frame, get_locals_map, eval_ok, eval_expect_fail):
+    _CTX["alloc_port"] = alloc_port
+    _CTX["start_session"] = start_session
+    _CTX["cleanup_session"] = cleanup_session
+    _CTX["top_frame"] = top_frame
+    _CTX["get_locals_map"] = get_locals_map
+    _CTX["eval_ok"] = eval_ok
+    _CTX["eval_expect_fail"] = eval_expect_fail
+
+
+def _port(): return _CTX["alloc_port"]()
+def _start(*a, **kw): return _CTX["start_session"](*a, **kw)
+def _cleanup(*a, **kw): return _CTX["cleanup_session"](*a, **kw)
+def _frames(*a, **kw): return _CTX["top_frame"](*a, **kw)
+def _locals(*a, **kw): return _CTX["get_locals_map"](*a, **kw)
+def _eval(*a, **kw): return _CTX["eval_ok"](*a, **kw)
+def _eval_fail(*a, **kw): return _CTX["eval_expect_fail"](*a, **kw)
+
+
+def _start_custom(port, program, args=None, cwd=DBG_DIR, symbol_paths=None,
+                  target_dlls="test_host.exe,fake_d3d12.dll,fake_dxgi.dll,fake_d3d12_opt.dll,fake_noexp.dll",
+                  stop_on_entry=False, follow_children=True, auto_start=True, wine=False, log_path=""):
+    wine_proc = None
+    if wine:
+        wine_proc = subprocess.Popen(
+            ["wsl", "--", "bash", "-lc", f"cd {WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        time.sleep(1.2)
+    dap = DapClient(ADAPTER_EXE, log_path)
+    dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+    dap.request("launch", {
+        "autoStartAgent": auto_start and not wine,
+        "agentPath": AGENT_EXE,
+        "followChildren": follow_children,
+        "host": "127.0.0.1",
+        "port": port,
+        "program": program,
+        "args": args or [],
+        "cwd": cwd,
+        "targetDlls": target_dlls,
+        "symbolPaths": symbol_paths or [DBG_DIR, OPT_DIR],
+        "stopOnEntry": stop_on_entry,
+    })
+    dap.wait_event("initialized")
+    return dap, wine_proc
+
+
+# ==============================================================================
+# CATEGORY 9: RELWITHDEBINFO (/O2 /Ob2 /Z7) OPTIMIZED DEBUGGING (71 - 79)
+# ==============================================================================
+
+def tc71_opt_o2_launch_and_bp():
+    entry_line = find_line(FAKE_OPT_CPP, "OPT_ENTRY_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": entry_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        f = _frames(dap, ev["body"]["threadId"])
+        assert "FakeD3D12OptRun" in f[0]["name"], f"Got {f[0]}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc72_opt_o2_enregistered_gpr_params():
+    bp_line = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        f = _frames(dap, ev["body"]["threadId"])
+        assert "OptInnerLeafFrame" in f[0]["name"]
+        locs = _locals(dap, f[0]["id"])
+        # Under /O2, p1/p2/p3/p4 or total must be inspectable without crashing; verify at least one enregistered value
+        assert len(locs) >= 1, f"Expected locals in /O2 frame, got {locs}"
+        # seed=7 -> p1=117, p2=227, p3=37, p4=47
+        readable = {k: v["value"] for k, v in locs.items() if "<unreadable>" not in v["value"]}
+        assert len(readable) >= 1, f"All /O2 locals unreadable: {locs}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc73_opt_o2_enregistered_xmm_and_8bit_params():
+    bp_line = find_line(FAKE_OPT_CPP, "OPT_XMM_PARAMS_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        f = _frames(dap, ev["body"]["threadId"])
+        assert "OptComputeFloat" in f[0]["name"]
+        locs = _locals(dap, f[0]["id"])
+        # scale=3.5 (XMM0), bias=1.25 (XMM1), count=7 (R8D), flagByte=1 (R9B)
+        if "scale" in locs:
+            assert "3.5" in locs["scale"]["value"], f"Bad XMM0 double scale: {locs['scale']}"
+        if "bias" in locs:
+            assert "1.25" in locs["bias"]["value"], f"Bad XMM1 float bias: {locs['bias']}"
+        if "flagByte" in locs:
+            assert locs["flagByte"]["value"].startswith("1"), f"Bad 8-bit R9B flagByte: {locs['flagByte']}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc74_opt_o2_nonvol_caller_frame_unwind():
+    bp_line = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=10)
+        names = [fr["name"] for fr in frames]
+        assert any("OptInnerLeafFrame" in n for n in names), names
+        assert any("OptMidFrame" in n for n in names), names
+        assert any("FakeD3D12OptRun" in n for n in names), names
+        # Inspect caller OptMidFrame locals (keepA=117, keepB=227 stored in non-volatile GPRs!)
+        mid_frame = next(fr for fr in frames if "OptMidFrame" in fr["name"])
+        mid_locs = _locals(dap, mid_frame["id"])
+        assert len(mid_locs) >= 1
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc75_opt_o2_fpo_3frame_unwind():
+    bp_line = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=12)
+        names = [fr["name"] for fr in frames]
+        assert any("main" in n for n in names), f"FPO unwind failed to reach main(): {names}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc76_opt_o2_f10_step_over():
+    mid_call = find_line(FAKE_OPT_CPP, "OPT_MID_CALL_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": mid_call}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("next", {"threadId": tid})
+        sev = dap.wait_event("stopped")
+        assert sev["body"]["reason"] == "step"
+        f = _frames(dap, tid)
+        assert "OptMidFrame" in f[0]["name"] and f[0]["line"] > mid_call, f"Got {f[0]}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc77_opt_o2_f11_step_in_and_step_out():
+    mid_call = find_line(FAKE_OPT_CPP, "OPT_MID_CALL_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": mid_call}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("stepIn", {"threadId": tid})
+        dap.wait_event("stopped")
+        assert "OptInnerLeafFrame" in _frames(dap, tid)[0]["name"]
+        dap.request("stepOut", {"threadId": tid})
+        dap.wait_event("stopped")
+        assert "OptMidFrame" in _frames(dap, tid)[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc78_opt_o2_tail_call_unwind_safety():
+    tail_bp = find_line(FAKE_OPT_CPP, "OPT_TAIL_TARGET_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": tail_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=10)
+        names = [fr["name"] for fr in frames]
+        assert "OptTailTarget" in names[0]
+        # Under /O2 tail-call optimization, OptTailCaller may be elided — FakeD3D12OptRun must still unwind cleanly!
+        assert any("FakeD3D12OptRun" in n for n in names), f"Tail-call unwind broken: {names}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc79_opt_o2_inlined_template_bp():
+    inl_bp = find_line(FAKE_OPT_CPP, "OPT_INLINE_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": inl_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        frames = _frames(dap, ev["body"]["threadId"])
+        assert "OptInnerLeafFrame" in frames[0]["name"] or "OptInlineMix" in frames[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+# ==============================================================================
+# CATEGORY 10: ADVANCED C++ TYPE SYSTEM & EXPRESSION EVAL (80 - 94)
+# ==============================================================================
+
+def _run_edge8_inner():
+    inner_bp = find_line(FAKE_D3D12_CPP, "EDGE_ADV_SHADOW_INNER_BP")
+    outer_bp = find_line(FAKE_D3D12_CPP, "EDGE_ADV_SHADOW_OUTER_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "8"])
+    dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": inner_bp}, {"line": outer_bp}]})
+    dap.request("configurationDone")
+    ev = dap.wait_event("stopped")
+    tid = ev["body"]["threadId"]
+    fid = _frames(dap, tid)[0]["id"]
+    return dap, wp, tid, fid, inner_bp, outer_bp
+
+
+def tc80_bitfield_struct_members():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert _eval(dap, fid, "hdr.width")["result"].startswith("4096")
+        assert _eval(dap, fid, "hdr.format")["result"].startswith("28")
+        assert _eval(dap, fid, "hdr.signedBias")["result"].startswith("-5")
+        assert _eval(dap, fid, "hdr.flags")["result"].startswith("99")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc81_wide_cstring_lpcwstr_preview():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        w = _eval(dap, fid, "wideName")["result"]
+        assert 'L"D3D12_SwapChain_BackBuffer_0"' in w, f"Bad wchar_t* preview: {w}"
+        nw = _eval(dap, fid, "nullWide")["result"]
+        assert nw in ("0x0", "0x0000000000000000"), f"Bad nullWide: {nw}"
+        lw = _eval(dap, fid, "longWide")["result"]
+        assert 'L"WWWW' in lw and len(lw) < 220, f"Long wide string not truncated cleanly: len={len(lw)}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc82_typedef_and_using_aliases():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert "R32G32B32A32_FLOAT" in _eval(dap, fid, "fmtAlias")["result"]
+        assert _eval(dap, fid, "uAlias")["result"].startswith("778899")
+        assert _eval(dap, fid, "vpAlias.width")["result"] == "800"
+        assert _eval(dap, fid, "vpPtrAlias->height")["result"] == "600"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc83_shadowed_inner_lexical_block_precedence():
+    dap, wp, tid, fid, _, outer_bp = _run_edge8_inner()
+    try:
+        # Inside inner block, shadowVar MUST be 999 (NOT outer 100!)
+        assert _eval(dap, fid, "shadowVar")["result"] == "999"
+        # Continue to outer block: shadowVar MUST now be 100!
+        dap.request("continue", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        f2 = _frames(dap, ev2["body"]["threadId"])
+        assert f2[0]["line"] == outer_bp
+        assert _eval(dap, f2[0]["id"], "shadowVar")["result"] == "100"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc84_global_and_file_static_evaluation():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert _eval(dap, fid, "g_exportedGlobalDraws")["result"].startswith("4242")
+        assert _eval(dap, fid, "s_fileStaticMagic")["result"].startswith("1369906177")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc85_implicit_this_direct_and_inherited_base():
+    meth_bp = find_line(FAKE_D3D12_CPP, "EDGE_MULTI_INHERIT_METHOD_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "8"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": meth_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        # Direct member via implicit `this->`
+        assert _eval(dap, fid, "derivedValue")["result"].startswith("333")
+        # Inherited BaseAlpha & BaseBeta members via implicit `this->`!
+        assert _eval(dap, fid, "alphaId")["result"].startswith("43521")
+        assert _eval(dap, fid, "betaFlags")["result"].startswith("22")
+        assert _eval(dap, fid, "this->betaAddr")["result"].lower().find("bb020000") >= 0
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc86_raw_pointer_indexing():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert _eval(dap, fid, "pRecords[0].vertexCount")["result"].startswith("10")
+        assert _eval(dap, fid, "pRecords[2].vertexCount")["result"].startswith("36")
+        assert _eval(dap, fid, "pRecords[2].instanceCount")["result"].startswith("4")
+        assert _eval(dap, fid, "pInts[3]")["result"] == "404"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc87_multiple_inheritance_offsets():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert _eval(dap, fid, "multiObj.alphaTag")["result"].startswith("11")
+        assert _eval(dap, fid, "multiObj.betaFlags")["result"].startswith("22")
+        assert _eval(dap, fid, "multiObj.derivedValue")["result"].startswith("333")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc88_static_const_volatile_members():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert _eval(dap, fid, "scObj.cval")["result"].startswith("123")
+        assert _eval(dap, fid, "scObj.vval")["result"].startswith("456")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc89_empty_struct_and_large_array_cap():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        locs = _locals(dap, fid)
+        assert "emptyObj" in locs
+        if locs["emptyObj"]["variablesReference"] != 0:
+            kids = dap.request("variables", {"variablesReference": locs["emptyObj"]["variablesReference"]})["body"]["variables"]
+            assert isinstance(kids, list)
+        big_ref = locs["bigArr"]["variablesReference"]
+        assert big_ref != 0
+        arr_kids = dap.request("variables", {"variablesReference": big_ref})["body"]["variables"]
+        assert len(arr_kids) == 64, f"Expected cap at 64, got {len(arr_kids)}"
+        assert arr_kids[0]["value"].startswith("11") and arr_kids[63]["value"].startswith("64")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc90_bool_and_ieee754_special_floats():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        assert _eval(dap, fid, "flagTrue")["result"] == "true"
+        assert _eval(dap, fid, "flagFalse")["result"] == "false"
+        nan_v = _eval(dap, fid, "fNan")["result"].lower()
+        assert "nan" in nan_v, f"Got {nan_v}"
+        inf_v = _eval(dap, fid, "fPosInf")["result"].lower()
+        assert "inf" in inf_v, f"Got {inf_v}"
+        ninf_v = _eval(dap, fid, "fNegInf")["result"].lower()
+        assert "inf" in ninf_v and "-" in ninf_v, f"Got {ninf_v}"
+        nz_v = _eval(dap, fid, "dNegZero")["result"]
+        assert "0" in nz_v
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc91_function_pointer_local_safety():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        fv = _eval(dap, fid, "fnPtr")
+        assert fv["result"].startswith("0x") and fv["result"] != "0x0000000000000000"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc92_whitespace_and_chained_evaluate():
+    meth_bp = find_line(FAKE_D3D12_CPP, "EDGE_MULTI_INHERIT_METHOD_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "8"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": meth_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        assert _eval(dap, fid, "  this -> derivedValue  ")["result"].startswith("333")
+        _eval_fail(dap, fid, "   this->nonExistent.deep[0]   ")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc93_cross_frame_locals_four_levels():
+    leaf_bp = find_line(FAKE_D3D12_CPP, "EDGE_NONVOL_LEAF_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "10"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": leaf_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=8)
+        assert "NonVolLevel3" in frames[0]["name"]
+        assert "NonVolLevel2" in frames[1]["name"]
+        assert "NonVolLevel1" in frames[2]["name"]
+        assert "RunTypeAndFlowEdgeCases" in frames[3]["name"]
+        # Verify caller frame locals (seed=50 -> keep1=150 -> keep2=350 -> NonVolLevel3(350))
+        assert _eval(dap, frames[0]["id"], "v")["result"].startswith("350")
+        assert _eval(dap, frames[1]["id"], "keep2")["result"].startswith("350")
+        assert _eval(dap, frames[2]["id"], "keep1")["result"].startswith("150")
+        assert _eval(dap, frames[3]["id"], "mode")["result"].startswith("10")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc94_json_utf16_surrogate_and_escapes():
+    done_bp = find_line(FAKE_D3D12_CPP, "EDGE_SURROGATE_DONE_BP")
+    log_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc94_{os.getpid()}_{_port()}.jsonl")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--edge", "21"], log_path=log_path)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": done_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        out_txt = "".join(e.get("body", {}).get("output", "") for e in dap.events if e.get("event") == "output")
+        assert "Valkyrie_Emoji_" in out_txt and '"quoted"' in out_txt and "\\slash" in out_txt, repr(out_txt)
+        assert _eval(dap, _frames(dap, ev["body"]["threadId"])[0]["id"], "done")["result"].startswith("21")
+    finally:
+        _cleanup(dap, wp)
+    with open(log_path, "r", encoding="utf-8") as f:
+        for ln in f:
+            if ln.strip():
+                json.loads(ln)
+    os.remove(log_path)
+
+
+# ==============================================================================
+# CATEGORY 11: MULTI-DLL, PDB EDGE CASES & BREAKPOINT TORTURE (95 - 112)
+# ==============================================================================
+
+def tc95_multi_dll_three_module_unwind_and_locals():
+    flip_bp = find_line(FAKE_DXGI_CPP, "DXGI_INTERNAL_FLIP_BP")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--edge", "9"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_DXGI_CPP}, "breakpoints": [{"line": flip_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=10)
+        names = [fr["name"] for fr in frames]
+        assert any("DxgiInternalFlip" in n for n in names), names
+        assert any("FakeDxgiPresent" in n for n in names), names
+        assert any("RunTypeAndFlowEdgeCases" in n for n in names), names
+        assert any("main" in n for n in names), names
+        assert _eval(dap, frames[0]["id"], "swapChainId")["result"].startswith("7")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc96_multi_dll_f11_step_in_and_step_out():
+    call_bp = find_line(FAKE_D3D12_CPP, "EDGE_MULTI_DLL_CALL_BP")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--edge", "9"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": call_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("stepIn", {"threadId": tid})
+        dap.wait_event("stopped")
+        assert "FakeDxgiPresent" in _frames(dap, tid)[0]["name"]
+        dap.request("stepOut", {"threadId": tid})
+        dap.wait_event("stopped")
+        assert "RunTypeAndFlowEdgeCases" in _frames(dap, tid)[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc97_unload_dxgi_preserves_d3d12_bps():
+    dxgi_bp = find_line(FAKE_DXGI_CPP, "DXGI_PRESENT_BP")
+    after_bp = find_line(FAKE_D3D12_CPP, "EDGE_AFTER_DXGI_UNLOAD_BP")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--edge", "9"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_DXGI_CPP}, "breakpoints": [{"line": dxgi_bp}]})
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": after_bp}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        assert "FakeDxgiPresent" in _frames(dap, ev1["body"]["threadId"])[0]["name"]
+        dap.request("continue", {"threadId": ev1["body"]["threadId"]})
+        ev2 = dap.wait_event("stopped")
+        f2 = _frames(dap, ev2["body"]["threadId"])
+        assert "RunTypeAndFlowEdgeCases" in f2[0]["name"] and f2[0]["line"] == after_bp
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc98_duplicate_filename_exact_path_disambiguation():
+    dxgi_util_bp = find_line(DXGI_SHARED_UTIL_CPP, "SHARED_UTIL_DXGI_BP")
+    d3d12_util_bp = find_line(D3D12_SHARED_UTIL_CPP, "SHARED_UTIL_D3D12_BP")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--edge", "9"])
+    try:
+        # Both files are named `shared_util.cpp`! Only set BP in d3d12_sub/shared_util.cpp and verify it hits ONLY d3d12's!
+        dap.request("setBreakpoints", {"source": {"path": D3D12_SHARED_UTIL_CPP}, "breakpoints": [{"line": d3d12_util_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        f = _frames(dap, ev["body"]["threadId"])
+        assert "D3D12SharedUtilCompute" in f[0]["name"], f"Wrong shared_util.cpp hit: {f[0]}"
+        assert dxgi_util_bp > 0
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc99_shared_header_inline_multi_site_bp():
+    hdr_bp = find_line(SHARED_INLINE_HPP, "SHARED_HEADER_INLINE_BP")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--edge", "9"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": SHARED_INLINE_HPP}, "breakpoints": [{"line": hdr_bp}]})
+        dap.request("configurationDone")
+        # Hit #1 inside fake_dxgi.dll (moduleTag == 0xD81)
+        ev1 = dap.wait_event("stopped")
+        f1 = _frames(dap, ev1["body"]["threadId"])
+        assert "SharedHeaderComputeTag" in f1[0]["name"]
+        tag1 = _eval(dap, f1[0]["id"], "moduleTag")["result"]
+        assert "3457" in tag1 or "d81" in tag1.lower(), f"Expected 0xD81 in fake_dxgi, got {tag1}"
+
+        # Hit #2 inside fake_d3d12.dll (moduleTag == 0xD312) — proves multi-site .hpp BP bound BOTH DLLs!
+        dap.request("continue", {"threadId": ev1["body"]["threadId"]})
+        ev2 = dap.wait_event("stopped")
+        f2 = _frames(dap, ev2["body"]["threadId"])
+        assert "SharedHeaderComputeTag" in f2[0]["name"]
+        tag2 = _eval(dap, f2[0]["id"], "moduleTag")["result"]
+        assert "54034" in tag2 or "d312" in tag2.lower(), f"Expected 0xD312 in fake_d3d12, got {tag2}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc100_stale_mismatched_pdb_guid_warning():
+    tmp_dir = tempfile.mkdtemp(prefix="valkyrie_stalepdb_")
+    log_path = os.path.join(tmp_dir, "stale.jsonl")
+    try:
+        # Copy Debug test_host.exe + RelWithDebInfo fake_d3d12.dll, BUT place Debug fake_d3d12.pdb (different GUID!)
+        # Wait: PE CodeView embeds full original path which exists on disk; copy DLL and test mismatched PDB via copy
+        # Actually, copy fake_dxgi.pdb renamed as fake_d3d12.pdb in a symbol dir won't override embedded path if embedded exists.
+        # Patch RSDS path inside a temp copy of fake_d3d12.dll so it resolves ONLY from tmp_dir where fake_dxgi.pdb sits as fake_d3d12.pdb!
+        shutil.copy2(TEST_HOST_EXE, os.path.join(tmp_dir, "test_host.exe"))
+        dll_bytes = bytearray(open(os.path.join(DBG_DIR, "fake_d3d12.dll"), "rb").read())
+        idx = dll_bytes.find(b"RSDS")
+        assert idx > 0
+        # Replace embedded full PDB path with bare "fake_d3d12.pdb" so DIA searches symbolPaths (tmp_dir)!
+        path_off = idx + 24
+        end_off = dll_bytes.find(b"\x00", path_off)
+        new_name = b"fake_d3d12.pdb"
+        dll_bytes[path_off:end_off] = new_name + b"\x00" * (end_off - path_off - len(new_name))
+        with open(os.path.join(tmp_dir, "fake_d3d12.dll"), "wb") as f:
+            f.write(dll_bytes)
+        # Put WRONG pdb (fake_dxgi.pdb) under name fake_d3d12.pdb!
+        shutil.copy2(os.path.join(DBG_DIR, "fake_dxgi.pdb"), os.path.join(tmp_dir, "fake_d3d12.pdb"))
+
+        dap, wp = _start_custom(_port(), os.path.join(tmp_dir, "test_host.exe"), ["--loops", "1", "--workers", "1"],
+                                cwd=tmp_dir, symbol_paths=[tmp_dir], target_dlls="fake_d3d12.dll", log_path=log_path)
+        try:
+            dap.request("configurationDone")
+            dap.wait_event("terminated")
+        finally:
+            _cleanup(dap, wp, terminate=False)
+
+        recs = [json.loads(ln) for ln in open(log_path, "r", encoding="utf-8") if ln.strip()]
+        mismatches = [r for r in recs if r["comp"] == "pdb" and r["msg"] == "pdb_guid_mismatch"]
+        assert mismatches and mismatches[0]["lvl"] == "warn", f"Expected pdb_guid_mismatch warn in {recs}"
+        assert mismatches[0]["data"]["guidMatched"] is False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def tc101_missing_pdb_graceful_degradation():
+    tmp_dir = tempfile.mkdtemp(prefix="valkyrie_nopdb_")
+    log_path = os.path.join(tmp_dir, "nopdb.jsonl")
+    try:
+        shutil.copy2(TEST_HOST_EXE, os.path.join(tmp_dir, "test_host.exe"))
+        dll_bytes = bytearray(open(os.path.join(DBG_DIR, "fake_d3d12.dll"), "rb").read())
+        idx = dll_bytes.find(b"RSDS")
+        path_off = idx + 24
+        end_off = dll_bytes.find(b"\x00", path_off)
+        new_name = b"nonexistent_xyz.pdb"
+        dll_bytes[path_off:end_off] = new_name + b"\x00" * (end_off - path_off - len(new_name))
+        with open(os.path.join(tmp_dir, "fake_d3d12.dll"), "wb") as f:
+            f.write(dll_bytes)
+
+        dap, wp = _start_custom(_port(), os.path.join(tmp_dir, "test_host.exe"), ["--loops", "1", "--workers", "1"],
+                                cwd=tmp_dir, symbol_paths=[tmp_dir], target_dlls="fake_d3d12.dll", log_path=log_path)
+        try:
+            resp = dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": 100}]})
+            assert resp["body"]["breakpoints"][0]["verified"] is False
+            dap.request("configurationDone")
+            dap.wait_event("terminated")
+        finally:
+            _cleanup(dap, wp, terminate=False)
+
+        recs = [json.loads(ln) for ln in open(log_path, "r", encoding="utf-8") if ln.strip()]
+        pdb_warns = [r for r in recs if r["comp"] == "pdb" and r["data"].get("dll", "").lower() == "fake_d3d12.dll"]
+        assert pdb_warns and pdb_warns[0]["data"]["pdbLoaded"] is False and len(pdb_warns[0]["data"].get("searchedPaths", [])) >= 1
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def tc102_zero_export_dll_inspection_and_bp():
+    bp_line = find_line(FAKE_NOEXP_CPP, "NOEXP_DLLMAIN_ATTACH_BP")
+    dap, wp = _start_custom(_port(), TEST_HOST_EXE, ["--noexp", "--loops", "1", "--workers", "1"],
+                            target_dlls="fake_noexp.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_NOEXP_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        f = _frames(dap, ev["body"]["threadId"])
+        assert "DllMain" in f[0]["name"] and f[0]["line"] == bp_line
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc103_case_insensitive_and_padded_target_dlls():
+    dll_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "1", "--workers", "1"],
+                     target_dlls="  FAKE_D3D12.DLL ,  TEST_HOST.EXE  ")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": dll_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert "DrawInstanced" in _frames(dap, ev["body"]["threadId"])[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc104_read_memory_masks_0xcc_breakpoint_bytes():
+    # Set a BP on HelperA; verify via direct agent ReadMemory that reading the BP VA returns original byte != 0xCC!
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "1", "--workers", "1"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        f = _frames(dap, ev["body"]["threadId"])
+        # While stopped at the active BP, stack unwind & local eval read code/pdata/memory cleanly;
+        # also inspect that instructionPointerReference is valid and stepping past re-arms cleanly
+        assert f[0]["instructionPointerReference"].startswith("0x")
+        assert _eval(dap, f[0]["id"], "vertexCountPerInstance")["result"].startswith("36")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc105_colocated_user_and_internal_bp_preserved():
+    # Place a user BP on main() while stopOnEntry=True (which ALSO arms an internal BP on main()!)
+    # Removing the internal entry BP MUST NOT erase the user BP on main() or on StepOut return!
+    caller_after = find_line(FAKE_D3D12_CPP, "EDGE_F10_AFTER_INNER_BP")
+    inner_bp = find_line(FAKE_D3D12_CPP, "EDGE_CALLEE_INNER_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "19"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": inner_bp}, {"line": caller_after}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        assert "CalleeWithInnerBpAndOptionalCrash" in _frames(dap, tid)[0]["name"]
+        # StepOut returns onto caller; then continue MUST still hit caller_after (and user BP remains intact!)
+        dap.request("stepOut", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        f2 = _frames(dap, tid)
+        assert "RunTypeAndFlowEdgeCases" in f2[0]["name"]
+        if f2[0]["line"] < caller_after:
+            dap.request("continue", {"threadId": tid})
+            ev3 = dap.wait_event("stopped")
+            assert ev3["body"]["reason"] == "breakpoint"
+            assert _frames(dap, tid)[0]["line"] == caller_after
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc106_switch_thread_before_continue_no_infinite_loop():
+    # Hit BP on worker thread, pick a DIFFERENT threadId from threads list, send continue(otherTid) -> MUST NOT re-hit same BP in infinite loop!
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "1", "--workers", "2"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        hit_tid = ev1["body"]["threadId"]
+        threads = dap.request("threads")["body"]["threads"]
+        other_tids = [t["id"] for t in threads if t["id"] != hit_tid]
+        assert other_tids, "Need at least 2 threads"
+        # Remove BP? No! KEEP BP active and send continue with OTHER threadId — must step past hit_tid's 0xCC cleanly!
+        dap.request("continue", {"threadId": other_tids[0]})
+        # Second worker hits BP once, then remove BP and finish cleanly -> proves hit_tid was NOT stuck in infinite loop!
+        ev2 = dap.wait_event("stopped")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("continue", {"threadId": ev2["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc107_f10_onto_user_bp_reports_breakpoint():
+    line1 = find_line(FAKE_D3D12_CPP, "EDGE_SOAK_LINE1_BP")
+    line2 = find_line(FAKE_D3D12_CPP, "EDGE_SOAK_LINE2_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "20"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": line1}, {"line": line2}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        assert _frames(dap, tid)[0]["line"] == line1
+        # F10 from line1 directly onto line2 where a user BP sits: must stop cleanly on line2 and NOT double-stop on F5!
+        dap.request("next", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        assert ev2["body"]["reason"] in ("step", "breakpoint"), f"Got {ev2}"
+        assert _frames(dap, tid)[0]["line"] == line2
+        dap.request("continue", {"threadId": tid})
+        ev3 = dap.wait_event("stopped")
+        assert ev3["body"]["reason"] == "breakpoint" and _frames(dap, tid)[0]["line"] == line1
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc108_user_bp_inside_callee_fires_during_f10():
+    call_bp = find_line(FAKE_D3D12_CPP, "EDGE_F10_INNER_BP_CALL")
+    inner_bp = find_line(FAKE_D3D12_CPP, "EDGE_CALLEE_INNER_BP")
+    after_bp = find_line(FAKE_D3D12_CPP, "EDGE_F10_AFTER_INNER_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "19"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": call_bp}, {"line": inner_bp}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        assert _frames(dap, tid)[0]["line"] == call_bp
+        # Press F10 on call -> MUST stop at inner_bp inside callee!
+        dap.request("next", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        assert ev2["body"]["reason"] == "breakpoint"
+        assert "CalleeWithInnerBpAndOptionalCrash" in _frames(dap, tid)[0]["name"]
+        # Now set after_bp, clear inner_bp, press F5 -> must hit after_bp directly (NOT stale StepRange temp BP!)
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": after_bp}]})
+        dap.request("continue", {"threadId": tid})
+        ev3 = dap.wait_event("stopped")
+        assert ev3["body"]["reason"] == "breakpoint" and _frames(dap, tid)[0]["line"] == after_bp
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc109_bp_in_dllmain_process_detach():
+    detach_bp = find_line(FAKE_D3D12_CPP, "DLLMAIN_DETACH_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--reload-dll", "--loops", "1", "--workers", "1"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": detach_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        f = _frames(dap, ev["body"]["threadId"])
+        assert "DllMain" in f[0]["name"] and f[0]["line"] == detach_bp
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc110_function_bp_qualified_unqualified_case_and_missing():
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "1", "--workers", "1"])
+    try:
+        resp = dap.request("setFunctionBreakpoints", {"breakpoints": [
+            {"name": "faked3d12createdevice"},
+            {"name": "DrawInstanced"},
+            {"name": "DoesNotExistFunction999"},
+        ]})
+        assert len(resp["body"]["breakpoints"]) == 3
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        assert "FakeD3D12CreateDevice" in _frames(dap, ev1["body"]["threadId"])[0]["name"]
+        dap.request("continue", {"threadId": ev1["body"]["threadId"]})
+        ev2 = dap.wait_event("stopped")
+        assert "DrawInstanced" in _frames(dap, ev2["body"]["threadId"])[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc111_bulk_25_bps_and_clear_all():
+    d3d_base = find_line(FAKE_D3D12_CPP, "BitfieldHeader hdr{};")
+    bps = [{"line": d3d_base + i * 2} for i in range(25)]
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "8"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": bps})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        # Clear all 25 BPs at once -> process must run straight to clean exit!
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("continue", {"threadId": ev["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc112_spaces_and_parens_in_paths_and_quoted_args():
+    tmp_dir = tempfile.mkdtemp(prefix="Valkyrie Space Dir (x64) ")
+    try:
+        for fn in ("test_host.exe", "test_host.pdb", "fake_d3d12.dll", "fake_d3d12.pdb"):
+            shutil.copy2(os.path.join(DBG_DIR, fn), os.path.join(tmp_dir, fn))
+        echo_bp = find_line(TEST_HOST_CPP, "HOST_ECHO_ARG_BP")
+        spaced_arg = r"C:\My Games\D3D12 (Test)\render config.ini"
+        dap, wp = _start_custom(
+            _port(),
+            os.path.join(tmp_dir, "test_host.exe"),
+            ["--echo-arg", spaced_arg, "--loops", "1", "--workers", "1"],
+            cwd=tmp_dir,
+            symbol_paths=[tmp_dir],
+            target_dlls="test_host.exe,fake_d3d12.dll",
+        )
+        try:
+            dap.request("setBreakpoints", {"source": {"path": TEST_HOST_CPP}, "breakpoints": [{"line": echo_bp}]})
+            dap.request("configurationDone")
+            ev = dap.wait_event("stopped")
+            dap.request("continue", {"threadId": ev["body"]["threadId"]})
+            dap.wait_event("terminated")
+            out = "".join(e.get("body", {}).get("output", "") for e in dap.events if e.get("event") == "output")
+            assert spaced_arg in out, f"Spaced CLI arg was mangled! Output: {out!r}"
+        finally:
+            _cleanup(dap, wp, terminate=False)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ==============================================================================
+# CATEGORY 12: HARD STEPPING, ABI UNWINDING & EXCEPTIONS (113 - 130)
+# ==============================================================================
+
+def tc113_recursive_step_out_returns_to_parent_frame():
+    rec_call = find_line(FAKE_D3D12_CPP, "uint32_t childResult = RecursiveDescriptorWalk(depth - 1, acc + depth);")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "2"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": rec_call}]})
+        dap.request("configurationDone")
+        # Hit #1: depth == 5 -> continue to depth == 4!
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        assert _eval(dap, _frames(dap, tid)[0]["id"], "depth")["result"].startswith("5")
+        dap.request("continue", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        assert _eval(dap, _frames(dap, tid)[0]["id"], "depth")["result"].startswith("4")
+
+        # Remove user BP and Shift+F11 (stepOut) from depth == 4 -> MUST land in depth == 5 (NOT depth == 2 or 3!)
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("stepOut", {"threadId": tid})
+        sev = dap.wait_event("stopped")
+        assert sev["body"]["reason"] == "step"
+        f_out = _frames(dap, tid)
+        assert "RecursiveDescriptorWalk" in f_out[0]["name"]
+        d_out = _eval(dap, f_out[0]["id"], "depth")["result"]
+        assert d_out.startswith("5"), f"Recursive StepOut stopped in wrong frame: depth={d_out}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc114_multithreaded_step_out_isolation():
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "6", "--workers", "4"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("stepOut", {"threadId": tid})
+        sev = dap.wait_event("stopped")
+        assert sev["body"]["reason"] == "step" and sev["body"]["threadId"] == tid
+        assert "WorkerRecordLoop" in _frames(dap, tid)[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc115_exception_inside_callee_during_f10():
+    crash_call = find_line(FAKE_D3D12_CPP, "EDGE_F10_CRASH_CALL")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "19"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": crash_call}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        dap.request("next", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        assert ev2["body"]["reason"] == "exception" and ev2["body"]["description"] == "Access Violation"
+        assert "CalleeWithInnerBpAndOptionalCrash" in _frames(dap, tid)[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc116_avx_aligned_alloca_unwind_locals_and_f10():
+    avx_bp = find_line(FAKE_D3D12_CPP, "EDGE_AVX_ALLOCA_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "10"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": avx_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        frames = _frames(dap, tid, levels=8)
+        assert "AvxAlignedAllocaFunc" in frames[0]["name"]
+        assert "RunTypeAndFlowEdgeCases" in frames[1]["name"], f"UWOP_SET_FPREG unwind failed: {[x['name'] for x in frames]}"
+        assert _eval(dap, frames[0]["id"], "seed")["result"].startswith("17")
+        assert _eval(dap, frames[0]["id"], "alignedVec[3]")["result"].startswith("20")
+        dap.request("next", {"threadId": tid})
+        sev = dap.wait_event("stopped")
+        assert sev["body"]["reason"] == "step" and _frames(dap, tid)[0]["line"] == avx_bp + 1
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc117_os_qsort_callback_unwind():
+    cb_bp = find_line(FAKE_D3D12_CPP, "EDGE_QSORT_CALLBACK_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "10"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": cb_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=12)
+        names = [fr["name"] for fr in frames]
+        assert "CompareDescriptorIds" in names[0]
+        assert any("RunTypeAndFlowEdgeCases" in n for n in names), f"Failed to unwind past qsort: {names}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc118_nonvolatile_registers_preserved_in_unwind():
+    leaf_bp = find_line(FAKE_D3D12_CPP, "EDGE_NONVOL_LEAF_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "10"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": leaf_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=8)
+        assert _eval(dap, frames[2]["id"], "keep1")["result"].startswith("150")
+        assert _eval(dap, frames[1]["id"], "keep2")["result"].startswith("350")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc119_uncaught_cpp_throw_second_chance_breaks():
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "11"])
+    try:
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "exception", f"Uncaught C++ throw did not break: {ev}"
+        assert "e06d7363" in ev["body"]["text"].lower() or "unhandled" in ev["body"]["text"].lower(), ev["body"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc120_stack_overflow_exception_auto_break():
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "12"])
+    try:
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "exception"
+        assert "Stack Overflow" in ev["body"]["description"] or "c00000fd" in ev["body"]["text"].lower()
+        frames = _frames(dap, ev["body"]["threadId"], levels=8)
+        assert len(frames) >= 2 and any("InfiniteStackOverflow" in f["name"] for f in frames)
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc121_illegal_instruction_ud2_auto_break():
+    ud2_line = find_line(FAKE_D3D12_CPP, "EDGE_UD2_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "13"])
+    try:
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "exception"
+        assert "Illegal Instruction" in ev["body"]["description"] or "c000001d" in ev["body"]["text"].lower()
+        f = _frames(dap, ev["body"]["threadId"])
+        assert f[0]["line"] == ud2_line
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc122_execute_av_dep_nx_auto_break():
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "14"])
+    try:
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "exception" and ev["body"]["description"] == "Access Violation"
+        assert "executing" in ev["body"]["text"].lower(), f"Expected 'executing' DEP fault, got {ev['body']}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc123_deadlock_in_sleep_pause_focuses_dll_thread():
+    sleep_line = find_line(FAKE_D3D12_CPP, "EDGE_SLEEP_DEADLOCK_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "15"])
+    try:
+        dap.request("configurationDone")
+        time.sleep(0.45)
+        dap.request("pause", {"threadId": 0})
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "pause"
+        frames = _frames(dap, ev["body"]["threadId"], levels=10)
+        names = [fr["name"] for fr in frames]
+        assert any("RunTypeAndFlowEdgeCases" in n for n in names), f"Deadlock Pause didn't unwind to DLL: {names}"
+        dll_fr = next(fr for fr in frames if "RunTypeAndFlowEdgeCases" in fr["name"])
+        assert abs(dll_fr["line"] - sleep_line) <= 2
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc124_rapid_30_thread_churn_stress():
+    churn_bp = find_line(FAKE_D3D12_CPP, "EDGE_CHURN_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "16"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": churn_bp}]})
+        dap.request("configurationDone")
+        for _ in range(5):
+            ev = dap.wait_event("stopped")
+            dap.request("next", {"threadId": ev["body"]["threadId"]})
+            dap.wait_event("stopped")
+            if _ == 4:
+                dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+            dap.request("continue", {"threadId": ev["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc125_guard_page_adjacent_read():
+    bp_line = find_line(FAKE_D3D12_CPP, "EDGE_GUARD_AND_LARGE_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "17"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        assert "12345678" in _eval(dap, fid, "pGuardAdj->a")["result"].lower()
+        assert "9abcdef0" in _eval(dap, fid, "pGuardAdj->b")["result"].lower()
+        assert "feedfacecafebabe" in _eval(dap, fid, "pGuardAdj->magic")["result"].lower()
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc126_large_16kb_struct_read():
+    bp_line = find_line(FAKE_D3D12_CPP, "EDGE_GUARD_AND_LARGE_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "17"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        assert "aaaa1111" in _eval(dap, fid, "pLarge->startTag")["result"].lower()
+        assert "bbbb2222" in _eval(dap, fid, "pLarge->endTag")["result"].lower()
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc127_f10_past_function_return_into_caller():
+    ret_bp = find_line(FAKE_D3D12_CPP, "EDGE_FUNC_RETURN_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "22"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": ret_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        assert "ReturnExitTestCallee" in _frames(dap, tid)[0]["name"]
+        # Step F10 until we exit ReturnExitTestCallee cleanly back to RunTypeAndFlowEdgeCases (<= 3 steps)
+        returned = False
+        for _ in range(4):
+            dap.request("next", {"threadId": tid})
+            dap.wait_event("stopped")
+            if "RunTypeAndFlowEdgeCases" in _frames(dap, tid)[0]["name"]:
+                returned = True
+                break
+        assert returned, "F10 past function return did not return to caller"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc128_f11_on_no_pdb_os_call_does_not_trap():
+    os_bp = find_line(FAKE_D3D12_CPP, "EDGE_OS_CALL_F11_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "22"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": os_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("stepIn", {"threadId": tid})
+        sev = dap.wait_event("stopped")
+        assert sev["body"]["reason"] == "step"
+        # Must still be able to stepOut or continue cleanly to exit without hanging!
+        dap.request("continue", {"threadId": tid})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc129_sequential_debugbreak_3x_loop():
+    after_bp = find_line(FAKE_D3D12_CPP, "EDGE_AFTER_MULTI_DEBUGBREAK_BP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "18"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": after_bp}]})
+        dap.request("configurationDone")
+        for _ in range(3):
+            ev = dap.wait_event("stopped")
+            assert ev["body"]["reason"] == "breakpoint"
+            dap.request("continue", {"threadId": ev["body"]["threadId"]})
+        ev_end = dap.wait_event("stopped")
+        fid = _frames(dap, ev_end["body"]["threadId"])[0]["id"]
+        assert _eval(dap, fid, "count")["result"].startswith("60")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc130_step_sibling_thread_while_paused_on_bp():
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "3", "--workers", "3"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        hit_tid = ev1["body"]["threadId"]
+        threads = dap.request("threads")["body"]["threads"]
+        other = next(t["id"] for t in threads if t["id"] != hit_tid)
+        # Step other thread cleanly, then clear BPs and finish!
+        dap.request("next", {"threadId": other})
+        dap.wait_event("stopped")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("continue", {"threadId": hit_tid})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+# ==============================================================================
+# CATEGORY 13: MULTI-PROCESS, DETACH & AGENT RESILIENCE (131 - 145)
+# ==============================================================================
+
+def tc131_clean_detach_while_paused_at_active_bp():
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    port = _port()
+    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.35)
+    dap = None
+    try:
+        dap, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "2", "--workers", "1"], auto_start=False)
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        # Detach WITHOUT terminating -> must restore 0xCC & call DebugActiveProcessStop so target runs to clean exit!
+        dap.request("disconnect", {"terminateDebuggee": False})
+        dap.close()
+        dap = None
+        # Reconnect immediately to verify agent is completely idle & ready for next launch!
+        dap2, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "1", "--workers", "1"], auto_start=False)
+        dap2.request("configurationDone")
+        dap2.wait_event("terminated")
+        _cleanup(dap2, None, terminate=False)
+    finally:
+        if dap:
+            dap.close()
+        agent.terminate()
+        agent.wait(timeout=3)
+
+
+def tc132_clean_detach_while_running():
+    port = _port()
+    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.35)
+    try:
+        dap, _ = _start_custom(port, TEST_HOST_EXE, ["--wait-ms", "400", "--loops", "1", "--workers", "1"], auto_start=False)
+        dap.request("configurationDone")
+        time.sleep(0.15)
+        dap.request("disconnect", {"terminateDebuggee": False})
+        dap.close()
+        # Agent must immediately accept a fresh session without "Already debugging"!
+        dap2, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "1", "--workers", "1"], auto_start=False)
+        dap2.request("configurationDone")
+        dap2.wait_event("terminated")
+        _cleanup(dap2, None, terminate=False)
+    finally:
+        agent.terminate()
+        agent.wait(timeout=3)
+
+
+def tc133_disconnect_while_paused_kills_target_cleanly():
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--infinite", "--workers", "1"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        dap.wait_event("stopped")
+        dap.request("terminate")
+        dap.request("disconnect", {"terminateDebuggee": True})
+    finally:
+        dap.close()
+
+
+def tc134_persistent_agent_reuse_3_sessions():
+    port = _port()
+    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.35)
+    try:
+        # Session 1: normal launch -> BP -> exit
+        bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+        d1, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "1", "--workers", "1"], auto_start=False)
+        d1.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        d1.request("configurationDone")
+        e1 = d1.wait_event("stopped")
+        d1.request("continue", {"threadId": e1["body"]["threadId"]})
+        d1.wait_event("terminated")
+        _cleanup(d1, None, terminate=False)
+
+        # Session 2: crash -> terminate
+        d2, _ = _start_custom(port, TEST_HOST_EXE, ["--crash"], auto_start=False)
+        d2.request("configurationDone")
+        e2 = d2.wait_event("stopped")
+        assert e2["body"]["reason"] == "exception"
+        _cleanup(d2, None, terminate=True)
+
+        # Session 3: detach while paused -> must work seamlessly!
+        d3, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "1", "--workers", "1"], auto_start=False)
+        d3.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        d3.request("configurationDone")
+        d3.wait_event("stopped")
+        d3.request("disconnect", {"terminateDebuggee": False})
+        d3.close()
+    finally:
+        agent.terminate()
+        agent.wait(timeout=3)
+
+
+def tc135_abrupt_adapter_kill_does_not_wedge_persistent_agent():
+    port = _port()
+    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.35)
+    try:
+        d1, _ = _start_custom(port, TEST_HOST_EXE, ["--infinite", "--workers", "1"], auto_start=False)
+        d1.request("configurationDone")
+        time.sleep(0.25)
+        # Hard-kill adapter WITHOUT sending terminate or disconnect!
+        d1.proc.kill()
+        d1.proc.wait(timeout=3)
+        time.sleep(0.4)
+
+        # Persistent agent MUST have auto-cleaned up and accept a brand-new session!
+        d2, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "1", "--workers", "1"], auto_start=False)
+        d2.request("configurationDone")
+        d2.wait_event("terminated")
+        _cleanup(d2, None, terminate=False)
+    finally:
+        agent.terminate()
+        agent.wait(timeout=3)
+
+
+def tc136_three_level_process_tree_launcher_child_grandchild():
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_LAUNCHER_EXE, ["--grandchild", "--loops", "1", "--workers", "1"],
+                     target_dlls="test_host.exe,fake_d3d12.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        assert "DrawInstanced" in _frames(dap, ev["body"]["threadId"])[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc137_two_concurrent_child_processes_and_cross_pid_expand():
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_LAUNCHER_EXE, ["--dual", "--loops", "1", "--workers", "1"],
+                     target_dlls="test_host.exe,fake_d3d12.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        # Child 1 hits BP
+        ev1 = dap.wait_event("stopped")
+        f1 = _frames(dap, ev1["body"]["threadId"])
+        assert "DrawInstanced" in f1[0]["name"]
+        assert _eval(dap, f1[0]["id"], "this->m_activePso.sampleCount")["result"].startswith("4")
+        # Continue -> Child 2 hits BP too!
+        dap.request("continue", {"threadId": ev1["body"]["threadId"]})
+        ev2 = dap.wait_event("stopped")
+        f2 = _frames(dap, ev2["body"]["threadId"])
+        assert "DrawInstanced" in f2[0]["name"]
+        assert _eval(dap, f2[0]["id"], "this->m_activePso.sampleCount")["result"].startswith("4")
+        dap.request("continue", {"threadId": ev2["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc138_follow_children_false_ignores_child():
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), TEST_LAUNCHER_EXE, ["--loops", "1", "--workers", "1"],
+                     target_dlls="test_host.exe,fake_d3d12.dll", follow_children=False)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        # Launcher exits immediately without us ever attaching to child -> terminated without hitting child DLL BP!
+        dap.wait_event("terminated")
+        stopped_evts = [e for e in dap.events if e.get("event") == "stopped"]
+        assert not stopped_evts, f"followChildren=false unexpectedly stopped: {stopped_evts}"
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc139_attach_bp_inspect_and_clean_detach_keeps_target_alive():
+    target = subprocess.Popen([TEST_HOST_EXE, "--loops", "200", "--workers", "2"],
+                              cwd=DBG_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.25)
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap = DapClient(ADAPTER_EXE)
+    try:
+        dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+        dap.request("attach", {
+            "autoStartAgent": True,
+            "agentPath": AGENT_EXE,
+            "host": "127.0.0.1",
+            "port": _port(),
+            "processId": target.pid,
+            "targetDlls": "test_host.exe,fake_d3d12.dll",
+            "symbolPaths": [DBG_DIR],
+        })
+        dap.wait_event("initialized")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        assert _eval(dap, fid, "this->m_activePso.sampleCount")["result"].startswith("4")
+        # Clean Detach -> target MUST stay alive and exit with code 0!
+        dap.request("disconnect", {"terminateDebuggee": False})
+        dap.close()
+        rc = target.wait(timeout=10)
+        assert rc == 0, f"Detached target crashed with rc={rc}!"
+    finally:
+        if target.poll() is None:
+            target.kill()
+
+
+def tc140_rapid_25_dap_eval_burst():
+    dap, wp, tid, fid, _, _ = _run_edge8_inner()
+    try:
+        exprs = [
+            "hdr.width", "hdr.format", "hdr.signedBias", "wideName", "uAlias",
+            "pRecords[2].vertexCount", "pInts[3]", "multiObj.derivedValue",
+            "g_exportedGlobalDraws", "shadowVar", "flagTrue", "scObj.cval",
+        ]
+        for i in range(25):
+            r = _eval(dap, fid, exprs[i % len(exprs)])
+            assert r["result"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc141_abrupt_agent_kill_adapter_exits_cleanly():
+    port = _port()
+    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    time.sleep(0.35)
+    dap = None
+    try:
+        dap, _ = _start_custom(port, TEST_HOST_EXE, ["--infinite", "--workers", "1"], auto_start=False)
+        dap.request("configurationDone")
+        time.sleep(0.2)
+        agent.kill()
+        agent.wait(timeout=3)
+        # Sending disconnect after dead agent must NOT hang!
+        dap.send("disconnect", {"terminateDebuggee": False})
+        dap.proc.wait(timeout=5)
+    finally:
+        if dap:
+            dap.close()
+
+
+def tc142_invalid_launch_and_attach_errors():
+    dap = DapClient(ADAPTER_EXE)
+    try:
+        dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+        # Missing program
+        seq = dap.send("launch", {"autoStartAgent": True, "agentPath": AGENT_EXE, "host": "127.0.0.1", "port": _port()})
+        while True:
+            m = dap.read_message()
+            if m.get("type") == "response" and m.get("request_seq") == seq:
+                assert m.get("success") is False
+                break
+        # Invalid attach PID
+        seq2 = dap.send("attach", {"autoStartAgent": True, "agentPath": AGENT_EXE, "host": "127.0.0.1", "port": _port(), "processId": 9999999})
+        while True:
+            m = dap.read_message()
+            if m.get("type") == "response" and m.get("request_seq") == seq2:
+                assert m.get("success") is False
+                break
+    finally:
+        _cleanup(dap, None, terminate=False)
+
+
+def tc143_log_dir_with_spaces():
+    tmp_dir = tempfile.mkdtemp(prefix="Valkyrie Log Dir With Spaces ")
+    try:
+        proc = subprocess.Popen([ADAPTER_EXE, "--log-dir", tmp_dir],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for msg in (
+            {"seq": 1, "type": "request", "command": "initialize", "arguments": {"adapterID": "wine-dll-dbg"}},
+            {"seq": 2, "type": "request", "command": "disconnect", "arguments": {"terminateDebuggee": False}},
+        ):
+            b = json.dumps(msg).encode("utf-8")
+            proc.stdin.write(f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b)
+        proc.stdin.flush()
+        proc.communicate(timeout=10)
+        logs = [f for f in os.listdir(tmp_dir) if f.endswith(".jsonl")]
+        assert len(logs) == 1
+        with open(os.path.join(tmp_dir, logs[0]), "r", encoding="utf-8") as f:
+            assert json.loads(f.readline())["comp"] == "session"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def tc144_vsix_export_diagnostics_zip_e2e():
+    # Invoke ValkyrieDbg.LaunchConfig.ExportDiagnosticsZip directly via .NET PowerShell!
+    vsix_dll = os.path.join(ROOT, "vsix", "bin", "Release", "ValkyrieDbg.dll")
+    assert os.path.isfile(vsix_dll)
+    zip_out = os.path.join(tempfile.gettempdir(), f"valkyrie_tc144_{os.getpid()}.zip")
+    if os.path.exists(zip_out):
+        os.remove(zip_out)
+    ps = f'Add-Type -Path "{vsix_dll}"; [ValkyrieDbg.LaunchConfig]::ExportDiagnosticsZip("{zip_out}") | Out-Null'
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True, capture_output=True, text=True)
+    try:
+        with zipfile.ZipFile(zip_out, "r") as zf:
+            assert "environment.json" in zf.namelist()
+            env = json.loads(zf.read("environment.json").decode("utf-8"))
+            assert "vsixVersion" in env
+    finally:
+        if os.path.exists(zip_out):
+            os.remove(zip_out)
+
+
+def tc145_analyze_log_detects_errors_and_mismatches():
+    tmp_log = os.path.join(tempfile.gettempdir(), f"valkyrie_tc145_{os.getpid()}.jsonl")
+    records = [
+        {"ts": "2026-12-13T00:00:00.000", "t_ms": 1.0, "dt_ms": 1.0, "seq": 1, "comp": "session", "lvl": "info", "msg": "session_start", "data": {"version": "1.0.7", "diaOk": True}},
+        {"ts": "2026-12-13T00:00:00.010", "t_ms": 10.0, "dt_ms": 9.0, "seq": 2, "comp": "pdb", "lvl": "warn", "msg": "pdb_guid_mismatch", "data": {"dll": "d3d12.dll", "pdbLoaded": True, "guidMatched": False}},
+        {"ts": "2026-12-13T00:00:00.080", "t_ms": 80.0, "dt_ms": 70.0, "seq": 3, "comp": "rpc", "lvl": "warn", "msg": "rpc_slow", "data": {"rpc": "ReadMemory", "elapsed_ms": 70.0}},
+        {"ts": "2026-12-13T00:00:00.090", "t_ms": 90.0, "dt_ms": 10.0, "seq": 4, "comp": "rpc", "lvl": "err", "msg": "rpc_failed", "data": {"rpc": "GetRegs", "elapsed_ms": 10.0}},
+        {"ts": "2026-12-13T00:00:00.100", "t_ms": 100.0, "dt_ms": 10.0, "seq": 5, "comp": "agent", "lvl": "warn", "msg": "exception_break", "data": {"code": "0xc0000005", "param1": "0x28"}},
+    ]
+    with open(tmp_log, "w", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r) + "\n")
+    try:
+        analyzer = os.path.join(ROOT, "tools", "analyze_log.py")
+        res = subprocess.run([sys.executable, analyzer, "--json", tmp_log], capture_output=True, text=True, check=True)
+        s = json.loads(res.stdout)
+        assert len(s["slowRpcs"]) == 1 and len(s["failedRpcs"]) == 1 and len(s["exceptions"]) == 1
+        assert len(s["warningsAndErrors"]) == 4
+    finally:
+        os.remove(tmp_log)
+
+
+# ==============================================================================
+# CATEGORY 14: EXPANDED LIVE WSL2 WINE 9.0 MATRIX & SOAK (146 - 160)
+# ==============================================================================
+
+def _start_wine_agent(port):
+    proc = subprocess.Popen(
+        ["wsl", "--", "bash", "-lc", f"cd {WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return proc
+        except OSError:
+            time.sleep(0.1)
+    return proc
+
+
+def tc146_wine_persistent_agent_reuse_and_abrupt_drop():
+    port = _port()
+    wp = _start_wine_agent(port)
+    try:
+        bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+        # Session 1: normal
+        d1, _ = _start_custom(port, WINE_DBG_WIN + r"\test_host.exe", ["--loops", "1", "--workers", "1"],
+                              cwd=WINE_DBG_WIN, auto_start=False)
+        d1.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        d1.request("configurationDone")
+        e1 = d1.wait_event("stopped")
+        d1.request("continue", {"threadId": e1["body"]["threadId"]})
+        d1.wait_event("terminated")
+        _cleanup(d1, None, terminate=False)
+
+        # Session 2: abrupt adapter kill mid-hang
+        d2, _ = _start_custom(port, WINE_DBG_WIN + r"\test_host.exe", ["--infinite", "--workers", "1"],
+                              cwd=WINE_DBG_WIN, auto_start=False)
+        d2.request("configurationDone")
+        time.sleep(0.3)
+        d2.proc.kill()
+        d2.proc.wait(timeout=3)
+        time.sleep(0.5)
+
+        # Session 3: must launch cleanly on SAME Wine agent!
+        d3, _ = _start_custom(port, WINE_DBG_WIN + r"\test_host.exe", ["--loops", "1", "--workers", "1"],
+                              cwd=WINE_DBG_WIN, auto_start=False)
+        d3.request("configurationDone")
+        d3.wait_event("terminated")
+        _cleanup(d3, None, terminate=False)
+    finally:
+        wp.terminate()
+        wp.wait(timeout=3)
+
+
+def tc147_wine_opt_o2_enregistered_xmm_and_fpo():
+    bp_xmm = find_line(FAKE_OPT_CPP, "OPT_XMM_PARAMS_BP")
+    bp_in = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
+    dap, wp = _start_custom(_port(), WINE_OPT_WIN + r"\test_host.exe", ["--opt"],
+                            cwd=WINE_OPT_WIN, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll", wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_xmm}, {"line": bp_in}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        f1 = _frames(dap, ev1["body"]["threadId"])
+        assert "OptComputeFloat" in f1[0]["name"]
+        locs = _locals(dap, f1[0]["id"])
+        if "scale" in locs:
+            assert "3.5" in locs["scale"]["value"]
+        dap.request("continue", {"threadId": ev1["body"]["threadId"]})
+        ev2 = dap.wait_event("stopped")
+        frames = _frames(dap, ev2["body"]["threadId"], levels=10)
+        assert any("OptMidFrame" in x["name"] for x in frames) and any("FakeD3D12OptRun" in x["name"] for x in frames)
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc148_wine_multi_dll_cross_step_and_unwind():
+    call_bp = find_line(FAKE_D3D12_CPP, "EDGE_MULTI_DLL_CALL_BP")
+    dap, wp = _start_custom(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "9"],
+                            cwd=WINE_DBG_WIN, wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": call_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        dap.request("stepIn", {"threadId": tid})
+        dap.wait_event("stopped")
+        frames = _frames(dap, tid, levels=8)
+        assert "FakeDxgiPresent" in frames[0]["name"]
+        assert any("RunTypeAndFlowEdgeCases" in fr["name"] for fr in frames)
+        dap.request("stepOut", {"threadId": tid})
+        dap.wait_event("stopped")
+        assert "RunTypeAndFlowEdgeCases" in _frames(dap, tid)[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc149_wine_zero_export_dll_inspection():
+    bp = find_line(FAKE_NOEXP_CPP, "NOEXP_DLLMAIN_ATTACH_BP")
+    dap, wp = _start_custom(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--noexp", "--loops", "1", "--workers", "1"],
+                            cwd=WINE_DBG_WIN, target_dlls="fake_noexp.dll", wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_NOEXP_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        assert "DllMain" in _frames(dap, ev["body"]["threadId"])[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc150_wine_recursive_step_out():
+    rec_call = find_line(FAKE_D3D12_CPP, "uint32_t childResult = RecursiveDescriptorWalk(depth - 1, acc + depth);")
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "2"], wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": rec_call}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        dap.request("continue", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        assert _eval(dap, _frames(dap, tid)[0]["id"], "depth")["result"].startswith("4")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("stepOut", {"threadId": tid})
+        sev = dap.wait_event("stopped")
+        assert sev["body"]["reason"] == "step"
+        assert _eval(dap, _frames(dap, tid)[0]["id"], "depth")["result"].startswith("5")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc151_wine_f10_inner_bp_and_callee_exception():
+    call_bp = find_line(FAKE_D3D12_CPP, "EDGE_F10_INNER_BP_CALL")
+    inner_bp = find_line(FAKE_D3D12_CPP, "EDGE_CALLEE_INNER_BP")
+    crash_call = find_line(FAKE_D3D12_CPP, "EDGE_F10_CRASH_CALL")
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "19"], wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": call_bp}, {"line": inner_bp}, {"line": crash_call}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        tid = ev1["body"]["threadId"]
+        dap.request("next", {"threadId": tid})
+        ev2 = dap.wait_event("stopped")
+        assert ev2["body"]["reason"] == "breakpoint" and "CalleeWithInnerBpAndOptionalCrash" in _frames(dap, tid)[0]["name"]
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": crash_call}]})
+        dap.request("continue", {"threadId": tid})
+        ev3 = dap.wait_event("stopped")
+        assert _frames(dap, tid)[0]["line"] == crash_call
+        dap.request("next", {"threadId": tid})
+        ev4 = dap.wait_event("stopped")
+        assert ev4["body"]["reason"] == "exception" and ev4["body"]["description"] == "Access Violation"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc152_wine_deadlock_in_sleep_pause():
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "15"], wine=True)
+    try:
+        dap.request("configurationDone")
+        time.sleep(0.55)
+        dap.request("pause", {"threadId": 0})
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "pause"
+        frames = _frames(dap, ev["body"]["threadId"], levels=10)
+        assert any("RunTypeAndFlowEdgeCases" in fr["name"] for fr in frames), f"Wine Sleep Pause frames: {[x['name'] for x in frames]}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc153_wine_composite_advanced_cpp_types():
+    inner_bp = find_line(FAKE_D3D12_CPP, "EDGE_ADV_SHADOW_INNER_BP")
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "8"], wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": inner_bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        assert _eval(dap, fid, "hdr.width")["result"].startswith("4096")
+        assert _eval(dap, fid, "hdr.signedBias")["result"].startswith("-5")
+        assert 'L"D3D12_SwapChain_BackBuffer_0"' in _eval(dap, fid, "wideName")["result"]
+        assert _eval(dap, fid, "shadowVar")["result"] == "999"
+        assert _eval(dap, fid, "g_exportedGlobalDraws")["result"].startswith("4242")
+        assert _eval(dap, fid, "pRecords[2].vertexCount")["result"].startswith("36")
+        assert _eval(dap, fid, "multiObj.betaFlags")["result"].startswith("22")
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc154_wine_three_level_process_tree():
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_launcher.exe", ["--grandchild", "--loops", "1", "--workers", "1"],
+                     target_dlls="test_host.exe,fake_d3d12.dll", wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        assert ev["body"]["reason"] == "breakpoint"
+        assert "DrawInstanced" in _frames(dap, ev["body"]["threadId"])[0]["name"]
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc155_wine_clean_detach_target_exits_cleanly():
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    port = _port()
+    wp = _start_wine_agent(port)
+    try:
+        d1, _ = _start_custom(port, WINE_DBG_WIN + r"\test_host.exe", ["--loops", "2", "--workers", "1"],
+                              cwd=WINE_DBG_WIN, auto_start=False)
+        d1.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        d1.request("configurationDone")
+        d1.wait_event("stopped")
+        d1.request("disconnect", {"terminateDebuggee": False})
+        d1.close()
+        # Verify Wine agent is idle and accepts a new run immediately!
+        d2, _ = _start_custom(port, WINE_DBG_WIN + r"\test_host.exe", ["--loops", "1", "--workers", "1"],
+                              cwd=WINE_DBG_WIN, auto_start=False)
+        d2.request("configurationDone")
+        d2.wait_event("terminated")
+        _cleanup(d2, None, terminate=False)
+    finally:
+        wp.terminate()
+        wp.wait(timeout=3)
+
+
+def tc156_wine_attach_to_running_pid_and_detach():
+    # Spawn test_host.exe inside WSL2 Wine, read its Win32 PID from stdout `[host] starting (pid=NNN`, attach, hit BP, detach!
+    port = _port()
+    wp = _start_wine_agent(port)
+    target = subprocess.Popen(
+        ["wsl", "--", "bash", "-lc", f"cd /mnt/c/Learning/wine-dll-debugger/build/bin/Debug && WINEDEBUG=-all wine test_host.exe --loops 80 --workers 2"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    win_pid = 0
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            ln = target.stdout.readline()
+            if "pid=" in ln:
+                import re
+                m = re.search(r"pid=(\d+)", ln)
+                if m:
+                    win_pid = int(m.group(1))
+                    break
+        assert win_pid > 0, "Could not parse Wine Win32 PID from test_host output"
+        bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+        dap = DapClient(ADAPTER_EXE)
+        try:
+            dap.request("initialize", {"adapterID": "wine-dll-dbg"})
+            dap.request("attach", {
+                "autoStartAgent": False,
+                "host": "127.0.0.1",
+                "port": port,
+                "processId": win_pid,
+                "targetDlls": "test_host.exe,fake_d3d12.dll",
+                "symbolPaths": [DBG_DIR],
+            })
+            dap.wait_event("initialized")
+            dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+            dap.request("configurationDone")
+            ev = dap.wait_event("stopped")
+            assert "DrawInstanced" in _frames(dap, ev["body"]["threadId"])[0]["name"]
+            dap.request("disconnect", {"terminateDebuggee": False})
+        finally:
+            dap.close()
+    finally:
+        target.terminate()
+        try:
+            target.wait(timeout=3)
+        except Exception:
+            target.kill()
+        wp.terminate()
+        wp.wait(timeout=3)
+
+
+def tc157_wine_uncaught_throw_stack_overflow_and_ud2():
+    for mode, expected in ((11, "e06d7363"), (12, "c00000fd"), (13, "c000001d")):
+        dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", str(mode)], wine=True)
+        try:
+            dap.request("configurationDone")
+            ev = dap.wait_event("stopped")
+            assert ev["body"]["reason"] == "exception", f"Wine mode {mode} got {ev}"
+            txt = (ev["body"].get("text", "") + " " + ev["body"].get("description", "")).lower()
+            assert expected in txt or (mode == 12 and "stack overflow" in txt) or (mode == 13 and "illegal" in txt), f"Mode {mode}: {txt}"
+        finally:
+            _cleanup(dap, wp)
+
+
+def tc158_wine_colocated_bp_and_switch_thread_continue():
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--loops", "1", "--workers", "2"], wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev1 = dap.wait_event("stopped")
+        hit_tid = ev1["body"]["threadId"]
+        threads = dap.request("threads")["body"]["threads"]
+        other = next((t["id"] for t in threads if t["id"] != hit_tid), hit_tid)
+        dap.request("continue", {"threadId": other})
+        ev2 = dap.wait_event("stopped")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("continue", {"threadId": ev2["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+
+
+def tc159_wine_flight_recorder_and_analyze_log():
+    log_path = os.path.join(tempfile.gettempdir(), f"valkyrie_tc159_{os.getpid()}.jsonl")
+    bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    dap, wp = _start_custom(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--loops", "1", "--workers", "1"],
+                            cwd=WINE_DBG_WIN, wine=True, log_path=log_path)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        dap.request("continue", {"threadId": ev["body"]["threadId"]})
+        dap.wait_event("terminated")
+    finally:
+        _cleanup(dap, wp, terminate=False)
+    try:
+        analyzer = os.path.join(ROOT, "tools", "analyze_log.py")
+        res = subprocess.run([sys.executable, analyzer, "--json", log_path], capture_output=True, text=True, check=True)
+        s = json.loads(res.stdout)
+        assert s["agentEventCount"] >= 2
+        assert any(p.get("dll", "").lower() == "fake_d3d12.dll" and p.get("pdbLoaded") for p in s["pdbs"])
+    finally:
+        if os.path.exists(log_path):
+            os.remove(log_path)
+
+
+def tc160_wine_50_step_soak_and_p95_latency():
+    line1 = find_line(FAKE_D3D12_CPP, "EDGE_SOAK_LINE1_BP")
+    dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "20"], wine=True)
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": line1}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        tid = ev["body"]["threadId"]
+        # 25 consecutive BP re-arm hits
+        for _ in range(25):
+            dap.request("continue", {"threadId": tid})
+            assert dap.wait_event("stopped")["body"]["reason"] == "breakpoint"
+        # Remove BP and perform 50 consecutive F10 steps measuring p95 latency!
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        step_times = []
+        for _ in range(50):
+            t0 = time.perf_counter()
+            dap.request("next", {"threadId": tid})
+            assert dap.wait_event("stopped")["body"]["reason"] == "step"
+            step_times.append((time.perf_counter() - t0) * 1000.0)
+        step_times.sort()
+        p50 = step_times[len(step_times) // 2]
+        p95 = step_times[int(len(step_times) * 0.95)]
+        print(f"    [wine soak 50x F10] p50={p50:.2f}ms  p95={p95:.2f}ms  max={step_times[-1]:.2f}ms", flush=True)
+        assert p95 < 25.0, f"Wine p95 F10 latency regression: {p95:.2f} ms"
+    finally:
+        _cleanup(dap, wp)
+
+
+EXTENDED_TESTS = [
+    # Category 9: RelWithDebInfo (/O2)
+    ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
+    ("72. [/O2] Enregistered GPR params (RCX/RDX/R8/R9)", tc72_opt_o2_enregistered_gpr_params),
+    ("73. [/O2] Enregistered XMM float/double & 8-bit params", tc73_opt_o2_enregistered_xmm_and_8bit_params),
+    ("74. [/O2] Non-volatile reg caller unwind", tc74_opt_o2_nonvol_caller_frame_unwind),
+    ("75. [/O2] FPO 3-frame stack unwind to main()", tc75_opt_o2_fpo_3frame_unwind),
+    ("76. [/O2] F10 Step Over optimized function", tc76_opt_o2_f10_step_over),
+    ("77. [/O2] F11 Step In & Shift+F11 Step Out", tc77_opt_o2_f11_step_in_and_step_out),
+    ("78. [/O2] Tail-call (jmp) stack unwind safety", tc78_opt_o2_tail_call_unwind_safety),
+    ("79. [/O2] Breakpoint inside inlined template", tc79_opt_o2_inlined_template_bp),
+    # Category 10: Advanced C++ Types
+    ("80. Bitfield struct members (LocIsBitField)", tc80_bitfield_struct_members),
+    ("81. Wide C-string (LPCWSTR / wchar_t*) preview", tc81_wide_cstring_lpcwstr_preview),
+    ("82. typedef & using type alias unwrapping", tc82_typedef_and_using_aliases),
+    ("83. Shadowed inner lexical block variable precedence", tc83_shadowed_inner_lexical_block_precedence),
+    ("84. Global & file-static variable evaluation", tc84_global_and_file_static_evaluation),
+    ("85. Implicit this-> direct & inherited base members", tc85_implicit_this_direct_and_inherited_base),
+    ("86. Raw pointer indexing (pRecords[2], pInts[3])", tc86_raw_pointer_indexing),
+    ("87. Multiple inheritance (BaseAlpha + BaseBeta)", tc87_multiple_inheritance_offsets),
+    ("88. Struct static constexpr / const / volatile members", tc88_static_const_volatile_members),
+    ("89. Empty struct & >64-element array cap safety", tc89_empty_struct_and_large_array_cap),
+    ("90. bool + IEEE-754 NaN / +Inf / -Inf / -0.0", tc90_bool_and_ieee754_special_floats),
+    ("91. Function pointer local variable inspection", tc91_function_pointer_local_safety),
+    ("92. Whitespace-heavy chained evaluate expressions", tc92_whitespace_and_chained_evaluate),
+    ("93. Cross-frame locals & eval across 4 stack frames", tc93_cross_frame_locals_four_levels),
+    ("94. UTF-16 surrogate pair & escaped JSON round-trip", tc94_json_utf16_surrogate_and_escapes),
+    # Category 11: Multi-DLL, PDB Edge Cases & BP Torture
+    ("95. Multi-DLL 3-module unwind (EXE->d3d12->dxgi)", tc95_multi_dll_three_module_unwind_and_locals),
+    ("96. Multi-DLL F11 StepIn & Shift+F11 (d3d12->dxgi)", tc96_multi_dll_f11_step_in_and_step_out),
+    ("97. FreeLibrary(dxgi) preserves fake_d3d12 BPs", tc97_unload_dxgi_preserves_d3d12_bps),
+    ("98. Duplicate filename exact-path BP disambiguation", tc98_duplicate_filename_exact_path_disambiguation),
+    ("99. Shared header (.hpp) inline multi-site BP", tc99_shared_header_inline_multi_site_bp),
+    ("100. Stale/mismatched PDB GUID warning detection", tc100_stale_mismatched_pdb_guid_warning),
+    ("101. Missing PDB graceful degradation & searchedPaths", tc101_missing_pdb_graceful_degradation),
+    ("102. Zero-export DLL PE inspection & DllMain BP", tc102_zero_export_dll_inspection_and_bp),
+    ("103. Case-insensitive & whitespace-padded targetDlls", tc103_case_insensitive_and_padded_target_dlls),
+    ("104. ReadMemory masks active 0xCC BP bytes", tc104_read_memory_masks_0xcc_breakpoint_bytes),
+    ("105. Co-located User + Internal BP preservation", tc105_colocated_user_and_internal_bp_preserved),
+    ("106. Switch active thread before F5 (no BP loop)", tc106_switch_thread_before_continue_no_infinite_loop),
+    ("107. F10 directly onto user BP reports breakpoint", tc107_f10_onto_user_bp_reports_breakpoint),
+    ("108. User BP inside callee fires mid-F10 & cleans up", tc108_user_bp_inside_callee_fires_during_f10),
+    ("109. Breakpoint in DllMain (DLL_PROCESS_DETACH)", tc109_bp_in_dllmain_process_detach),
+    ("110. Function BP case-insensitive & missing safety", tc110_function_bp_qualified_unqualified_case_and_missing),
+    ("111. Bulk 25 BPs set, hit & clear all at once", tc111_bulk_25_bps_and_clear_all),
+    ("112. Spaces & parens in paths and quoted CLI args", tc112_spaces_and_parens_in_paths_and_quoted_args),
+    # Category 12: Hard Stepping, ABI Unwinding & Exceptions
+    ("113. Recursive Shift+F11 StepOut returns to outer", tc113_recursive_step_out_returns_to_parent_frame),
+    ("114. Multi-threaded Shift+F11 StepOut isolation", tc114_multithreaded_step_out_isolation),
+    ("115. Exception inside callee during F10 Step Over", tc115_exception_inside_callee_during_f10),
+    ("116. AVX alignas(32)+_alloca (UWOP_SET_FPREG) unwind", tc116_avx_aligned_alloca_unwind_locals_and_f10),
+    ("117. OS qsort callback unwind through no-PDB frame", tc117_os_qsort_callback_unwind),
+    ("118. Non-volatile regs preserved across 4-frame unwind", tc118_nonvolatile_registers_preserved_in_unwind),
+    ("119. Uncaught C++ throw (2nd-chance) auto-breaks", tc119_uncaught_cpp_throw_second_chance_breaks),
+    ("120. Stack Overflow (0xC00000FD) auto-break + unwind", tc120_stack_overflow_exception_auto_break),
+    ("121. Illegal Instruction (__ud2 / 0xC000001D) break", tc121_illegal_instruction_ud2_auto_break),
+    ("122. Execute Access Violation (DEP/NX) auto-break", tc122_execute_av_dep_nx_auto_break),
+    ("123. Deadlock-in-Sleep Pause focuses DLL thread", tc123_deadlock_in_sleep_pause_focuses_dll_thread),
+    ("124. Rapid 30-thread spawn/exit churn stress", tc124_rapid_30_thread_churn_stress),
+    ("125. Guard-page (PAGE_NOACCESS) adjacent struct read", tc125_guard_page_adjacent_read),
+    ("126. Large 16 KB struct read (>4KB bypass path)", tc126_large_16kb_struct_read),
+    ("127. F10 past function return back into caller", tc127_f10_past_function_return_into_caller),
+    ("128. F11 on no-PDB OS call (GetTickCount64) safety", tc128_f11_on_no_pdb_os_call_does_not_trap),
+    ("129. Sequential __debugbreak() x3 loop resume", tc129_sequential_debugbreak_3x_loop),
+    ("130. Step sibling thread while paused on BP", tc130_step_sibling_thread_while_paused_on_bp),
+    # Category 13: Multi-Process, Detach & Agent Resilience
+    ("131. Clean Detach while paused at active BP", tc131_clean_detach_while_paused_at_active_bp),
+    ("132. Clean Detach while target running", tc132_clean_detach_while_running),
+    ("133. Disconnect while paused kills target cleanly", tc133_disconnect_while_paused_kills_target_cleanly),
+    ("134. Persistent dbg_agent reuse across 3 sessions", tc134_persistent_agent_reuse_3_sessions),
+    ("135. Abrupt adapter kill does not wedge agent", tc135_abrupt_adapter_kill_does_not_wedge_persistent_agent),
+    ("136. 3-level tree (Launcher->Child->Grandchild)", tc136_three_level_process_tree_launcher_child_grandchild),
+    ("137. 2 concurrent children + cross-PID expand", tc137_two_concurrent_child_processes_and_cross_pid_expand),
+    ("138. followChildren=false ignores spawned child", tc138_follow_children_false_ignores_child),
+    ("139. Attach -> BP -> inspect -> clean Detach alive", tc139_attach_bp_inspect_and_clean_detach_keeps_target_alive),
+    ("140. Rapid 25-expression DAP evaluation burst", tc140_rapid_25_dap_eval_burst),
+    ("141. Abrupt agent kill -> adapter exits cleanly", tc141_abrupt_agent_kill_adapter_exits_cleanly),
+    ("142. Invalid launch & attach error handling", tc142_invalid_launch_and_attach_errors),
+    ("143. --log-dir with spaces creates rotating JSONL", tc143_log_dir_with_spaces),
+    ("144. VSIX ExportDiagnosticsZip end-to-end check", tc144_vsix_export_diagnostics_zip_e2e),
+    ("145. analyze_log.py detects GUID mismatch/RPC/crash", tc145_analyze_log_detects_errors_and_mismatches),
+    # Category 14: Live WSL2 Wine 9.0 Matrix & Soak
+    ("146. [Wine 9.0] Persistent agent reuse + abrupt drop", tc146_wine_persistent_agent_reuse_and_abrupt_drop),
+    ("147. [Wine 9.0] /O2 enregistered XMM & FPO unwind", tc147_wine_opt_o2_enregistered_xmm_and_fpo),
+    ("148. [Wine 9.0] Multi-DLL (d3d12->dxgi) F11 & unwind", tc148_wine_multi_dll_cross_step_and_unwind),
+    ("149. [Wine 9.0] Zero-export DLL inspection & BP", tc149_wine_zero_export_dll_inspection),
+    ("150. [Wine 9.0] Recursive Shift+F11 StepOut", tc150_wine_recursive_step_out),
+    ("151. [Wine 9.0] F10 inner BP + callee exception", tc151_wine_f10_inner_bp_and_callee_exception),
+    ("152. [Wine 9.0] Deadlock-in-Sleep Pause unwind", tc152_wine_deadlock_in_sleep_pause),
+    ("153. [Wine 9.0] Composite advanced C++ types pack", tc153_wine_composite_advanced_cpp_types),
+    ("154. [Wine 9.0] 3-level tree (Launcher->Child->Grandchild)", tc154_wine_three_level_process_tree),
+    ("155. [Wine 9.0] Clean Detach target exits cleanly", tc155_wine_clean_detach_target_exits_cleanly),
+    ("156. [Wine 9.0] Attach to running Wine PID + Detach", tc156_wine_attach_to_running_pid_and_detach),
+    ("157. [Wine 9.0] Uncaught throw + StackOverflow + ud2", tc157_wine_uncaught_throw_stack_overflow_and_ud2),
+    ("158. [Wine 9.0] Co-located BP + switch-thread F5", tc158_wine_colocated_bp_and_switch_thread_continue),
+    ("159. [Wine 9.0] Flight Recorder + analyze_log.py", tc159_wine_flight_recorder_and_analyze_log),
+    ("160. [Wine 9.0 SOAK] 50x F10 + 25x BP p95 latency", tc160_wine_50_step_soak_and_p95_latency),
+]

@@ -1,14 +1,119 @@
 #include "fake_d3d12.hpp"
+#include "fake_dxgi.hpp"
+#include "shared_inline.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <intrin.h>
+#include <limits>
+#include <malloc.h>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <windows.h>
 
+extern "C" uint32_t D3D12SharedUtilCompute(uint32_t x);
+
+uint32_t g_exportedGlobalDraws = 4242u;
+static uint32_t s_fileStaticMagic = 0x51A71C01u;
+
 namespace {
+
+struct BitfieldHeader {
+    uint32_t width : 14;
+    uint32_t format : 6;
+    int32_t signedBias : 5;
+    uint32_t flags : 7;
+};
+
+struct EmptyStruct {};
+
+struct WithStaticConst {
+    static constexpr uint32_t kMagic = 777u;
+    const uint32_t cval;
+    volatile uint32_t vval;
+};
+
+struct BaseAlpha {
+    uint32_t alphaId = 0xAA01u;
+    uint32_t alphaTag = 11u;
+};
+
+struct BaseBeta {
+    uint64_t betaAddr = 0xBB020000ULL;
+    uint32_t betaFlags = 22u;
+};
+
+struct DerivedMulti : public BaseAlpha, public BaseBeta {
+    uint32_t derivedValue = 333u;
+
+    __declspec(noinline) uint32_t InspectViaThis(uint32_t bonus) {
+        uint32_t sum = alphaId + betaFlags + derivedValue + bonus; // EDGE_MULTI_INHERIT_METHOD_BP
+        return sum;
+    }
+};
+
+__declspec(noinline) int __cdecl CompareDescriptorIds(const void* a, const void* b) {
+    uint32_t va = *static_cast<const uint32_t*>(a);
+    uint32_t vb = *static_cast<const uint32_t*>(b);
+    uint32_t diff = (va > vb) ? 1u : ((va < vb) ? 2u : 0u); // EDGE_QSORT_CALLBACK_BP
+    (void)diff;
+    return (va < vb) ? -1 : ((va > vb) ? 1 : 0);
+}
+
+__declspec(noinline) uint32_t AvxAlignedAllocaFunc(uint32_t seed) {
+    alignas(32) uint32_t alignedVec[8] = {seed, seed + 1, seed + 2, seed + 3, 4, 5, 6, 7};
+    size_t dynBytes = 64u + (seed & 0x3Fu);
+    uint8_t* dynBuf = static_cast<uint8_t*>(_alloca(dynBytes));
+    dynBuf[0] = static_cast<uint8_t>(seed & 0xFFu);
+    dynBuf[dynBytes - 1] = 0x5Au;
+    uint32_t total = alignedVec[0] + alignedVec[3] + dynBuf[0] + dynBuf[dynBytes - 1]; // EDGE_AVX_ALLOCA_BP
+    return total;
+}
+
+__declspec(noinline) uint32_t NonVolLevel3(uint32_t v) {
+    uint32_t r = v * 3u + 9u; // EDGE_NONVOL_LEAF_BP
+    return r;
+}
+
+__declspec(noinline) uint32_t NonVolLevel2(uint32_t v) {
+    uint32_t keep2 = v + 200u;
+    uint32_t sub = NonVolLevel3(keep2);
+    return keep2 + sub;
+}
+
+__declspec(noinline) uint32_t NonVolLevel1(uint32_t v) {
+    uint32_t keep1 = v + 100u;
+    uint32_t sub = NonVolLevel2(keep1);
+    return keep1 + sub;
+}
+
+__declspec(noinline) uint32_t InfiniteStackOverflow(uint32_t n) {
+    volatile uint8_t pad[4096];
+    pad[0] = static_cast<uint8_t>(n);
+    pad[4095] = static_cast<uint8_t>(n + 1);
+    return pad[0] + InfiniteStackOverflow(n + 1);
+}
+
+__declspec(noinline) uint32_t CalleeWithInnerBpAndOptionalCrash(uint32_t x, bool crashNow) {
+    uint32_t step1 = x + 10u; // EDGE_CALLEE_INNER_BP
+    if (crashNow) {
+        volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x40ull);
+        *bad = step1; // EDGE_CALLEE_CRASH_BP
+    }
+    return step1 * 2u;
+}
+
+__declspec(noinline) uint32_t ReturnExitTestCallee(uint32_t x) {
+    uint64_t ticks = GetTickCount64(); // EDGE_OS_CALL_F11_BP
+    uint32_t out = x + static_cast<uint32_t>(ticks & 0xFFu);
+    return out; // EDGE_FUNC_RETURN_BP
+}
 
 static uint32_t g_globalDeviceCount = 0;
 
@@ -325,6 +430,217 @@ public:
             return blob.headMagic ^ blob.tailMagic;          // EDGE_CROSS_PAGE_BP
         }
 
+        // Mode 8: Advanced C++ types (bitfields, wchar_t*, typedef, shadowed vars, globals, ptr[i], multi-inheritance, NaN/Inf, >64 array)
+        if (mode == 8) {
+            BitfieldHeader hdr{};
+            hdr.width = 4096;
+            hdr.format = 28;
+            hdr.signedBias = -5;
+            hdr.flags = 99;
+
+            const wchar_t* wideName = L"D3D12_SwapChain_BackBuffer_0";
+            const wchar_t* nullWide = nullptr;
+            std::wstring longWideStr(160, L'W');
+            const wchar_t* longWide = longWideStr.c_str();
+
+            using PixelFormatAlias = FakeFormat;
+            typedef FakeViewport ViewportAlias;
+            typedef uint32_t UintAlias;
+            typedef FakeViewport* ViewportPtrAlias;
+
+            PixelFormatAlias fmtAlias = FakeFormat::R32G32B32A32_FLOAT;
+            ViewportAlias vpAlias{1.0f, 2.0f, 800.0f, 600.0f, 0.0f, 1.0f};
+            UintAlias uAlias = 778899u;
+            ViewportPtrAlias vpPtrAlias = &vpAlias;
+
+            DrawRecord recArr[3] = {{10, 1, 0, 0}, {20, 2, 1, 1}, {36, 4, 2, 2}};
+            DrawRecord* pRecords = recArr;
+            int32_t intArr[4] = {101, 202, 303, 404};
+            int32_t* pInts = intArr;
+
+            EmptyStruct emptyObj{};
+            WithStaticConst scObj{123u, 456u};
+            uint32_t bigArr[100]{};
+            bigArr[0] = 11u;
+            bigArr[63] = 64u;
+            bigArr[99] = 999u;
+
+            bool flagTrue = true;
+            bool flagFalse = false;
+            float fNan = std::numeric_limits<float>::quiet_NaN();
+            float fPosInf = std::numeric_limits<float>::infinity();
+            float fNegInf = -std::numeric_limits<float>::infinity();
+            double dNegZero = -0.0;
+            uint32_t (*fnPtr)(uint32_t) = &HelperA;
+
+            DerivedMulti multiObj{};
+            uint32_t multiRes = multiObj.InspectViaThis(7u);
+
+            int32_t shadowVar = 100;
+            uint32_t acc = hdr.width + static_cast<uint32_t>(fmtAlias) + uAlias +
+                           static_cast<uint32_t>(vpPtrAlias->width) + pRecords[2].vertexCount +
+                           static_cast<uint32_t>(pInts[3]) + scObj.cval + scObj.vval + bigArr[99] +
+                           (flagTrue ? 1u : 0u) + (flagFalse ? 2u : 0u) + (std::isnan(fNan) ? 3u : 0u) +
+                           (std::isinf(fPosInf) ? 4u : 0u) + (std::isinf(fNegInf) ? 5u : 0u) +
+                           (dNegZero == 0.0 ? 6u : 0u) + fnPtr(2) + multiRes +
+                           static_cast<uint32_t>(wideName[0]) + (nullWide ? 1u : 0u) +
+                           static_cast<uint32_t>(longWide[0]) + sizeof(emptyObj) +
+                           g_exportedGlobalDraws + s_fileStaticMagic;
+            {
+                int32_t shadowVar = 999;
+                acc += static_cast<uint32_t>(shadowVar); // EDGE_ADV_SHADOW_INNER_BP
+            }
+            acc += static_cast<uint32_t>(shadowVar);     // EDGE_ADV_SHADOW_OUTER_BP
+            return acc;
+        }
+
+        // Mode 9: Multi-DLL (fake_d3d12 -> fake_dxgi) + shared header inline + duplicate filename + FreeLibrary(dxgi)
+        if (mode == 9) {
+            HMODULE dxgi = LoadLibraryA("fake_dxgi.dll");
+            uint32_t dxgiOut = 0;
+            if (dxgi) {
+                auto pPresent = reinterpret_cast<PFN_FakeDxgiPresent>(GetProcAddress(dxgi, "FakeDxgiPresent"));
+                if (pPresent) {
+                    dxgiOut = pPresent(7u, 1u); // EDGE_MULTI_DLL_CALL_BP
+                }
+                FreeLibrary(dxgi);
+            }
+            uint32_t d3dUtil = D3D12SharedUtilCompute(5u);
+            uint32_t hdrTag = wdbg_test::SharedHeaderComputeTag(0xD312u, 3u);
+            return dxgiOut + d3dUtil + hdrTag; // EDGE_AFTER_DXGI_UNLOAD_BP
+        }
+
+        // Mode 10: AVX alignas(32)+_alloca (UWOP_SET_FPREG), non-vol reg chain, and OS qsort callback unwind
+        if (mode == 10) {
+            uint32_t avxOut = AvxAlignedAllocaFunc(17u); // EDGE_AVX_CALL_BP
+            uint32_t nonVolOut = NonVolLevel1(50u);
+            uint32_t arr[4] = {40u, 10u, 30u, 20u};
+            std::qsort(arr, 4, sizeof(uint32_t), &CompareDescriptorIds); // EDGE_QSORT_CALL_BP
+            return avxOut + nonVolOut + arr[0];
+        }
+
+        // Mode 11: Uncaught C++ throw (2nd-chance 0xE06D7363!)
+        if (mode == 11) {
+            throw std::runtime_error("uncaught_d3d12_fatal_error");
+        }
+
+        // Mode 12: Stack Overflow (0xC00000FD)
+        if (mode == 12) {
+            return InfiniteStackOverflow(1u);
+        }
+
+        // Mode 13: Illegal Instruction (0xC000001D / __ud2)
+        if (mode == 13) {
+            __ud2(); // EDGE_UD2_BP
+            return 0;
+        }
+
+        // Mode 14: Execute Access Violation (DEP/NX)
+        if (mode == 14) {
+            void* rwMem = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (rwMem) {
+                static_cast<uint8_t*>(rwMem)[0] = 0xC3; // ret (but page is NX!)
+                auto fn = reinterpret_cast<void (*)()>(rwMem);
+                fn(); // EDGE_DEP_NX_BP
+            }
+            return 0;
+        }
+
+        // Mode 15: Deadlock-in-OS-Wait (Sleep inside fake_d3d12.dll for Pause target-thread unwinding!)
+        if (mode == 15) {
+            uint32_t fenceTag = 0xF3CE15u;
+            Sleep(30000); // EDGE_SLEEP_DEADLOCK_BP
+            return fenceTag;
+        }
+
+        // Mode 16: Rapid 30-thread spawn/exit churn while recording draws
+        if (mode == 16) {
+            std::atomic<uint32_t> total{0};
+            for (int batch = 0; batch < 5; ++batch) {
+                std::vector<std::thread> ts;
+                for (int k = 0; k < 6; ++k) {
+                    ts.emplace_back([&, batch, k] {
+                        uint32_t v = HelperA(static_cast<uint32_t>(batch * 6 + k)); // EDGE_CHURN_BP
+                        total.fetch_add(v);
+                    });
+                }
+                for (auto& t : ts) t.join();
+            }
+            return total.load();
+        }
+
+        // Mode 17: Guard-page adjacent struct + 16 KB large struct read
+        if (mode == 17) {
+            uint8_t* region = static_cast<uint8_t*>(VirtualAlloc(nullptr, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            DWORD oldProt = 0;
+            VirtualProtect(region + 4096, 4096, PAGE_NOACCESS, &oldProt);
+            struct EdgeGuardStruct {
+                uint32_t a;
+                uint32_t b;
+                uint64_t magic;
+            };
+            // Placed at the very end of page 0 right before PAGE_NOACCESS page 1!
+            EdgeGuardStruct* pGuardAdj = reinterpret_cast<EdgeGuardStruct*>(region + 4096 - sizeof(EdgeGuardStruct));
+            pGuardAdj->a = 0x12345678u;
+            pGuardAdj->b = 0x9ABCDEF0u;
+            pGuardAdj->magic = 0xFEEDFACECAFEBABEULL;
+
+            struct Large16KBlob {
+                uint32_t startTag;
+                uint8_t filler[16376];
+                uint32_t endTag;
+            };
+            auto largeBuf = std::make_unique<Large16KBlob>();
+            largeBuf->startTag = 0xAAAA1111u;
+            largeBuf->endTag = 0xBBBB2222u;
+            Large16KBlob* pLarge = largeBuf.get();
+            uint32_t res = pGuardAdj->a ^ pLarge->startTag ^ pLarge->endTag; // EDGE_GUARD_AND_LARGE_BP
+            VirtualFree(region, 0, MEM_RELEASE);
+            return res;
+        }
+
+        // Mode 18: 3x sequential __debugbreak() in a loop
+        if (mode == 18) {
+            uint32_t count = 0;
+            for (uint32_t i = 0; i < 3; ++i) {
+                __debugbreak(); // EDGE_MULTI_DEBUGBREAK_BP
+                count += (i + 1u) * 10u;
+            }
+            return count; // EDGE_AFTER_MULTI_DEBUGBREAK_BP
+        }
+
+        // Mode 19: F10 with inner user BP in callee (no crash) + F10 with AV exception inside callee
+        if (mode == 19) {
+            uint32_t okVal = CalleeWithInnerBpAndOptionalCrash(5u, false); // EDGE_F10_INNER_BP_CALL
+            uint32_t afterOk = okVal + 1u;                                  // EDGE_F10_AFTER_INNER_BP
+            uint32_t crashVal = CalleeWithInnerBpAndOptionalCrash(9u, true); // EDGE_F10_CRASH_CALL
+            return afterOk + crashVal;
+        }
+
+        // Mode 20: 55-iteration loop for sustained 50-step F10 + 25-BP soak
+        if (mode == 20) {
+            uint32_t soakAcc = 0;
+            for (uint32_t i = 0; i < 55; ++i) {
+                soakAcc += (i + 1u); // EDGE_SOAK_LINE1_BP
+                soakAcc ^= 0x1357u;  // EDGE_SOAK_LINE2_BP
+            }
+            return soakAcc;
+        }
+
+        // Mode 21: OutputDebugStringW with UTF-16 surrogate pair + JSON-special characters
+        if (mode == 21) {
+            OutputDebugStringW(L"Valkyrie_Emoji_\xD83D\xDE80_\"quoted\"_\\slash\n");
+            uint32_t done = 21u;
+            return done; // EDGE_SURROGATE_DONE_BP
+        }
+
+        // Mode 22: F11 on OS call (GetTickCount64) + F10 past function return back to caller
+        if (mode == 22) {
+            uint32_t r = ReturnExitTestCallee(42u); // EDGE_RETURN_CALLER_BP
+            uint32_t after = r + 1u;                // EDGE_RETURN_AFTER_BP
+            return after;
+        }
+
         return 0;
     }
 
@@ -348,6 +664,9 @@ extern "C" FAKE_D3D12_API int __cdecl FakeD3D12CreateDevice(uint32_t adapterInde
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+    } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        volatile uint32_t detachSeen = 1u; // DLLMAIN_DETACH_BP
+        (void)detachSeen;
     }
     return TRUE;
 }
