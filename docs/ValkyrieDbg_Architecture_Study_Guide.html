@@ -1,0 +1,1291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>ValkyrieDbg — Complete Architecture &amp; Debugger Engineering Study Guide</title>
+<style>
+  @page {
+    size: letter;
+    margin: 0.72in 0.72in 0.78in 0.72in;
+    @bottom-left {
+      content: "ValkyrieDbg Architecture Study Guide (v1.0.7)";
+      font-family: "Segoe UI", Arial, sans-serif;
+      font-size: 8.5pt;
+      color: #64748b;
+    }
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font-family: "Segoe UI", Arial, sans-serif;
+      font-size: 8.5pt;
+      color: #64748b;
+    }
+  }
+  @page :first {
+    margin: 0.65in;
+    @bottom-left { content: none; }
+    @bottom-right { content: none; }
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+    font-size: 10pt;
+    line-height: 1.52;
+    color: #1e293b;
+    background: #ffffff;
+    margin: 0;
+    padding: 0;
+  }
+
+  /* Cover Page */
+  .cover {
+    page-break-after: always;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: 9.45in;
+    border: 1.5pt solid #cbd5e1;
+    border-top: 8pt solid #0f172a;
+    border-radius: 6px;
+    padding: 22pt 26pt;
+    background: linear-gradient(180deg, #f8fafc 0%, #ffffff 32%);
+  }
+  .cover-badge {
+    display: inline-block;
+    background: #0f172a;
+    color: #38bdf8;
+    font-weight: 700;
+    font-size: 8.2pt;
+    letter-spacing: 1.3pt;
+    text-transform: uppercase;
+    padding: 3.5pt 9pt;
+    border-radius: 3px;
+    margin-bottom: 10pt;
+  }
+  .cover h1 {
+    font-size: 25pt;
+    line-height: 1.14;
+    color: #0f172a;
+    margin: 0 0 8pt 0;
+    border: none;
+    padding: 0;
+  }
+  .cover .subtitle {
+    font-size: 11.5pt;
+    color: #475569;
+    margin: 0 0 14pt 0;
+    line-height: 1.38;
+  }
+  .cover-meta {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8pt;
+    margin: 12pt 0 14pt 0;
+  }
+  .meta-box {
+    background: #f1f5f9;
+    border: 1pt solid #cbd5e1;
+    border-radius: 5px;
+    padding: 9pt 11pt;
+  }
+  .meta-label {
+    font-size: 7.5pt;
+    text-transform: uppercase;
+    letter-spacing: 0.8pt;
+    color: #64748b;
+    font-weight: 700;
+  }
+  .meta-val {
+    font-size: 10.5pt;
+    font-weight: 700;
+    color: #0f172a;
+    margin-top: 2pt;
+  }
+  .toc-box {
+    border: 1pt solid #cbd5e1;
+    border-radius: 5px;
+    padding: 14pt 18pt;
+    background: #ffffff;
+  }
+  .toc-box h2 {
+    font-size: 11pt;
+    text-transform: uppercase;
+    letter-spacing: 0.9pt;
+    color: #0369a1;
+    margin: 0 0 8pt 0;
+    border: none;
+    padding: 0;
+  }
+  .toc-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5pt 18pt;
+    font-size: 9.2pt;
+  }
+  .toc-item {
+    display: flex;
+    gap: 6pt;
+    align-items: baseline;
+  }
+  .toc-num {
+    font-weight: 700;
+    color: #0369a1;
+    min-width: 18pt;
+  }
+  .cover-footer {
+    border-top: 1pt solid #e2e8f0;
+    padding-top: 10pt;
+    font-size: 8.5pt;
+    color: #64748b;
+    display: flex;
+    justify-content: space-between;
+  }
+
+  /* Chapter & Section Headings */
+  .chapter-break {
+    page-break-before: always;
+  }
+  .chapter-kicker {
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 1.3pt;
+    text-transform: uppercase;
+    color: #0284c7;
+    margin-bottom: 2pt;
+  }
+  h1 {
+    font-size: 17.5pt;
+    color: #0f172a;
+    margin: 0 0 10pt 0;
+    padding-bottom: 5pt;
+    border-bottom: 2pt solid #0f172a;
+    page-break-after: avoid;
+  }
+  h2 {
+    font-size: 12.2pt;
+    color: #0c4a6e;
+    margin: 14pt 0 5pt 0;
+    padding-bottom: 2pt;
+    border-bottom: 0.75pt solid #cbd5e1;
+    page-break-after: avoid;
+  }
+  h3 {
+    font-size: 10.5pt;
+    color: #1e293b;
+    margin: 10pt 0 4pt 0;
+    page-break-after: avoid;
+  }
+  p {
+    margin: 0 0 7pt 0;
+    text-align: left;
+  }
+  ul, ol {
+    margin: 3pt 0 8pt 0;
+    padding-left: 18pt;
+  }
+  li {
+    margin-bottom: 3pt;
+  }
+
+  /* Inline code & Code blocks */
+  code {
+    font-family: "Cascadia Code", Consolas, "Courier New", monospace;
+    font-size: 8.6pt;
+    background: #f1f5f9;
+    color: #0f172a;
+    padding: 1pt 3.5pt;
+    border-radius: 3px;
+    border: 0.5pt solid #e2e8f0;
+  }
+  pre {
+    font-family: "Cascadia Code", Consolas, "Courier New", monospace;
+    font-size: 8pt;
+    line-height: 1.42;
+    background: #f8fafc;
+    border: 1pt solid #cbd5e1;
+    border-left: 3.5pt solid #0284c7;
+    border-radius: 4px;
+    padding: 8pt 10pt;
+    margin: 6pt 0 10pt 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    break-inside: avoid;
+  }
+  pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  /* Callout Boxes */
+  .callout {
+    border-radius: 4px;
+    padding: 8pt 11pt;
+    margin: 8pt 0 10pt 0;
+    break-inside: avoid;
+    font-size: 9.4pt;
+  }
+  .callout-title {
+    font-weight: 700;
+    font-size: 9pt;
+    text-transform: uppercase;
+    letter-spacing: 0.5pt;
+    margin-bottom: 3pt;
+  }
+  .callout-blue {
+    background: #f0f9ff;
+    border: 1pt solid #bae6fd;
+    border-left: 3.5pt solid #0284c7;
+  }
+  .callout-blue .callout-title { color: #0369a1; }
+  .callout-amber {
+    background: #fffbeb;
+    border: 1pt solid #fde68a;
+    border-left: 3.5pt solid #d97706;
+  }
+  .callout-amber .callout-title { color: #b45309; }
+  .callout-green {
+    background: #f0fdf4;
+    border: 1pt solid #bbf7d0;
+    border-left: 3.5pt solid #16a34a;
+  }
+  .callout-green .callout-title { color: #15803d; }
+
+  /* Diagrams */
+  .figure {
+    border: 1pt solid #cbd5e1;
+    border-radius: 5px;
+    padding: 8pt;
+    margin: 8pt 0 11pt 0;
+    background: #ffffff;
+    text-align: center;
+    break-inside: avoid;
+  }
+  .figure svg {
+    max-width: 100%;
+    height: auto;
+    display: block;
+    margin: 0 auto;
+  }
+  .fig-cap {
+    font-size: 8.4pt;
+    color: #475569;
+    margin-top: 5pt;
+    font-style: italic;
+  }
+
+  /* Tables */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 7pt 0 11pt 0;
+    font-size: 8.8pt;
+    break-inside: avoid;
+  }
+  th {
+    background: #0f172a;
+    color: #ffffff;
+    text-align: left;
+    padding: 5.5pt 7pt;
+    font-weight: 600;
+  }
+  td {
+    border: 0.75pt solid #cbd5e1;
+    padding: 5pt 7pt;
+    vertical-align: top;
+  }
+  tr:nth-child(even) td {
+    background: #f8fafc;
+  }
+
+  /* Two-column cards */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10pt;
+    margin: 6pt 0 10pt 0;
+    break-inside: avoid;
+  }
+  .card {
+    border: 1pt solid #cbd5e1;
+    border-radius: 5px;
+    padding: 8pt 10pt;
+    background: #f8fafc;
+  }
+  .card h3 {
+    margin-top: 0;
+    color: #0369a1;
+  }
+
+  .compact-table { font-size: 8.1pt; }
+  .compact-table td, .compact-table th { padding: 3.5pt 5.5pt; }
+</style>
+</head>
+<body>
+
+<!-- ==================== COVER PAGE ==================== -->
+<div class="cover">
+  <div>
+    <div class="cover-badge">Skunkworks Engineering Manual &bull; Offline Study Guide</div>
+    <h1>ValkyrieDbg:<br>Debugger Engineering From Scratch</h1>
+    <p class="subtitle">
+      A zero-prerequisite deep dive into how native C++ debuggers work under the hood &mdash;
+      and how ValkyrieDbg achieves sub-3&nbsp;ms Visual Studio debugging of MSVC PE DLLs
+      (<code>d3d12.dll</code>) across Windows, Linux/WSL2 Wine, and future Android ARM64EC Wine.
+    </p>
+
+    <div class="cover-meta">
+      <div class="meta-box">
+        <div class="meta-label">Version &amp; Wire Protocol</div>
+        <div class="meta-val">v1.0.7 &bull; Protocol v3</div>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">Architecture Pattern</div>
+        <div class="meta-val">C++20 Traits-Bundle DI</div>
+      </div>
+      <div class="meta-box">
+        <div class="meta-label">Verified Coverage</div>
+        <div class="meta-val">1,963 Automated Cases</div>
+      </div>
+    </div>
+
+    <div class="toc-box">
+      <h2>Study Roadmap &mdash; 10 Chapters</h2>
+      <div class="toc-grid">
+        <div class="toc-item"><span class="toc-num">01</span><span>How Computers Run Programs (Zero-Knowledge Primer)</span></div>
+        <div class="toc-item"><span class="toc-num">06</span><span>PDB Symbols, DIA SDK &amp; <code>/O2</code> Optimized Code</span></div>
+        <div class="toc-item"><span class="toc-num">02</span><span>The Four Superpowers of Every Debugger</span></div>
+        <div class="toc-item"><span class="toc-num">07</span><span>Hard Stepping, Multi-Threading &amp; 2.5&nbsp;ms Wine Speed</span></div>
+        <div class="toc-item"><span class="toc-num">03</span><span>Why Wine Is Hard: ValkyrieDbg's Split Architecture</span></div>
+        <div class="toc-item"><span class="toc-num">08</span><span>C++20 Traits-Bundle Dependency Injection</span></div>
+        <div class="toc-item"><span class="toc-num">04</span><span>Anatomy of a Live Debug Session (F5 &rarr; F9 &rarr; F10)</span></div>
+        <div class="toc-item"><span class="toc-num">09</span><span>Stage 3 Blueprint: ARM64EC on Android Wine</span></div>
+        <div class="toc-item"><span class="toc-num">05</span><span>Deep Dive: x64 Stack Unwinding (<code>.pdata</code> / <code>.xdata</code>)</span></div>
+        <div class="toc-item"><span class="toc-num">10</span><span>Flight Recorder, Test Pyramid &amp; Bug Compendium</span></div>
+      </div>
+    </div>
+
+    <div class="callout callout-blue" style="margin-top:11pt; margin-bottom:6pt;">
+      <div class="callout-title">How to Read This Guide</div>
+      <p style="margin:0;">
+        No prior debugger experience is assumed. Chapters 1&ndash;4 build your mental model from CPU registers and raw RAM up to
+        ValkyrieDbg's live workflow. Chapters 5&ndash;8 explain the hardest internals (<code>.pdata</code> unwinding, <code>/O2</code>
+        live-range variables, multi-thread Trap Flag hazards, and C++20 Traits-Bundle templates). Chapters 9&ndash;10 give you the
+        ARM64EC roadmap and a self-contained quick reference for offline study.
+      </p>
+    </div>
+  </div>
+
+  <div class="cover-footer">
+    <span>Repository: <code>github.com/Udayask/ValkyrieDbg</code></span>
+    <span>Local Workspace: <code>C:\Learning\wine-dll-debugger</code></span>
+    <span>Visual Studio 2022 &amp; VS 18</span>
+  </div>
+</div>
+
+<!-- ==================== CHAPTER 1 ==================== -->
+<div class="chapter-kicker">Chapter 01 &bull; Foundations</div>
+<h1>How Computers Run Programs (Zero-Knowledge Primer)</h1>
+
+<p>
+  When you write a C++ function like <code>DrawInstanced(36, 2)</code> and compile it with MSVC, the compiler throws away
+  nearly all human-readable information &mdash; variable names, source file names, line numbers, and struct field names &mdash;
+  and produces a binary file (<code>.exe</code> or <code>.dll</code>) containing raw machine instructions. To understand how a
+  debugger works, you only need four mental building blocks:
+</p>
+
+<div class="two-col">
+  <div class="card">
+    <h3>1. Memory (RAM)</h3>
+    <p style="margin:0;">
+      A giant array of bytes numbered from address <code>0x0000000000000000</code> upward. Every program has its own isolated
+      <strong>virtual address space</strong>. Your compiled code, your variables, and every loaded DLL all live at specific
+      64-bit addresses in this byte array.
+    </p>
+  </div>
+  <div class="card">
+    <h3>2. CPU Registers</h3>
+    <p style="margin:0;">
+      ~20 tiny, ultra-fast scratchpad slots physically inside the CPU. On x86-64 CPUs:
+      <strong><code>RIP</code></strong> holds the address of the instruction executing <em>right now</em>;
+      <strong><code>RSP</code></strong> points to the top of the call stack;
+      <strong><code>RAX..R15</code></strong> hold integers/pointers;
+      <strong><code>XMM0..15</code></strong> hold floats/doubles;
+      <strong><code>EFlags</code></strong> holds status/control bits.
+    </p>
+  </div>
+  <div class="card">
+    <h3>3. The Call Stack</h3>
+    <p style="margin:0;">
+      A region of RAM that grows <strong>downward</strong> (toward lower addresses). Whenever function <code>A</code> executes
+      <code>CALL B</code>, the CPU pushes the 8-byte <strong>return address</strong> (the next instruction inside <code>A</code>)
+      onto the stack (<code>RSP -= 8</code>) and jumps <code>RIP</code> to <code>B</code>. When <code>B</code> runs
+      <code>RET</code>, the CPU pops that address back into <code>RIP</code> (<code>RSP += 8</code>).
+    </p>
+  </div>
+  <div class="card">
+    <h3>4. Processes, Threads &amp; PE Modules</h3>
+    <p style="margin:0;">
+      A <strong>process</strong> owns an address space and loaded binaries (<strong>PE modules</strong>: the main <code>.exe</code>
+      plus dynamically loaded <code>.dll</code>s like <code>d3d12.dll</code>). Each <strong>thread</strong> inside a process has
+      its own private CPU registers and call stack, executing concurrently in the same shared RAM.
+    </p>
+  </div>
+</div>
+
+<div class="figure">
+  <svg viewBox="0 0 760 225" width="760" height="225" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+    <!-- CPU Box -->
+    <rect x="10" y="14" width="205" height="196" rx="6" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.6"/>
+    <text x="112" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0369a1">CPU Core (Thread State)</text>
+    <rect x="24" y="45" width="177" height="24" rx="3" fill="#0f172a"/>
+    <text x="32" y="61" font-size="9.5" font-weight="700" fill="#38bdf8" font-family="Consolas, monospace">RIP = 0x7FF80000C1C7</text>
+    <rect x="24" y="75" width="177" height="24" rx="3" fill="#0f172a"/>
+    <text x="32" y="91" font-size="9.5" font-weight="700" fill="#4ade80" font-family="Consolas, monospace">RSP = 0x005000001F80</text>
+    <rect x="24" y="105" width="177" height="22" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+    <text x="32" y="120" font-size="9" fill="#1e293b" font-family="Consolas, monospace">RAX, RCX, RDX, R8..R15</text>
+    <rect x="24" y="133" width="177" height="22" rx="3" fill="#ffffff" stroke="#94a3b8"/>
+    <text x="32" y="148" font-size="9" fill="#1e293b" font-family="Consolas, monospace">XMM0..15 (float/double)</text>
+    <rect x="24" y="161" width="177" height="36" rx="3" fill="#fffbeb" stroke="#d97706"/>
+    <text x="32" y="176" font-size="9" font-weight="700" fill="#b45309" font-family="Consolas, monospace">EFlags: bit 8 = TF (0x100)</text>
+    <text x="32" y="190" font-size="8.2" fill="#78350f">Trap Flag: run 1 instr &amp; stop</text>
+
+    <!-- Code Memory Box -->
+    <rect x="265" y="14" width="225" height="196" rx="6" fill="#f8fafc" stroke="#475569" stroke-width="1.6"/>
+    <text x="377" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">Code in RAM (fake_d3d12.dll)</text>
+    <rect x="279" y="46" width="197" height="24" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="287" y="62" font-size="8.8" fill="#334155" font-family="Consolas, monospace">...C1C0: 48 89 5C 24 08  mov ...</text>
+    <rect x="279" y="76" width="197" height="28" rx="3" fill="#fef2f2" stroke="#dc2626" stroke-width="1.5"/>
+    <text x="287" y="94" font-size="9" font-weight="700" fill="#991b1b" font-family="Consolas, monospace">...C1C7: [CC] &lt;- Breakpoint!</text>
+    <rect x="279" y="110" width="197" height="24" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="287" y="126" font-size="8.8" fill="#334155" font-family="Consolas, monospace">...C1CC: E8 40 02 00 00  call</text>
+    <rect x="279" y="140" width="197" height="24" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="287" y="156" font-size="8.8" fill="#334155" font-family="Consolas, monospace">...C1D1: 48 83 C4 38     add rsp</text>
+    <rect x="279" y="170" width="197" height="24" rx="3" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="287" y="186" font-size="8.5" fill="#475569" font-family="Consolas, monospace">.pdata / .xdata unwind tables</text>
+
+    <!-- Stack Memory Box -->
+    <rect x="535" y="14" width="215" height="196" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.6"/>
+    <text x="642" y="34" text-anchor="middle" font-size="11.5" font-weight="700" fill="#15803d">Call Stack in RAM (High &darr; Low)</text>
+    <rect x="549" y="46" width="187" height="36" rx="3" fill="#ffffff" stroke="#86efac"/>
+    <text x="557" y="60" font-size="8.8" font-weight="700" fill="#166534">Caller: WorkerRecordLoop()</text>
+    <text x="557" y="74" font-size="8.2" fill="#475569" font-family="Consolas, monospace">locals: pso, cmdList, i=0</text>
+    <rect x="549" y="88" width="187" height="24" rx="3" fill="#dcfce7" stroke="#16a34a"/>
+    <text x="557" y="104" font-size="8.5" font-weight="700" fill="#14532d" font-family="Consolas, monospace">RetAddr -&gt; 0x14000E8A3</text>
+    <rect x="549" y="118" width="187" height="50" rx="3" fill="#ffffff" stroke="#16a34a" stroke-width="1.5"/>
+    <text x="557" y="133" font-size="8.8" font-weight="700" fill="#166534">Current: DrawInstanced()</text>
+    <text x="557" y="147" font-size="8.2" fill="#334155" font-family="Consolas, monospace">RSP+0x20: vertexCount=36</text>
+    <text x="557" y="160" font-size="8.2" fill="#334155" font-family="Consolas, monospace">RSP+0x00: saved regs</text>
+    <text x="642" y="192" text-anchor="middle" font-size="8.5" fill="#15803d">&larr; RSP points here (grows down)</text>
+
+    <!-- Arrows -->
+    <defs>
+      <marker id="arrBlue" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#0284c7"/>
+      </marker>
+      <marker id="arrGreen" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#16a34a"/>
+      </marker>
+    </defs>
+    <path d="M201,57 C235,57 240,90 276,90" fill="none" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+    <path d="M201,87 C230,87 225,216 375,216 C510,216 510,156 546,156" fill="none" stroke="#16a34a" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#arrGreen)"/>
+  </svg>
+  <div class="fig-cap">Figure 1.1 &mdash; Everything a debugger sees: CPU registers (<code>RIP</code>, <code>RSP</code>, <code>EFlags</code>), executable bytes in RAM, and stack frames.</div>
+</div>
+
+<!-- ==================== CHAPTER 2 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 02 &bull; Core Mechanics</div>
+<h1>The Four Superpowers of Every Debugger</h1>
+
+<h2>2.1 The OS Debug Loop (How a Debugger Freezes Time)</h2>
+<p>
+  On Windows (and inside Wine, which faithfully implements the Win32 Debug API), a debugger does not "poll" a target program.
+  Instead, it registers with the OS kernel using <code>CreateProcessA(..., DEBUG_PROCESS)</code> or
+  <code>DebugActiveProcess(pid)</code>. From that moment on, the debugger runs a tight loop on a dedicated thread:
+</p>
+<pre><code>while (attached) {
+    WaitForDebugEvent(&amp;ev, timeoutMs);   // Blocks until the target pauses on an event
+    // Every thread in the target process is now FROZEN by the OS kernel!
+    // While frozen, the debugger safely reads/writes RAM, inspects registers, patches breakpoints...
+    ContinueDebugEvent(ev.pid, ev.tid, DBG_CONTINUE /* or DBG_EXCEPTION_NOT_HANDLED */);
+}</code></pre>
+<p>
+  The kernel notifies the debugger on eight event types: <code>CREATE_PROCESS</code>, <code>EXIT_PROCESS</code>,
+  <code>CREATE_THREAD</code>, <code>EXIT_THREAD</code>, <code>LOAD_DLL</code>, <code>UNLOAD_DLL</code>,
+  <code>OUTPUT_DEBUG_STRING</code>, and <code>EXCEPTION_DEBUG_EVENT</code> (breakpoints, single-steps, crashes).
+  Notice the crucial parameter on <code>ContinueDebugEvent</code>:
+</p>
+<ul>
+  <li><strong><code>DBG_CONTINUE</code>:</strong> "I (the debugger) handled this exception (e.g., my own breakpoint or single-step) &mdash; resume execution normally."</li>
+  <li><strong><code>DBG_EXCEPTION_NOT_HANDLED</code>:</strong> "This wasn't mine (e.g., a C++ <code>throw</code> inside a <code>try/catch</code>) &mdash; pass it to the program's own exception handler."</li>
+</ul>
+
+<h2>2.2 Software Breakpoints (<code>0xCC</code> / <code>INT 3</code>) &amp; The Re-Arm Dance</h2>
+<p>
+  How do you stop a program running at 4&nbsp;GHz on an exact instruction without slowing it down? You surgically overwrite
+  the first byte of that instruction in RAM with <strong><code>0xCC</code></strong> (the x64 <code>INT 3</code> trap opcode).
+  The program runs at 100% native speed until a thread executes <code>0xCC</code>, which fires
+  <code>EXCEPTION_BREAKPOINT</code> (<code>0x80000003</code>).
+</p>
+<p>
+  Two critical subtleties trip up almost every first-time debugger implementation:
+</p>
+<ol>
+  <li><strong><code>RIP</code> is 1 byte past the breakpoint:</strong> Because the CPU already consumed the 1-byte <code>0xCC</code>,
+    <code>RIP</code> sits at <code>bpAddr + 1</code>. The debugger <em>must</em> rewind <code>RIP = bpAddr</code> before restoring the original byte, otherwise the CPU executes the middle of a multi-byte instruction and crashes!</li>
+  <li><strong><code>ReadMemory</code> must lie (masking):</strong> If the user (or the stack unwinder / disassembler) reads code memory containing an active breakpoint, the debugger must return the saved <em>original byte</em>, never <code>0xCC</code>!</li>
+</ol>
+
+<div class="figure">
+  <svg viewBox="0 0 760 148" width="760" height="148" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+    <defs>
+      <marker id="arrDark" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#334155"/>
+      </marker>
+    </defs>
+    <!-- 6 boxes -->
+    <rect x="6" y="18" width="114" height="92" rx="5" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.4"/>
+    <text x="63" y="36" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0369a1">1. Arm BP</text>
+    <text x="63" y="54" text-anchor="middle" font-size="8.2" fill="#334155">Save orig byte</text>
+    <text x="63" y="68" text-anchor="middle" font-size="8.2" fill="#334155">Write 0xCC to A</text>
+    <text x="63" y="82" text-anchor="middle" font-size="8.2" fill="#334155">Flush I-Cache</text>
+
+    <rect x="133" y="18" width="114" height="92" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+    <text x="190" y="36" text-anchor="middle" font-size="9.5" font-weight="700" fill="#991b1b">2. CPU Hits 0xCC</text>
+    <text x="190" y="54" text-anchor="middle" font-size="8.2" fill="#334155">OS freezes all</text>
+    <text x="190" y="68" text-anchor="middle" font-size="8.2" fill="#334155">Rewind RIP = A</text>
+    <text x="190" y="82" text-anchor="middle" font-size="8.2" fill="#334155">Notify UI (Stop)</text>
+
+    <rect x="260" y="18" width="114" height="92" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+    <text x="317" y="36" text-anchor="middle" font-size="9.5" font-weight="700" fill="#b45309">3. User Hits F5</text>
+    <text x="317" y="54" text-anchor="middle" font-size="8.2" fill="#334155">Restore orig byte</text>
+    <text x="317" y="68" text-anchor="middle" font-size="8.2" fill="#334155">Suspend siblings</text>
+    <text x="317" y="82" text-anchor="middle" font-size="8.2" fill="#334155">Set EFlags.TF=1</text>
+
+    <rect x="387" y="18" width="114" height="92" rx="5" fill="#f8fafc" stroke="#475569" stroke-width="1.4"/>
+    <text x="444" y="36" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">4. Step 1 Instr</text>
+    <text x="444" y="54" text-anchor="middle" font-size="8.2" fill="#334155">ContinueDebugEvent</text>
+    <text x="444" y="68" text-anchor="middle" font-size="8.2" fill="#334155">CPU runs orig A</text>
+    <text x="444" y="82" text-anchor="middle" font-size="8.2" fill="#334155">Fires SINGLE_STEP</text>
+
+    <rect x="514" y="18" width="114" height="92" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4"/>
+    <text x="571" y="36" text-anchor="middle" font-size="9.5" font-weight="700" fill="#15803d">5. Re-Arm 0xCC</text>
+    <text x="571" y="54" text-anchor="middle" font-size="8.2" fill="#334155">Write 0xCC back</text>
+    <text x="571" y="68" text-anchor="middle" font-size="8.2" fill="#334155">Resume siblings</text>
+    <text x="571" y="82" text-anchor="middle" font-size="8.2" fill="#334155">Clear rearm state</text>
+
+    <rect x="641" y="18" width="113" height="92" rx="5" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.4"/>
+    <text x="697" y="36" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0369a1">6. Running</text>
+    <text x="697" y="54" text-anchor="middle" font-size="8.2" fill="#334155">ContinueDebugEvent</text>
+    <text x="697" y="68" text-anchor="middle" font-size="8.2" fill="#334155">Full native speed</text>
+    <text x="697" y="82" text-anchor="middle" font-size="8.2" fill="#334155">until next hit!</text>
+
+    <line x1="120" y1="64" x2="131" y2="64" stroke="#334155" stroke-width="1.5" marker-end="url(#arrDark)"/>
+    <line x1="247" y1="64" x2="258" y2="64" stroke="#334155" stroke-width="1.5" marker-end="url(#arrDark)"/>
+    <line x1="374" y1="64" x2="385" y2="64" stroke="#334155" stroke-width="1.5" marker-end="url(#arrDark)"/>
+    <line x1="501" y1="64" x2="512" y2="64" stroke="#334155" stroke-width="1.5" marker-end="url(#arrDark)"/>
+    <line x1="628" y1="64" x2="639" y2="64" stroke="#334155" stroke-width="1.5" marker-end="url(#arrDark)"/>
+
+    <text x="380" y="133" text-anchor="middle" font-size="8.5" fill="#475569">
+      Note: Suspending sibling threads during Step 3&ndash;5 prevents another thread from racing past address A while 0xCC is temporarily removed.
+    </text>
+  </svg>
+  <div class="fig-cap">Figure 2.1 &mdash; The 6-step software breakpoint lifecycle implemented in <code>agent/debug_session.inl</code>.</div>
+</div>
+
+<div class="callout callout-amber">
+  <div class="callout-title">Real-World Multi-Thread Edge Cases Solved in ValkyrieDbg</div>
+  <ul style="margin:0;">
+    <li><strong>Stale queued <code>0xCC</code> hits:</strong> While Thread 1 is paused at a breakpoint, Thread 2 may have <em>already</em> executed <code>0xCC</code> before the user deleted the breakpoint. Windows delivers Thread 2's queued <code>EXCEPTION_BREAKPOINT</code> after deletion! ValkyrieDbg tracks <code>recentlyRemovedBreakpoints</code>, verifies the byte is no longer <code>0xCC</code>, silently rewinds Thread 2's <code>RIP</code>, and continues.</li>
+    <li><strong>Co-located user + internal breakpoints (<code>B12</code>):</strong> Both a user breakpoint and an internal breakpoint (e.g., <code>stopOnEntry</code> or <code>StepOut</code>) can land on the exact same address. Each <code>BreakpointRecord</code> independently tracks <code>userVisible</code> and <code>isInternal</code> booleans so removing an internal BP never erases a user BP.</li>
+  </ul>
+</div>
+
+<!-- ==================== CHAPTER 3 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 03 &bull; System Design</div>
+<h1>Why Wine Is Hard &mdash; ValkyrieDbg's Two-Process Split</h1>
+
+<p>
+  When developing a custom <code>d3d12.dll</code> runtime that executes inside <strong>Wine on Linux / WSL2</strong>
+  (or <strong>Android ARM64EC Wine</strong>), standard tools break down:
+</p>
+<ul>
+  <li><strong>Visual Studio</strong> only runs on Windows and expects local Win32 process handles; it cannot natively attach into a Wine prefix inside Linux or Android.</li>
+  <li><strong>GDB / LLDB</strong> on Linux see Linux ELF binaries (<code>wine</code>), not MSVC <code>.pdb</code> debug info for Windows PE DLLs &mdash; and do not integrate into Visual Studio's Watch/Locals/Call Stack UI.</li>
+  <li><strong><code>winedbg</code></strong> lacks fast DIA SDK <code>.pdb</code> evaluation, modern VS integration, and <code>/O2</code> C++ inspection.</li>
+</ul>
+
+<h2>3.1 The Split-Brain Solution</h2>
+<p>
+  ValkyrieDbg puts each piece of work where it naturally belongs and connects them over a single high-speed binary TCP stream:
+</p>
+
+<div class="figure">
+  <svg viewBox="0 0 760 278" width="760" height="278" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+    <defs>
+      <marker id="arr1" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#0284c7"/>
+      </marker>
+      <marker id="arr2" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#16a34a"/>
+      </marker>
+    </defs>
+
+    <!-- Windows Host container -->
+    <rect x="10" y="10" width="340" height="258" rx="7" fill="#f8fafc" stroke="#0284c7" stroke-width="1.6"/>
+    <text x="24" y="29" font-size="10.5" font-weight="700" fill="#0369a1">WINDOWS HOST (IDE + Symbols)</text>
+
+    <!-- VS VSIX -->
+    <rect x="26" y="40" width="308" height="62" rx="5" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>
+    <text x="38" y="58" font-size="10" font-weight="700" fill="#0f172a">Visual Studio 2022 / VS 18 + ValkyrieDbg.vsix</text>
+    <text x="38" y="73" font-size="8.4" fill="#475569">&bull; Debug menu launcher, Win &rarr; WSL Z:\ path converter</text>
+    <text x="38" y="86" font-size="8.4" fill="#475569">&bull; Bundles /O2 adapter, agent, msdia140.dll &amp; Export .zip</text>
+
+    <!-- Arrow VS -> Adapter -->
+    <line x1="180" y1="102" x2="180" y2="128" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arr1)"/>
+    <text x="190" y="119" font-size="8.2" font-weight="600" fill="#0369a1">DAP JSON (stdin / stdout)</text>
+
+    <!-- Adapter -->
+    <rect x="26" y="131" width="308" height="122" rx="5" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.4"/>
+    <text x="38" y="149" font-size="10" font-weight="700" fill="#0369a1">dbg_adapter.exe &mdash; DapServerT&lt;WinX64AdapterTraits&gt;</text>
+    <text x="38" y="165" font-size="8.4" fill="#1e293b">&bull; <tspan font-weight="700">DiaSymbolEngine</tspan>: loads msdia140.dll (zero regsvr32)</text>
+    <text x="38" y="179" font-size="8.4" fill="#1e293b">&bull; Resolves lines, inlinees, /O2 live-range vars &amp; XMM regs</text>
+    <text x="38" y="193" font-size="8.4" fill="#1e293b">&bull; Remote PE .pdata / .xdata x64 stack unwinder</text>
+    <text x="38" y="207" font-size="8.4" fill="#1e293b">&bull; 4 KB per-stop memory page cache + permanent .xdata cache</text>
+    <text x="38" y="221" font-size="8.4" fill="#1e293b">&bull; Always-on rotating JSONL Flight Recorder (DiagLogger)</text>
+    <text x="38" y="235" font-size="8.4" fill="#1e293b">&bull; <tspan font-weight="700">TcpAgentClient</tspan>: single-send() coalesced RPC client</text>
+
+    <!-- TCP Bridge -->
+    <line x1="350" y1="182" x2="408" y2="182" stroke="#0f172a" stroke-width="2.2" marker-end="url(#arr1)"/>
+    <line x1="408" y1="196" x2="350" y2="196" stroke="#16a34a" stroke-width="2.2" marker-end="url(#arr2)"/>
+    <text x="379" y="173" text-anchor="middle" font-size="8" font-weight="700" fill="#0f172a">TCP v3</text>
+    <text x="379" y="212" text-anchor="middle" font-size="7.6" fill="#475569">:47110</text>
+    <text x="379" y="223" text-anchor="middle" font-size="7.3" fill="#475569">WSL / adb</text>
+
+    <!-- Target container -->
+    <rect x="412" y="10" width="338" height="258" rx="7" fill="#f8fafc" stroke="#16a34a" stroke-width="1.6"/>
+    <text x="426" y="29" font-size="10.5" font-weight="700" fill="#15803d">TARGET ENV (Windows / WSL2 Wine / Android Wine)</text>
+
+    <!-- Agent -->
+    <rect x="428" y="40" width="306" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4"/>
+    <text x="440" y="58" font-size="10" font-weight="700" fill="#15803d">dbg_agent.exe &mdash; DebugSessionT&lt;WinX64AgentTraits&gt;</text>
+    <text x="440" y="74" font-size="8.4" fill="#1e293b">&bull; Pure Win32 Debug API + Winsock2, static CRT (/MT)</text>
+    <text x="440" y="88" font-size="8.4" fill="#1e293b">&bull; DEBUG_PROCESS multi-process (pid, base) keying</text>
+    <text x="440" y="102" font-size="8.4" fill="#1e293b">&bull; PE header inspection in RAM (name + RSDS PDB GUID)</text>
+    <text x="440" y="116" font-size="8.4" fill="#1e293b">&bull; Local StepRange loop + BP re-arm + Detach 150ms drain</text>
+    <text x="440" y="130" font-size="8.4" fill="#1e293b">&bull; Streams EvtStopped (with regs) &amp; EvtDiagLog to host</text>
+    <text x="440" y="144" font-size="8.4" fill="#1e293b">&bull; Zero PDB / zero C++ / zero COM dependencies</text>
+
+    <!-- Arrow Agent -> Target -->
+    <line x1="581" y1="154" x2="581" y2="178" stroke="#16a34a" stroke-width="1.8" marker-end="url(#arr2)"/>
+    <text x="591" y="170" font-size="8.2" font-weight="600" fill="#15803d">Win32 Debug API</text>
+
+    <!-- Target Process Tree -->
+    <rect x="428" y="181" width="306" height="72" rx="5" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>
+    <rect x="440" y="196" width="84" height="40" rx="4" fill="#f1f5f9" stroke="#64748b"/>
+    <text x="482" y="213" text-anchor="middle" font-size="8.5" font-weight="700" fill="#0f172a">Launcher.exe</text>
+    <text x="482" y="226" text-anchor="middle" font-size="7.5" fill="#64748b">(may exit early)</text>
+
+    <line x1="524" y1="216" x2="544" y2="216" stroke="#475569" stroke-width="1.5" marker-end="url(#arr2)"/>
+
+    <rect x="546" y="196" width="76" height="40" rx="4" fill="#f1f5f9" stroke="#64748b"/>
+    <text x="584" y="213" text-anchor="middle" font-size="8.5" font-weight="700" fill="#0f172a">Game.exe</text>
+    <text x="584" y="226" text-anchor="middle" font-size="7.5" fill="#64748b">LoadLibrary</text>
+
+    <line x1="622" y1="216" x2="642" y2="216" stroke="#475569" stroke-width="1.5" marker-end="url(#arr2)"/>
+
+    <rect x="644" y="196" width="78" height="40" rx="4" fill="#fef3c7" stroke="#d97706" stroke-width="1.5"/>
+    <text x="683" y="213" text-anchor="middle" font-size="8.8" font-weight="700" fill="#92400e">d3d12.dll</text>
+    <text x="683" y="226" text-anchor="middle" font-size="7.5" fill="#92400e">Target DLL</text>
+  </svg>
+  <div class="fig-cap">Figure 3.1 &mdash; Complete ValkyrieDbg split architecture connecting Visual Studio on Windows to a PE DLL inside Wine.</div>
+</div>
+
+<h2>3.2 Four Wine-Specific Pitfalls ValkyrieDbg Solves Automatically</h2>
+<ol>
+  <li><strong>Static CRT (<code>/MT</code>) &amp; Embedded Debug Info (<code>/Z7</code> + <code>/DEBUG:FULL</code>):</strong> Wine does not ship MSVC debug CRT DLLs (<code>ucrtbased.dll</code>). Linking statically makes <code>dbg_agent.exe</code> completely self-contained on any Linux or Android Wine prefix.</li>
+  <li><strong>Remote PE Inspection in RAM (<code>agent/pe_inspector.cpp</code>):</strong> Under Wine, <code>LOAD_DLL_DEBUG_EVENT.lpImageName</code> is frequently <code>NULL</code>. Instead of trusting it, ValkyrieDbg parses the loaded module's DOS/NT PE headers directly from target RAM via <code>ReadProcessMemory</code>, extracting the Export Directory DLL name, falling back to <code>GetMappedFileNameA</code> and the CodeView RSDS <code>.pdb</code> stem for zero-export DLLs (<code>B21</code>), plus the exact 16-byte PDB GUID and Age.</li>
+  <li><strong>Multi-Process <code>(pid, baseAddress)</code> Keying &amp; Fast-Launcher Grace Poll (<code>B23</code>):</strong> Under Wine, both a launcher EXE and its spawned child game often load at the identical address <code>0x140000000</code>. Keying all modules, breakpoints, and memory pages by <code>(pid, base)</code> prevents collisions. When a fast launcher exits 1&ndash;15&nbsp;ms <em>before</em> Windows/Wine delivers the child's <code>CREATE_PROCESS_DEBUG_EVENT</code>, the agent polls up to 150&nbsp;ms before ending the session.</li>
+  <li><strong>Visual Studio <code>DebugAdapterHost</code> Quirks:</strong> VS only sends C++ breakpoints if <code>launch.json</code> declares the C++ language GUID (<code>3A12D0B7-C26C-11D0-B442-00A0244A1DD2</code>), and VS silently auto-continues DAP <code>"reason": "entry"</code> stops &mdash; so <code>stopOnEntry</code> intentionally emits <code>"reason": "step"</code>.</li>
+</ol>
+
+<!-- ==================== CHAPTER 4 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 04 &bull; End-to-End Walkthrough</div>
+<h1>Anatomy of a Live Debug Session (F5 &rarr; F9 &rarr; F10 &rarr; Detach)</h1>
+
+<p>
+  Seeing the pieces talk to each other in chronological order makes the whole system click. Below is the exact sequence
+  when you put a breakpoint inside <code>d3d12.dll</code>, launch a game via a launcher, inspect locals, press <code>F10</code>,
+  and finally detach cleanly without killing the game:
+</p>
+
+<div class="figure">
+  <svg viewBox="0 0 760 326" width="760" height="326" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+    <defs>
+      <marker id="sa" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#0284c7"/>
+      </marker>
+      <marker id="sb" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#16a34a"/>
+      </marker>
+      <marker id="sc" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#d97706"/>
+      </marker>
+    </defs>
+
+    <!-- Column headers -->
+    <rect x="20" y="8" width="120" height="28" rx="4" fill="#0f172a"/><text x="80" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">Visual Studio</text>
+    <rect x="210" y="8" width="130" height="28" rx="4" fill="#0284c7"/><text x="275" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">dbg_adapter.exe</text>
+    <rect x="415" y="8" width="130" height="28" rx="4" fill="#16a34a"/><text x="480" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">dbg_agent.exe</text>
+    <rect x="615" y="8" width="125" height="28" rx="4" fill="#d97706"/><text x="677" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">Target (Wine)</text>
+
+    <!-- Lifelines -->
+    <line x1="80" y1="36" x2="80" y2="318" stroke="#94a3b8" stroke-dasharray="4,3"/>
+    <line x1="275" y1="36" x2="275" y2="318" stroke="#94a3b8" stroke-dasharray="4,3"/>
+    <line x1="480" y1="36" x2="480" y2="318" stroke="#94a3b8" stroke-dasharray="4,3"/>
+    <line x1="677" y1="36" x2="677" y2="318" stroke="#94a3b8" stroke-dasharray="4,3"/>
+
+    <!-- Steps -->
+    <line x1="80" y1="54" x2="272" y2="54" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="176" y="50" text-anchor="middle" font-size="8.2" fill="#0f172a">1. launch + setBreakpoints (d3d12.cpp:234)</text>
+
+    <line x1="275" y1="74" x2="477" y2="74" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="376" y="70" text-anchor="middle" font-size="8.2" fill="#0f172a">2. Hello + Launch(DEBUG_PROCESS)</text>
+
+    <line x1="480" y1="92" x2="674" y2="92" stroke="#16a34a" stroke-width="1.5" marker-end="url(#sb)"/>
+    <text x="577" y="88" text-anchor="middle" font-size="8.2" fill="#15803d">3. Launcher spawns Game</text>
+
+    <line x1="677" y1="116" x2="483" y2="116" stroke="#d97706" stroke-width="1.5" marker-end="url(#sc)"/>
+    <text x="580" y="112" text-anchor="middle" font-size="8.2" font-weight="700" fill="#b45309">4. LOAD_DLL(d3d12.dll) [pre-DllMain]</text>
+
+    <line x1="480" y1="136" x2="278" y2="136" stroke="#16a34a" stroke-width="1.5" marker-end="url(#sb)"/>
+    <text x="379" y="132" text-anchor="middle" font-size="8.2" fill="#15803d">5. EvtModuleLoad + TargetDllLoaded pause</text>
+
+    <rect x="200" y="143" width="150" height="22" rx="3" fill="#f0f9ff" stroke="#0284c7"/>
+    <text x="275" y="157" text-anchor="middle" font-size="7.8" font-weight="700" fill="#0369a1">Load d3d12.pdb (DIA) &rarr; VA</text>
+
+    <line x1="275" y1="178" x2="477" y2="178" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="376" y="174" text-anchor="middle" font-size="8.2" fill="#0f172a">6. SetBreakpoint(VA) + Continue</text>
+
+    <line x1="275" y1="196" x2="83" y2="196" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="179" y="192" text-anchor="middle" font-size="8.2" fill="#0369a1">7. breakpoint event (verified: true)</text>
+
+    <line x1="677" y1="218" x2="483" y2="218" stroke="#d97706" stroke-width="1.5" marker-end="url(#sc)"/>
+    <text x="580" y="214" text-anchor="middle" font-size="8.2" font-weight="700" fill="#991b1b">8. Executes 0xCC @ line 234!</text>
+
+    <line x1="480" y1="236" x2="278" y2="236" stroke="#16a34a" stroke-width="1.5" marker-end="url(#sb)"/>
+    <text x="379" y="232" text-anchor="middle" font-size="8.2" fill="#15803d">9. EvtStopped(Breakpoint + X64Regs+XMM)</text>
+
+    <line x1="275" y1="254" x2="83" y2="254" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="179" y="250" text-anchor="middle" font-size="8.2" fill="#0369a1">10. stopped &harr; stackTrace / locals (cached!)</text>
+
+    <line x1="80" y1="278" x2="272" y2="278" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="176" y="274" text-anchor="middle" font-size="8.2" font-weight="700" fill="#0f172a">11. User presses F10 (next)</text>
+
+    <line x1="275" y1="296" x2="477" y2="296" stroke="#0284c7" stroke-width="1.5" marker-end="url(#sa)"/>
+    <text x="376" y="292" text-anchor="middle" font-size="8.2" fill="#0f172a">12. StepRange(lineStart..End, funcStart..End)</text>
+
+    <line x1="480" y1="312" x2="278" y2="312" stroke="#16a34a" stroke-width="1.5" marker-end="url(#sb)"/>
+    <text x="379" y="308" text-anchor="middle" font-size="8.2" fill="#15803d">13. Local step loop (~2.5 ms) &rarr; EvtStopped</text>
+  </svg>
+  <div class="fig-cap">Figure 4.1 &mdash; Message sequence for deferred DLL breakpoints, hit inspection, and single-RPC <code>F10</code> stepping.</div>
+</div>
+
+<h2>4.1 Clean Detach (Leaving the Game Alive, <code>B9</code>)</h2>
+<p>
+  Detaching cleanly (<code>disconnect(terminateDebuggee=false)</code>) is surprisingly subtle on Windows. If you simply
+  restore all <code>0xCC</code> bytes and immediately call <code>DebugActiveProcessStop(pid)</code>, any sibling thread whose
+  <code>EXCEPTION_BREAKPOINT</code> was already queued in the kernel &mdash; or an in-flight <code>ntdll!DbgUiRemoteBreakin</code>
+  thread from attach &mdash; will crash the detached game with <code>0x80000003</code> (<code>STATUS_BREAKPOINT</code>)!
+</p>
+<p>
+  ValkyrieDbg's Protocol v3 <code>Detach</code> RPC prevents this in 5 steps:
+  (1) unpatch every active breakpoint and record its address in <code>recentlyRemovedBreakpoints</code>;
+  (2) clear Trap Flags on every thread and resume suspended threads;
+  (3) call <code>ContinueDebugEvent</code> so the process isn't left frozen;
+  (4) run a <strong>150&nbsp;ms drain loop</strong> absorbing any queued stale <code>0xCC</code> hits (rewinding their <code>RIP</code>) and initial break-ins;
+  (5) call <code>DebugSetProcessKillOnExit(FALSE)</code> followed by <code>DebugActiveProcessStop(pid)</code>.
+</p>
+
+<!-- ==================== CHAPTER 5 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 05 &bull; Internals Deep Dive</div>
+<h1>x64 Stack Unwinding (<code>.pdata</code> &amp; <code>.xdata</code>)</h1>
+
+<p>
+  When the debugger pauses inside <code>DrawInstanced()</code>, the CPU only tells you the <em>top</em> frame's registers
+  (<code>RIP</code> and <code>RSP</code>). How does Visual Studio reconstruct the entire 10-frame Call Stack all the way back
+  to <code>main()</code> &mdash; and even display <em>caller</em> local variables?
+</p>
+<p>
+  On old 32-bit x86 code, functions linked <code>EBP</code> pointers into a linked list. On 64-bit Windows (x64 ABI), compilers
+  almost never maintain a frame pointer chain (called <strong>Frame Pointer Omission / FPO</strong>). Instead, the MSVC compiler
+  writes exact mathematical undo recipes into two PE sections of every <code>.exe</code> and <code>.dll</code>:
+</p>
+<ul>
+  <li><strong><code>.pdata</code> (Exception Directory):</strong> A sorted array of 12-byte <code>RUNTIME_FUNCTION</code> entries:
+    <code>{ uint32_t BeginRVA, EndRVA, UnwindDataRVA }</code>. Given any <code>RIP</code> inside a module, we binary-search
+    <code>RVA = RIP - moduleBase</code> in <em>O</em>(log <em>N</em>) to find its function entry.</li>
+  <li><strong><code>.xdata</code> (<code>UNWIND_INFO</code>):</strong> Pointed to by <code>UnwindDataRVA</code>. Contains a list of
+    <code>UNWIND_CODE</code> records describing every stack-modifying instruction in the function's <strong>prolog</strong>
+    (e.g., <em>"at offset +4 pushed <code>RBX</code>; at offset +8 subtracted <code>0x40</code> from <code>RSP</code>"</em>).</li>
+</ul>
+
+<div class="figure">
+  <svg viewBox="0 0 760 198" width="760" height="198" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+    <defs>
+      <marker id="au" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#0284c7"/>
+      </marker>
+    </defs>
+
+    <!-- Box 1: .pdata -->
+    <rect x="8" y="14" width="218" height="168" rx="5" fill="#f8fafc" stroke="#475569" stroke-width="1.4"/>
+    <text x="117" y="33" text-anchor="middle" font-size="10" font-weight="700" fill="#0f172a">1. .pdata Table (sorted)</text>
+    <rect x="20" y="44" width="194" height="24" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="27" y="60" font-size="8" fill="#64748b" font-family="Consolas, monospace">0xC000..0xC150 -&gt; 0x3A100</text>
+    <rect x="20" y="74" width="194" height="36" rx="3" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.5"/>
+    <text x="27" y="89" font-size="8.2" font-weight="700" fill="#0369a1" font-family="Consolas, monospace">0xC160..0xC231 (MATCH!)</text>
+    <text x="27" y="103" font-size="8" fill="#0369a1" font-family="Consolas, monospace">UnwindDataRVA = 0x3A140</text>
+    <rect x="20" y="116" width="194" height="24" rx="3" fill="#ffffff" stroke="#cbd5e1"/>
+    <text x="27" y="132" font-size="8" fill="#64748b" font-family="Consolas, monospace">0xC240..0xC310 -&gt; 0x3A190</text>
+    <text x="117" y="164" text-anchor="middle" font-size="7.8" fill="#475569">No entry? = Leaf function!</text>
+    <text x="117" y="175" text-anchor="middle" font-size="7.8" fill="#475569">RetAddr is right at [RSP]</text>
+
+    <!-- Box 2: .xdata -->
+    <rect x="262" y="14" width="232" height="168" rx="5" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.4"/>
+    <text x="378" y="33" text-anchor="middle" font-size="10" font-weight="700" fill="#0369a1">2. .xdata UNWIND_INFO</text>
+    <text x="274" y="51" font-size="8.2" fill="#334155" font-family="Consolas, monospace">PrologSize=0x12, FrameReg=RBP(5)</text>
+    <text x="274" y="64" font-size="8.2" fill="#334155" font-family="Consolas, monospace">FrameOffset=0x20 (2 * 16)</text>
+    <rect x="274" y="74" width="208" height="24" rx="3" fill="#ffffff" stroke="#bae6fd"/>
+    <text x="281" y="90" font-size="8.1" fill="#0f172a" font-family="Consolas, monospace">+0x10: UWOP_SET_FPREG</text>
+    <rect x="274" y="102" width="208" height="24" rx="3" fill="#ffffff" stroke="#bae6fd"/>
+    <text x="281" y="118" font-size="8.1" fill="#0f172a" font-family="Consolas, monospace">+0x08: UWOP_ALLOC_SMALL (0x40)</text>
+    <rect x="274" y="130" width="208" height="24" rx="3" fill="#ffffff" stroke="#bae6fd"/>
+    <text x="281" y="146" font-size="8.1" fill="#0f172a" font-family="Consolas, monospace">+0x02: UWOP_PUSH_NONVOL (RBP)</text>
+    <text x="378" y="172" text-anchor="middle" font-size="7.8" fill="#0369a1">Cached permanently per module!</text>
+
+    <!-- Box 3: Math -->
+    <rect x="530" y="14" width="222" height="168" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4"/>
+    <text x="641" y="33" text-anchor="middle" font-size="10" font-weight="700" fill="#15803d">3. Replay Undo in Reverse</text>
+    <text x="542" y="53" font-size="8.2" fill="#1e293b">Only apply codes with</text>
+    <text x="542" y="66" font-size="8.2" font-family="Consolas, monospace" fill="#15803d">codeOffset &lt;= (RVA - BeginRVA)</text>
+    <line x1="542" y1="74" x2="740" y2="74" stroke="#bbf7d0"/>
+    <text x="542" y="90" font-size="8.1" font-family="Consolas, monospace" fill="#0f172a">a) RSP = RBP - 0x20 (SET_FPREG)</text>
+    <text x="542" y="106" font-size="8.1" font-family="Consolas, monospace" fill="#0f172a">b) RSP += 0x40      (ALLOC)</text>
+    <text x="542" y="122" font-size="8.1" font-family="Consolas, monospace" fill="#0f172a">c) RBP = [RSP]; RSP += 8</text>
+    <line x1="542" y1="132" x2="740" y2="132" stroke="#bbf7d0"/>
+    <text x="542" y="148" font-size="8.3" font-weight="700" fill="#166534" font-family="Consolas, monospace">Caller RIP = [RSP]</text>
+    <text x="542" y="163" font-size="8.3" font-weight="700" fill="#166534" font-family="Consolas, monospace">Caller RSP = RSP + 8</text>
+    <text x="542" y="177" font-size="7.8" fill="#475569">Repeat for next frame up!</text>
+
+    <line x1="226" y1="92" x2="259" y2="92" stroke="#0284c7" stroke-width="1.8" marker-end="url(#au)"/>
+    <line x1="494" y1="92" x2="527" y2="92" stroke="#0284c7" stroke-width="1.8" marker-end="url(#au)"/>
+  </svg>
+  <div class="fig-cap">Figure 5.1 &mdash; One step of <code>SymbolManager::UnwindOneFrame</code> in <code>adapter/dia_symbols.cpp</code>.</div>
+</div>
+
+<h2>5.1 Unwind Opcodes &amp; Tricky Real-World Cases</h2>
+<table>
+  <thead>
+    <tr><th style="width:24%;">Unwind Code / Case</th><th style="width:38%;">What the Prolog Did</th><th style="width:38%;">How ValkyrieDbg Undoes It</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>UWOP_PUSH_NONVOL</code></td>
+      <td>Pushed callee-saved reg (<code>RBX, RBP, RSI, RDI, R12..R15</code>).</td>
+      <td>Reads 8 bytes at <code>[RSP]</code> back into that register, then <code>RSP += 8</code> (preserving caller locals!).</td>
+    </tr>
+    <tr>
+      <td><code>UWOP_ALLOC_SMALL</code> / <code>UWOP_ALLOC_LARGE</code></td>
+      <td><code>sub rsp, N</code> (including 8&nbsp;KB+ <code>__chkstk</code> frames).</td>
+      <td>Adds <code>N</code> back to <code>RSP</code> (<code>LARGE</code> reads 16-bit scaled or 32-bit exact slot).</td>
+    </tr>
+    <tr>
+      <td><code>UWOP_SAVE_NONVOL</code> / <code>_FAR</code></td>
+      <td><code>mov [rsp + off], reg</code> (saved via <code>MOV</code>, not <code>PUSH</code>).</td>
+      <td>Reads 8 bytes at <code>saveBaseRsp + off</code> into <code>reg</code> without changing <code>RSP</code>.</td>
+    </tr>
+    <tr>
+      <td><code>UWOP_SET_FPREG</code> (<code>B15</code> fix!)</td>
+      <td>Dynamic stack alignment (AVX <code>alignas(32)</code> or <code>_alloca</code>) sets <code>RBP = RSP + FrameOffset*16</code>.</td>
+      <td>Pre-scans to compute <code>saveBaseRsp = FrameReg - FrameOffset*16</code> for <code>SAVE_NONVOL</code>, then restores <code>RSP = saveBaseRsp</code> in reverse order without prematurely clobbering <code>RSP</code>!</td>
+    </tr>
+    <tr>
+      <td><strong>Leaf Function</strong> (no <code>.pdata</code>)</td>
+      <td>Tiny helper that never modifies <code>RSP</code> or calls anything.</td>
+      <td>Return address is sitting directly at <code>[RSP]</code>; <code>Caller RIP = [RSP]</code>, <code>Caller RSP = RSP + 8</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>Chained Unwind Info</strong></td>
+      <td>Cold/hot split functions with <code>UNW_FLAG_CHAININFO</code>.</td>
+      <td>Follows the chained <code>RUNTIME_FUNCTION</code> pointer at the end of the code array until the root prolog completes.</td>
+    </tr>
+  </tbody>
+</table>
+
+<!-- ==================== CHAPTER 6 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 06 &bull; Symbols &amp; Optimized Code</div>
+<h1>PDB Symbols, DIA SDK &amp; <code>/O2</code> Optimized Debugging</h1>
+
+<h2>6.1 Loading PDBs Without Admin Rights &amp; GUID/Age Verification</h2>
+<p>
+  Normally, Microsoft's <strong>DIA SDK</strong> (<code>msdia140.dll</code>) requires running <code>regsvr32</code> as Administrator.
+  ValkyrieDbg avoids that completely: it bundles <code>msdia140.dll</code> right beside <code>dbg_adapter.exe</code> and loads it
+  directly via <code>LoadLibraryW</code> + <code>DllGetClassObject(CLSID_DiaSource)</code> (zero registry edits).
+</p>
+<p>
+  When a DLL loads, the agent sends the 16-byte <strong>CodeView RSDS GUID</strong> and <strong>Age</strong> stamped into the DLL's
+  PE debug directory by the linker. After opening the <code>.pdb</code> file, <code>SymbolManager::OnModuleLoad</code> compares them
+  against <code>IDiaSymbol::get_guid</code> / <code>get_age</code> &mdash; immediately warning the user (and logging
+  <code>pdb_guid_mismatch</code> in the Flight Recorder) if a stale PDB was accidentally picked up!
+</p>
+
+<h2>6.2 Source Line Resolution, Duplicate Filenames &amp; Inlined Templates</h2>
+<p>
+  Turning a Visual Studio breakpoint <code>(filePath, line)</code> into executable virtual addresses in <code>ResolveSourceLineAll</code>
+  handles four subtle real-world cases:
+</p>
+<ol>
+  <li><strong>2-Pass Exact-Path Disambiguation:</strong> If both <code>d3d12_sub/shared_util.cpp</code> and
+    <code>dxgi_sub/shared_util.cpp</code> are loaded, Pass 1 requires a normalized full-path suffix match; Pass 2 falls back to
+    basename matching only when source paths moved across machines (e.g., build server vs local checkout).</li>
+  <li><strong>Forward Comment/Blank-Line Snapping:</strong> DIA's <code>findLinesByLinenum</code> snaps <em>backward</em> into the
+    previous statement. ValkyrieDbg probes forward up to <strong>+15 lines</strong> so breakpoints on comments snap forward just like
+    native Visual Studio.</li>
+  <li><strong>Multi-Site Inlined Templates (<code>B8</code>):</strong> A function in a shared header (<code>shared_inline.hpp</code>)
+    or a <code>__forceinline</code> template under <code>/O2</code> can be compiled into <em>multiple</em> machine code sites across
+    functions or DLLs. <code>ResolveSourceLineAll</code> enumerates <strong>all</strong> <code>IDiaLineNumber</code> matches
+    <em>plus</em> <code>IDiaSession::findInlineeLinesByLinenum</code> and patches every site.</li>
+  <li><strong>Strict Upper Snap Bound (<code>B24</code> / <code>B25</code>):</strong> Under <code>/O2</code>, DIA's line queries can
+    wildly jump &gt;100 lines into an unrelated function! Enforcing <code>actualLine &gt;= line &amp;&amp; actualLine &lt;= line + 15</code>
+    on <em>both</em> <code>findLinesByLinenum</code> and <code>findInlineeLinesByLinenum</code> eliminates bogus distant bindings.</li>
+</ol>
+
+<h2>6.3 The <code>/O2</code> Variable Breakthrough: Live-Range Register Decoding</h2>
+<div class="callout callout-green">
+  <div class="callout-title">Why Debug-Mode Symbol Code Breaks Under <code>/O2</code> &mdash; And How We Fixed It (<code>B16</code>)</div>
+  <p>
+    In unoptimized <code>/Od</code> builds, MSVC spills every parameter and local onto the stack (<code>LocIsRegRel</code> relative to
+    <code>RSP</code> or <code>RBP</code>). Under <strong><code>/O2</code> optimization</strong>, MSVC keeps parameters and locals in CPU
+    registers &mdash; and moves them between registers as the function executes!
+  </p>
+  <p style="margin:0;">
+    If you query DIA with <code>funcSym-&gt;findChildren(SymTagData)</code>, DIA returns the <em>unwritten</em> x64 shadow-space stack
+    slot (reading garbage like <code>5.18e-318</code> for a <code>double</code>!). Switching to
+    <strong><code>funcSym-&gt;findChildrenExByVA(SymTagData, nullptr, nsNone, frame.rip)</code></strong> asks DIA for the exact
+    <strong>live-range location valid at the current <code>RIP</code></strong> &mdash; returning <code>LocIsEnregistered</code> with
+    CodeView register IDs such as <code>CV_AMD64_XMM0L</code> (64-bit <code>double</code>), <code>CV_AMD64_XMM0_0</code> (32-bit
+    <code>float</code>), or <code>CV_AMD64_R9B</code> (8-bit <code>uint8_t</code>). Pairing this with
+    <code>CONTEXT_FLOATING_POINT</code> (<code>xmmLow[0..15]</code> in Protocol v3) gives accurate <code>/O2</code> local inspection!
+  </p>
+</div>
+
+<h2>6.4 Complete C++ Type &amp; Expression Support</h2>
+<p>
+  <code>SymbolManager</code> handles the full gamut of real D3D12 / C++ types inside <code>FormatTypedValue</code>,
+  <code>ExpandVariableHandle</code>, and <code>EvaluateExpression</code>:
+</p>
+<ul>
+  <li><strong>Typedefs &amp; Aliases (<code>B3</code>):</strong> Recursively unwraps <code>SymTagTypedef</code> chains (e.g., <code>UINT64</code>, <code>HRESULT</code>, <code>D3D12_GPU_VIRTUAL_ADDRESS</code>).</li>
+  <li><strong>Bitfields (<code>B1</code>):</strong> Extracts <code>LocIsBitField</code> using <code>bitPosition</code> + <code>length</code> with proper signed sign-extension.</li>
+  <li><strong>Wide Strings (<code>B2</code>):</strong> Previews both <code>const char*</code> and <code>const wchar_t*</code> (<code>LPCWSTR</code>) safely with null checks and length truncation.</li>
+  <li><strong>Lexical Shadowing (<code>B4</code>) &amp; Base-Class / Static Lookup (<code>B5</code>):</strong> Walks innermost <code>SymTagBlock</code> scopes before outer function scope; traverses <code>[BaseClass]</code> hierarchies on <code>this-&gt;</code> and derived structs; falls back to file-<code>static</code> / global <code>LocIsStatic</code> symbols.</li>
+  <li><strong>Pointer Indexing vs References (<code>B6</code>):</strong> Supports <code>ptr[i]</code> indexing on raw pointers (<code>fromPointer = !isRef</code>) while cleanly rejecting invalid <code>ref[0]</code> on C++ references (<code>T&amp;</code>).</li>
+  <li><strong>JSON Safety (<code>B20</code>):</strong> Guards non-finite floats (<code>NaN</code>/<code>Inf</code>) in <code>json.hpp</code> and decodes UTF-16 surrogate pairs (emoji / supplemental Unicode).</li>
+</ul>
+
+<!-- ==================== CHAPTER 7 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 07 &bull; Speed &amp; Concurrency</div>
+<h1>Hard Stepping, Multi-Threading &amp; 2.5&nbsp;ms Wine Speed</h1>
+
+<h2>7.1 Performance Engineering: 1,233&nbsp;ms &rarr; 2.5&nbsp;ms in WSL2 Wine</h2>
+<p>
+  Our very first working prototype took <strong>1,233&nbsp;ms</strong> for a single <code>stackTrace</code> and
+  <strong>&gt;200&nbsp;ms</strong> for <code>F10</code> inside WSL2 Wine. Profiling revealed four bottlenecks &mdash; fixing all four
+  brought steady-state WSL2 Wine 9.0 latency down to <strong>p50 = 2.60&nbsp;ms</strong> per <code>F10</code> step:
+</p>
+
+<table>
+  <thead>
+    <tr><th style="width:24%;">Optimization</th><th style="width:38%;">Root Cause It Eliminated</th><th style="width:38%;">Implementation in ValkyrieDbg</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>1. Single-<code>send()</code> Coalescing</strong></td>
+      <td>Calling <code>send(header)</code> then <code>send(payload)</code> triggers Linux's 40&nbsp;ms TCP Delayed ACK on <em>every single RPC</em>.</td>
+      <td><code>tcp_server.cpp</code> &amp; <code>tcp_client.cpp</code> copy <code>FrameHeader + payload</code> into one buffer and issue one <code>send()</code> with <code>TCP_NODELAY</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>2. Embedded Stop Regs</strong></td>
+      <td>Every stop immediately triggered a <code>GetRegs</code> RPC round-trip before unwinding or stepping.</td>
+      <td><code>EvtStopped</code> embeds <code>X64Regs</code> (including <code>xmmLow[16]</code>); adapter pre-populates <code>m_cachedRegsByTid</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>3. 4&nbsp;KB Page + <code>.xdata</code> Caches</strong></td>
+      <td>Unwinding + inspecting 15 locals issued 30&ndash;60 tiny 4-byte/8-byte <code>ReadMemory</code> RPCs.</td>
+      <td><code>ReadMemoryCached</code> fetches 4&nbsp;KB aligned pages once per stop (cleared on resume); static PE <code>.xdata</code> is cached permanently.</td>
+    </tr>
+    <tr>
+      <td><strong>4. Agent-Side <code>StepRange</code></strong></td>
+      <td>Stepping a 12-instruction C++ line sent 12 separate <code>SingleStep</code> TCP round-trips.</td>
+      <td>Adapter sends <code>[lineStart, lineEnd)</code> + <code>[funcStart, funcEnd)</code> once; agent loops hardware single-steps locally inside Wine!</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>7.2 Making <code>F10</code> (Step Over) &amp; <code>Shift+F11</code> (Step Out) Bulletproof</h2>
+<ul>
+  <li><strong>Prolog Safety in <code>StepRange</code>:</strong> A naive debugger detects a function <code>CALL</code> by checking
+    <code>RSP &lt; startRSP</code>. That immediately breaks on function prologs (e.g., <code>main()</code> executing
+    <code>sub rsp, 0x180</code>), causing <code>F10</code> to read garbage as a return address and run to completion! ValkyrieDbg
+    verifies <em>all three</em> conditions: <code>(outsideFunc || ip == funcStart)</code> <strong>AND</strong>
+    <code>sp + 8 == prevSp</code> <strong>AND</strong> <code>retAddr &isin; [funcStart, funcEnd)</code>.</li>
+  <li><strong>Recursive <code>F10</code> &amp; <code>Shift+F11</code> (<code>B7</code> / <code>B19</code>):</strong> In a recursive function,
+    inner calls return to the <em>exact same</em> return address with a deeper stack pointer (<code>sp &lt; rangeCallSp</code> for
+    <code>F10</code>, or <code>sp &lt;= startSp</code> / wrong thread for <code>Shift+F11</code>). Both agent and adapter keep the
+    temporary return breakpoint armed and silently continue until the originating thread returns to the caller's stack depth!</li>
+  <li><strong>Symbol-Less Stepping (<code>B27</code>):</strong> If the user presses <code>F10</code>/<code>F11</code> while stopped
+    inside a system DLL without PDBs (e.g., <code>KERNELBASE.dll</code>), <code>startFile.empty()</code> is true &mdash; the
+    adapter now stops cleanly after 1 machine instruction instead of spinning 256 frozen single-steps inside OS exception dispatchers.</li>
+</ul>
+
+<h2>7.3 Concurrency &amp; Multi-Thread Hazards</h2>
+<div class="two-col">
+  <div class="card">
+    <h3>Deadlock-Aware Break All (<code>Pause</code>)</h3>
+    <p style="margin:0;">
+      <code>DebugBreakProcess</code> injects a synthetic OS thread inside <code>ntdll!DbgBreakPoint</code>. Instead of showing
+      the user a useless assembly tab, <code>DapServerT</code> scans all sibling threads first for top-frame target code, then
+      unwinds up to 8 frames to focus a thread deadlocked in <code>WaitForSingleObject</code>/<code>Sleep</code> called from your DLL.
+      If <code>Pause()</code> arrives during an internal micro-pause (<code>Entry</code> / <code>TargetDllLoaded</code>),
+      <code>m_pendingBreakOnResume</code> latches it and fires immediately upon resume (<code>B22</code>).
+    </p>
+  </div>
+  <div class="card">
+    <h3>Orphaned Trap Flag Hazard (<code>B26</code>)</h3>
+    <p style="margin:0;">
+      When stepping Thread B while Thread A sits on a breakpoint, Thread B might already have a queued <code>0xCC</code> exception
+      waiting in the kernel. <code>StepRange(B)</code> sets <code>EFlags.TF = 1</code> on B; Windows immediately delivers B's
+      queued <code>0xCC</code>, cancelling <code>rangeStepping</code>. If <code>TF</code> isn't cleared right then, resuming later
+      fires an orphaned <code>EXCEPTION_SINGLE_STEP</code> and stalls the process! <code>ClearRangeStep()</code> and the
+      breakpoint handler now always clear stale Trap Flags.
+    </p>
+  </div>
+</div>
+
+<!-- ==================== CHAPTER 8 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 08 &bull; Software Architecture</div>
+<h1>The C++20 Traits-Bundle Dependency Injection Pattern</h1>
+
+<p>
+  Most C++ debuggers either hardcode OS/CPU calls everywhere (making new architectures and unit tests painful) or wrap every
+  layer in classic OOP <code>virtual</code> base classes (adding vtable overhead and heap allocations across hot paths).
+  ValkyrieDbg uses a modernized <strong>C++20 Traits-Bundle</strong> pattern &mdash; inspired by GPU driver hardware-family polymorphism &mdash;
+  adapted specifically for stateful debugger components:
+</p>
+
+<ol>
+  <li><strong>Stateful member instances (not all-<code>static</code>):</strong> Debugger layers own runtime state (handles, breakpoint tables, sockets, caches). Each top-level engine instantiates its traits-wired components as concrete member objects (<code>Backend m_backend;</code>, <code>SymbolEngine m_symbols;</code>, <code>DapTransport m_transport;</code>).</li>
+  <li><strong>Plain leaf aliases:</strong> Bottom-level traits that don't reach back into <code>Traits</code> use plain type aliases (<code>using Arch = X64Arch;</code>), not template aliases.</li>
+  <li><strong>Layered, acyclic C++20 <code>concepts</code>:</strong> Lower layers <em>never</em> constrain on the top-level bundle (which would cause concept constraint recursion!). Instead, <code>Win32ProcessBackend&lt;HasArch Traits&gt;</code> only requires <code>HasArch&lt;T&gt;</code>, enforcing a strict bottom-up DAG.</li>
+  <li><strong>Short-circuit diagnostics &amp; <code>static_assert</code>:</strong> Separating <code>requires { typename ...; } &amp;&amp; Concept&lt;...&gt;</code> produces crisp compiler errors, and every traits struct is verified immediately with <code>static_assert(AgentTraits&lt;...&gt;)</code>.</li>
+  <li><strong>Inheritance-based overrides:</strong> Test configurations inherit from production traits and swap only what they mock &mdash; giving zero-overhead compile-time DI and <strong>80&nbsp;ms in-memory unit tests</strong>!</li>
+</ol>
+
+<div class="figure">
+  <svg viewBox="0 0 760 226" width="760" height="226" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, Arial, sans-serif">
+    <defs>
+      <marker id="at" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L7,3 z" fill="#0284c7"/>
+      </marker>
+    </defs>
+
+    <!-- Bottom Leaf Layer -->
+    <rect x="235" y="168" width="290" height="46" rx="5" fill="#0f172a"/>
+    <text x="380" y="187" text-anchor="middle" font-size="9.5" font-weight="700" fill="#38bdf8">Leaf Concept: ArchConcept &rarr; HasArch&lt;T&gt;</text>
+    <text x="380" y="203" text-anchor="middle" font-size="8.2" fill="#e2e8f0" font-family="Consolas, monospace">X64Arch (1B 0xCC) | SyntheticArm64Arch (4B BRK)</text>
+
+    <!-- Mid Layer Left: Agent -->
+    <rect x="14" y="88" width="260" height="54" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4"/>
+    <text x="144" y="106" text-anchor="middle" font-size="9.2" font-weight="700" fill="#15803d">HasProcessBackend&lt;T&gt;</text>
+    <text x="144" y="121" text-anchor="middle" font-size="8" fill="#1e293b" font-family="Consolas, monospace">Win32ProcessBackend&lt;HasArch&gt;</text>
+    <text x="144" y="134" text-anchor="middle" font-size="8" fill="#15803d" font-family="Consolas, monospace">MockProcessBackend&lt;HasArch&gt;</text>
+
+    <!-- Mid Layer Right: Adapter -->
+    <rect x="304" y="88" width="442" height="54" rx="5" fill="#f0f9ff" stroke="#0284c7" stroke-width="1.4"/>
+    <text x="525" y="106" text-anchor="middle" font-size="9.2" font-weight="700" fill="#0369a1">HasAgentClient &amp;&amp; HasSymbolEngine &amp;&amp; HasDapTransport</text>
+    <text x="525" y="121" text-anchor="middle" font-size="8" fill="#1e293b" font-family="Consolas, monospace">TcpAgentClient | DiaSymbolEngine | StdioDapTransport</text>
+    <text x="525" y="134" text-anchor="middle" font-size="8" fill="#0369a1" font-family="Consolas, monospace">MockAgentClient | MockSymbolEngine | MemoryDapTransport</text>
+
+    <!-- Top Layer Left -->
+    <rect x="14" y="12" width="260" height="52" rx="5" fill="#ffffff" stroke="#16a34a" stroke-width="1.6"/>
+    <text x="144" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">DebugSessionT&lt;AgentTraits&gt;</text>
+    <text x="144" y="45" text-anchor="middle" font-size="8" fill="#475569" font-family="Consolas, monospace">WinX64AgentTraits</text>
+    <text x="144" y="57" text-anchor="middle" font-size="8" fill="#15803d" font-family="Consolas, monospace">TestX64AgentTraits : WinX64AgentTraits</text>
+
+    <!-- Top Layer Right -->
+    <rect x="304" y="12" width="442" height="52" rx="5" fill="#ffffff" stroke="#0284c7" stroke-width="1.6"/>
+    <text x="525" y="30" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">DapServerT&lt;AdapterTraits&gt;</text>
+    <text x="525" y="45" text-anchor="middle" font-size="8" fill="#475569" font-family="Consolas, monospace">WinX64AdapterTraits</text>
+    <text x="525" y="57" text-anchor="middle" font-size="8" fill="#0369a1" font-family="Consolas, monospace">TestX64AdapterTraits : WinX64AdapterTraits</text>
+
+    <!-- Upward dependency arrows -->
+    <line x1="305" y1="168" x2="180" y2="144" stroke="#0284c7" stroke-width="1.5" marker-end="url(#at)"/>
+    <line x1="455" y1="168" x2="525" y2="144" stroke="#0284c7" stroke-width="1.5" marker-end="url(#at)"/>
+    <line x1="144" y1="88" x2="144" y2="66" stroke="#0284c7" stroke-width="1.5" marker-end="url(#at)"/>
+    <line x1="525" y1="88" x2="525" y2="66" stroke="#0284c7" stroke-width="1.5" marker-end="url(#at)"/>
+  </svg>
+  <div class="fig-cap">Figure 8.1 &mdash; Strictly acyclic bottom-up C++20 concept hierarchy across <code>protocol/</code>, <code>agent/</code>, <code>adapter/</code>, and <code>tests/</code>.</div>
+</div>
+
+<h3>Concrete Wiring Example (from ValkyrieDbg)</h3>
+<pre><code>// Production Traits (agent/win32_process_backend.hpp)
+struct WinX64AgentTraits {
+    using Arch = X64Arch;                                       // plain leaf alias
+    template &lt;typename T&gt; using ProcessBackend = Win32ProcessBackend&lt;T&gt;;
+};
+static_assert(AgentTraits&lt;WinX64AgentTraits&gt;);
+
+// Test Override (tests/mock_process_backend.hpp) — inherits Arch, swaps ONLY ProcessBackend!
+struct TestX64AgentTraits : WinX64AgentTraits {
+    template &lt;typename T&gt; using ProcessBackend = MockProcessBackend&lt;T&gt;;
+};
+static_assert(AgentTraits&lt;TestX64AgentTraits&gt;);</code></pre>
+<p>
+  Because <code>DebugSessionT&lt;Traits&gt;</code> stores breakpoint backups as
+  <code>std::array&lt;std::byte, Arch::kBreakpointSize&gt;</code> and masks all <code>kBreakpointSize</code> bytes in
+  <code>ReadMemory</code>, our <code>tests/unit_tests.cpp</code> already proves that both 1-byte x64 <code>0xCC</code> and
+  4-byte ARM64 <code>BRK #0xF000</code> (<code>SyntheticArm64Arch</code>) compile and execute through the exact same
+  <code>DebugSessionT</code> code with zero runtime branches!
+</p>
+
+<!-- ==================== CHAPTER 9 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 09 &bull; Next Milestone</div>
+<h1>Stage 3 Blueprint: ARM64EC &amp; Android Wine (<code>adb forward</code>)</h1>
+
+<p>
+  <strong>ARM64EC</strong> ("Emulation Compatible") is Microsoft's hybrid ABI that lets an unmodified x64 Windows game
+  <code>.exe</code> run under x64 emulation while calling directly into your native ARM64EC-compiled <code>d3d12.dll</code>
+  inside the <strong>same process</strong>. Because we built ValkyrieDbg with <code>ArchConcept</code> and TCP transport from day one,
+  porting to Android Wine over <code>adb forward tcp:47110 tcp:47110</code> slots cleanly into 5 steps:
+</p>
+
+<table>
+  <thead>
+    <tr><th style="width:6%;">#</th><th style="width:26%;">Subsystem</th><th style="width:68%;">Exact Design Changes for ARM64EC</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>1</strong></td>
+      <td><strong>Wire Protocol v4</strong><br><code>protocol/wire_protocol.hpp</code></td>
+      <td>Add <code>Arm64Regs</code> (<code>x[29]</code>, <code>fp</code>, <code>lr</code>, <code>sp</code>, <code>pc</code>, <code>cpsr</code>, <code>vLow[32]</code>) alongside <code>X64Regs</code>. <code>TargetArch::ARM64EC = 2</code> is already defined.</td>
+    </tr>
+    <tr>
+      <td><strong>2</strong></td>
+      <td><strong>CHPE CodeMap Inspection</strong><br><code>agent/pe_inspector.cpp</code></td>
+      <td>Parse <code>IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG</code> &rarr; <code>CHPEMetadataPointer</code> &rarr; <code>IMAGE_ARM64EC_METADATA</code> (<code>CodeMap</code>). This tells the agent whether any given RVA is <strong>x64 emulated code</strong> or <strong>ARM64EC native code</strong>!</td>
+    </tr>
+    <tr>
+      <td><strong>3</strong></td>
+      <td><strong>Hybrid Breakpoints &amp; Stepping</strong><br><code>agent/win32_process_backend.hpp</code></td>
+      <td>Use 1-byte <code>0xCC</code> in x64 CodeMap ranges and 4-byte <code>0xD43E0000</code> (<code>BRK #0xF000</code>) in ARM64EC ranges. Use <code>ARM64EC_NT_CONTEXT</code>. For stepping, use <code>CPSR.SS</code> (bit 21 = <code>0x00200000</code>); if Android Wine does not forward <code>CPSR.SS</code>, fall back to a lightweight 4-byte ARM64 next-PC decoder (<code>B, BL, BR, BLR, RET, CBZ/CBNZ, TBZ/TBNZ, B.cond</code>) with one-shot <code>BRK</code> software stepping.</td>
+    </tr>
+    <tr>
+      <td><strong>4</strong></td>
+      <td><strong>ARM64EC Build Target</strong><br><code>CMakeLists.txt</code></td>
+      <td>Cross-compile <code>dbg_agent.exe</code> with MSVC's installed ARM64EC toolset (<code>vcvarsamd64_arm64.bat</code> + <code>/arm64EC /MACHINE:ARM64EC</code>) and static CRT <code>/MT</code>.</td>
+    </tr>
+    <tr>
+      <td><strong>5</strong></td>
+      <td><strong>ARM64 Unwind &amp; DIA Regs</strong><br><code>adapter/dia_symbols.cpp</code></td>
+      <td>Implement ARM64 <code>.pdata</code> packed &amp; unpacked unwind records (<code>IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY</code>) and add <code>CV_ARM64_X0..X29, SP, LR, PC</code> to <code>ResolveRegValue</code>.</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="callout callout-blue">
+  <div class="callout-title">Android Workflow (Zero New Network Stack Needed!)</div>
+  <p style="margin:0;">
+    Run <code>adb forward tcp:47110 tcp:47110</code> on Windows, start <code>WINEDEBUG=-all wine dbg_agent.exe --port 47110</code>
+    inside Android Wine, open <strong>Debug &rarr; ValkyrieDbg</strong> in Visual Studio, select the <strong>Android ARM64EC</strong>
+    preset, and click <strong>Launch</strong>. All DAP, DIA SDK, and VSIX layers work unchanged!
+  </p>
+</div>
+
+<!-- ==================== CHAPTER 10 ==================== -->
+<div class="chapter-break"></div>
+<div class="chapter-kicker">Chapter 10 &bull; Reliability &amp; Offline Reference</div>
+<h1>Flight Recorder, Testing Pyramid &amp; Bug Compendium</h1>
+
+<h2>10.1 Debugging the Debugger: The Always-On Flight Recorder</h2>
+<p>
+  Every session automatically writes a structured JSON Lines (<code>.jsonl</code>) log to
+  <code>%LocalAppData%\ValkyrieDbg\logs\session_*.jsonl</code> (auto-pruned to the last 10 sessions). Both the Windows adapter
+  (<code>session</code>, <code>dap</code>, <code>rpc</code>, <code>pdb</code>, <code>bp</code>, <code>step</code>) and the target
+  agent (streamed via <code>EvtDiagLog</code>) write to one unified millisecond timeline. Users click
+  <strong>Export Diagnostics (.zip)</strong> in the VSIX dialog, and engineers run:
+</p>
+<pre><code>python tools\analyze_log.py ValkyrieDbg_Diagnostics_20261213.zip</code></pre>
+<p>
+  In fact, the Flight Recorder caught <code>B26</code> (orphaned Trap Flag on a 1-in-35 multi-thread race) and <code>B27</code>
+  (symbol-less 256-step spin) in under 2 minutes during stress testing!
+</p>
+
+<h2>10.2 The 1,963-Case Tiered Testing Pyramid</h2>
+<table class="compact-table">
+  <thead>
+    <tr><th>Tier / Command</th><th>Cases</th><th>Runtime</th><th>What It Verifies</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>build\bin\Release\unit_tests.exe</code></td><td>13</td><td>~80&nbsp;ms</td><td>Pure in-memory C++20 Traits tests: <code>TestX64AgentTraits</code>, 4-byte <code>TestArm64AgentTraits</code>, <code>TestX64AdapterTraits</code> (no OS processes or sockets).</td></tr>
+    <tr><td><code>run_all_tests.py --tier smoke --jobs 8</code></td><td>31</td><td>~4&nbsp;s</td><td>Fast PR sanity check spanning unit, launch, Wine, <code>/O2</code>, Detach, VSIX parity, and diagnostics.</td></tr>
+    <tr><td><code>run_all_tests.py --tier core --jobs 8</code></td><td>161</td><td>~20&nbsp;s</td><td>All 13 native unit tests + 160 handcrafted Windows &amp; WSL2 Wine 9.0 regression tests (incl. 50-step Wine soak).</td></tr>
+    <tr><td><code>run_all_tests.py --tier wine --jobs 8</code></td><td>22</td><td>~15&nbsp;s</td><td>Dedicated live WSL2 Ubuntu 24.04 + Wine 9.0 suite (launchers, 3-level trees, <code>/O2</code>, crashes, soak).</td></tr>
+    <tr><td><code>run_all_tests.py --tier matrix --jobs 8</code></td><td>1,802</td><td>~2.5&nbsp;m</td><td>Full combinatorial cross-axis matrix: <code>{Win, Wine} &times; {/Od, /O2} &times; {direct, launcher, grandchild3, dual, attach} &times; {filters} &times; {options} &times; {scenarios}</code> via warm persistent agent pools.</td></tr>
+    <tr><td><code>run_all_tests.py --tier full --jobs 8</code></td><td>1,963</td><td>~2.8&nbsp;m</td><td>Complete end-to-end release gate (core + matrix).</td></tr>
+  </tbody>
+</table>
+
+<h2>10.3 Hard-Won Bugs Fixed &amp; Locked Down (<code>B1&ndash;B27</code>)</h2>
+<table class="compact-table">
+  <thead>
+    <tr><th style="width:12%;">IDs</th><th style="width:24%;">Area</th><th style="width:64%;">Root Cause &amp; Permanent Invariant</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>B1&ndash;B6</code></td><td>C++ / DIA Types</td><td>Bitfield extraction + sign-extension (<code>B1</code>); <code>wchar_t*</code> strings (<code>B2</code>); <code>SymTagTypedef</code> unwrapping (<code>B3</code>); inner <code>SymTagBlock</code> shadowing (<code>B4</code>); base-class <code>this-&gt;</code> &amp; <code>LocIsStatic</code> eval (<code>B5</code>); raw pointer <code>ptr[i]</code> while rejecting <code>T&amp;</code> (<code>B6</code>).</td></tr>
+    <tr><td><code>B7, B19</code></td><td><code>StepOut</code></td><td>Recursive &amp; multi-threaded <code>Shift+F11</code> keeps temp BP armed when <code>tid != stepTid</code> or <code>sp &lt;= startSp</code>.</td></tr>
+    <tr><td><code>B8, B24, B25</code></td><td>Inline &amp; <code>/O2</code> BPs</td><td>Multi-site <code>ResolveSourceLineAll</code> + <code>findInlineeLinesByLinenum</code> with strict <code>actualLine &lt;= line + 15</code> upper bound on both queries.</td></tr>
+    <tr><td><code>B9&ndash;B11</code></td><td>Session Lifecycle</td><td>Protocol v3 <code>Detach</code> 150&nbsp;ms stale-event drain (<code>B9</code>); <code>OnClientDisconnected()</code> cleanup so persistent agent never wedges (<code>B10</code>); synchronous <code>Terminate()</code> exit drain (<code>B11</code>).</td></tr>
+    <tr><td><code>B12&ndash;B14</code></td><td>Multi-Thread BPs</td><td>Ref-counted <code>userVisible</code> vs <code>isInternal</code> BPs (<code>B12</code>); <code>Continue</code> checks <code>m_pausedTid</code> for re-arm even after UI thread switch (<code>B13</code>); stepping sibling suspends paused BP thread (<code>B14</code>).</td></tr>
+    <tr><td><code>B15&ndash;B16</code></td><td>Unwind &amp; <code>/O2</code> Regs</td><td><code>UWOP_SET_FPREG</code> pre-scan preserves <code>saveBaseRsp</code> (<code>B15</code>); <code>CONTEXT_FLOATING_POINT</code> + <code>xmmLow[16]</code> + <code>findChildrenExByVA</code> + 8/16-bit GPRs (<code>B16</code>).</td></tr>
+    <tr><td><code>B17&ndash;B21</code></td><td>DAP / JSON / PE</td><td>Win32 <code>args</code> quoting (<code>B17</code>); cross-PID expandable handle routing (<code>B18</code>); <code>std::isfinite</code> + UTF-16 surrogates in <code>json.hpp</code> (<code>B20</code>); zero-export DLL inspection via <code>GetMappedFileNameA</code> + PDB stem (<code>B21</code>).</td></tr>
+    <tr><td><code>B22&ndash;B23</code></td><td>Timing Races</td><td><code>Pause()</code> latched during internal <code>Entry</code>/<code>TargetDllLoaded</code> micro-pause (<code>B22</code>); fast-launcher 150&nbsp;ms child-spawn grace poll on <code>EXIT_PROCESS</code> (<code>B23</code>).</td></tr>
+    <tr><td><code>B26&ndash;B27</code></td><td>Stepping Hygiene</td><td>Clear orphaned <code>EFlags.TF</code> when queued sibling <code>0xCC</code> cancels <code>StepRange</code> (<code>B26</code>); stop after 1 step when <code>next</code>/<code>stepIn</code> starts in symbol-less OS code (<code>B27</code>).</td></tr>
+  </tbody>
+</table>
+
+<h2>10.4 Key Files &amp; Build Commands Cheat Sheet</h2>
+<pre><code># Build native Debug, RelWithDebInfo (/O2 test targets), Release &amp; unit_tests.exe:
+cmake -S . -B build -G "Ninja Multi-Config"
+cmake --build build --config Debug
+cmake --build build --config RelWithDebInfo
+cmake --build build --config Release --target dbg_agent dbg_adapter unit_tests
+
+# Build Visual Studio Extension (VS 2022 + VS 18):
+msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /v:minimal
+
+# Start target agent inside WSL2 Wine 9.0:
+cd /mnt/c/Learning/wine-dll-debugger/build/bin/Release
+WINEDEBUG=-all wine dbg_agent.exe --port 47110</code></pre>
+
+</body>
+</html>
