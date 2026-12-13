@@ -1,12 +1,17 @@
 add_executable(dbg_adapter
     main.cpp
+    adapter_traits.hpp
+    win32_adapter_traits.hpp
+    dap_transport.hpp
+    symbol_types.hpp
     json.hpp
+    diag_log.hpp
     tcp_client.hpp
     tcp_client.cpp
     dia_symbols.hpp
     dia_symbols.cpp
     dap_server.hpp
-    dap_server.cpp
+    dap_server.inl
 )
 
 target_include_directories(dbg_adapter PRIVATE

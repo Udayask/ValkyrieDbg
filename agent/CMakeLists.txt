@@ -1,9 +1,11 @@
 add_executable(dbg_agent
     main.cpp
+    agent_traits.hpp
+    win32_process_backend.hpp
     pe_inspector.hpp
     pe_inspector.cpp
     debug_session.hpp
-    debug_session.cpp
+    debug_session.inl
     tcp_server.hpp
     tcp_server.cpp
 )

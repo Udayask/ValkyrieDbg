@@ -1,17 +1,21 @@
 #include "tcp_server.hpp"
+#include "win32_process_backend.hpp"
 
 #include <cstdio>
 #include <ws2tcpip.h>
 
 namespace wdbg {
 
-TcpServer::TcpServer(uint16_t port, DebugSession& session) : m_port(port), m_session(session) {}
+template <AgentTraits Traits>
+TcpServerT<Traits>::TcpServerT(uint16_t port, Session& session) : m_port(port), m_session(session) {}
 
-TcpServer::~TcpServer() {
+template <AgentTraits Traits>
+TcpServerT<Traits>::~TcpServerT() {
     Stop();
 }
 
-void TcpServer::Stop() {
+template <AgentTraits Traits>
+void TcpServerT<Traits>::Stop() {
     m_stop = true;
     if (m_listenSock != INVALID_SOCKET) {
         closesocket(m_listenSock);
@@ -24,7 +28,8 @@ void TcpServer::Stop() {
     }
 }
 
-bool TcpServer::Run() {
+template <AgentTraits Traits>
+bool TcpServerT<Traits>::Run() {
     m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listenSock == INVALID_SOCKET) {
         std::fprintf(stderr, "[agent] socket() failed: %d\n", WSAGetLastError());
@@ -80,14 +85,16 @@ bool TcpServer::Run() {
     return true;
 }
 
-void TcpServer::SendEvent(MsgType type, const std::vector<uint8_t>& payload) {
+template <AgentTraits Traits>
+void TcpServerT<Traits>::SendEvent(MsgType type, const std::vector<uint8_t>& payload) {
     std::lock_guard<std::mutex> lk(m_sendMtx);
     if (m_activeClient != INVALID_SOCKET) {
         SendFrame(m_activeClient, type, kFlagRequestOrEvent, 0, payload);
     }
 }
 
-bool TcpServer::SendFrame(SOCKET sock, MsgType type, uint16_t flags, uint32_t seq, const std::vector<uint8_t>& payload) {
+template <AgentTraits Traits>
+bool TcpServerT<Traits>::SendFrame(SOCKET sock, MsgType type, uint16_t flags, uint32_t seq, const std::vector<uint8_t>& payload) {
     FrameHeader hdr{};
     hdr.magic = kWireMagic;
     hdr.type = static_cast<uint16_t>(type);
@@ -114,7 +121,8 @@ bool TcpServer::SendFrame(SOCKET sock, MsgType type, uint16_t flags, uint32_t se
     return true;
 }
 
-bool TcpServer::RecvExact(SOCKET sock, void* buf, size_t len) {
+template <AgentTraits Traits>
+bool TcpServerT<Traits>::RecvExact(SOCKET sock, void* buf, size_t len) {
     auto* p = static_cast<char*>(buf);
     size_t got = 0;
     while (got < len) {
@@ -127,7 +135,8 @@ bool TcpServer::RecvExact(SOCKET sock, void* buf, size_t len) {
     return true;
 }
 
-void TcpServer::HandleClient(SOCKET clientSock) {
+template <AgentTraits Traits>
+void TcpServerT<Traits>::HandleClient(SOCKET clientSock) {
     {
         std::lock_guard<std::mutex> lk(m_sendMtx);
         m_activeClient = clientSock;
@@ -159,7 +168,8 @@ void TcpServer::HandleClient(SOCKET clientSock) {
     m_session.OnClientDisconnected();
 }
 
-void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const std::vector<uint8_t>& payload) {
+template <AgentTraits Traits>
+void TcpServerT<Traits>::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const std::vector<uint8_t>& payload) {
     ByteReader r(payload);
     ByteWriter w;
     MsgType type = static_cast<MsgType>(hdr.type);
@@ -168,7 +178,7 @@ void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const
     case MsgType::Hello: {
         uint32_t pid = 0;
         bool paused = false;
-        TargetArch arch = TargetArch::X64;
+        TargetArch arch = Traits::Arch::kTargetArch;
         m_session.HandleHello(pid, paused, arch);
         w.WriteU32(kProtocolVersion);
         w.WriteU32(static_cast<uint32_t>(arch));
@@ -313,10 +323,10 @@ void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const
     case MsgType::GetRegs: {
         uint32_t tid = 0;
         r.ReadU32(tid);
-        X64Regs regs{};
+        typename Traits::Arch::Registers regs{};
         bool ok = m_session.GetRegs(tid, regs);
         w.WriteU32(ok ? 0u : 1u);
-        w.WriteU32(static_cast<uint32_t>(TargetArch::X64));
+        w.WriteU32(static_cast<uint32_t>(Traits::Arch::kTargetArch));
         w.WriteBytes(&regs, sizeof(regs));
         break;
     }
@@ -349,5 +359,8 @@ void TcpServer::DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const
     std::lock_guard<std::mutex> lk(m_sendMtx);
     SendFrame(clientSock, type, kFlagResponse, hdr.seq, w.Data());
 }
+
+// Explicit instantiation for production Win32 x64 traits
+template class TcpServerT<WinX64AgentTraits>;
 
 } // namespace wdbg

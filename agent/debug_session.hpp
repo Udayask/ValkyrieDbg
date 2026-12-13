@@ -1,9 +1,13 @@
 #pragma once
 
+#include "agent_traits.hpp"
 #include "wire_protocol.hpp"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -14,19 +18,31 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#include <windows.h>
 
 namespace wdbg {
 
 using EventCallback = std::function<void(MsgType, const std::vector<uint8_t>&)>;
 
-class DebugSession {
+template <AgentTraits Traits>
+class DebugSessionT {
 public:
-    explicit DebugSession(EventCallback onEvent);
-    ~DebugSession();
+    using Arch = typename Traits::Arch;
+    using Registers = typename Arch::Registers;
+    using Backend = typename Traits::template ProcessBackend<Traits>;
+    using ProcessHandle = typename Backend::ProcessHandle;
+    using ThreadHandle = typename Backend::ThreadHandle;
+    using FileHandle = typename Backend::FileHandle;
+    using DebugEvent = OsDebugEvent<ProcessHandle, ThreadHandle, FileHandle>;
 
-    DebugSession(const DebugSession&) = delete;
-    DebugSession& operator=(const DebugSession&) = delete;
+    explicit DebugSessionT(EventCallback onEvent);
+    ~DebugSessionT();
+
+    DebugSessionT(const DebugSessionT&) = delete;
+    DebugSessionT& operator=(const DebugSessionT&) = delete;
+
+    // Access stateful backend (e.g. for configuring MockProcessBackend in unit tests)
+    Backend& GetBackend() noexcept { return m_backend; }
+    const Backend& GetBackend() const noexcept { return m_backend; }
 
     void Start();
     void Stop();
@@ -48,7 +64,7 @@ public:
     bool RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal = false);
     bool ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std::vector<uint8_t>& outData);
     bool WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data);
-    bool GetRegs(uint32_t threadId, X64Regs& outRegs);
+    bool GetRegs(uint32_t threadId, Registers& outRegs);
     std::vector<ThreadInfo> ListThreads();
     std::vector<ModuleInfo> ListModules();
 
@@ -56,14 +72,14 @@ private:
     struct ThreadRecord {
         uint32_t pid = 0;
         uint32_t tid = 0;
-        HANDLE handle = nullptr;
+        ThreadHandle handle{};
         uint64_t startAddress = 0;
     };
 
     struct BreakpointRecord {
         uint32_t id = 0;
         uint64_t address = 0;
-        uint8_t originalByte = 0;
+        std::array<std::byte, Arch::kBreakpointSize> originalBytes{};
         bool isInternal = false;
         bool userVisible = false;
         bool active = false;
@@ -71,7 +87,7 @@ private:
 
     struct ProcessRecord {
         uint32_t pid = 0;
-        HANDLE hProcess = nullptr;
+        ProcessHandle hProcess{};
         bool isRootProcess = false;
         bool sawInitialBreakpoint = false;
         bool hasTargetExe = false;
@@ -89,9 +105,9 @@ private:
         uint64_t rangeEnd = 0;
         uint64_t rangeFuncStart = 0;
         uint64_t rangeFuncEnd = 0;
-        uint64_t rangePrevRsp = 0;
-        uint64_t rangeStartRsp = 0;
-        uint64_t rangeCallRsp = 0;
+        uint64_t rangePrevSp = 0;
+        uint64_t rangeStartSp = 0;
+        uint64_t rangeCallSp = 0;
         uint64_t rangeTempBpAddr = 0;
         int rangeStepCount = 0;
         std::vector<uint32_t> suspendedThreads;
@@ -109,12 +125,16 @@ private:
         bool done = false;
     };
 
+    static bool HasHandle(ProcessHandle h) noexcept { return h != ProcessHandle{}; }
+    static bool HasThreadHandle(ThreadHandle h) noexcept { return h != ThreadHandle{}; }
+    static bool HasFileHandle(FileHandle h) noexcept { return h != FileHandle{}; }
+
     void RunOnDebugThread(std::function<void()> fn);
     void DebugLoopMain();
     void DrainCommands();
     void WaitWhilePaused();
 
-    void HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueStatus, bool& outShouldPause);
+    void HandleDebugEvent(const DebugEvent& ev, ContinueDisposition& outContinueStatus, bool& outShouldPause);
     bool DoLaunch(const std::string& exePath, const std::string& args, const std::string& cwd,
                   const std::string& targetDllsCsv, bool followChildren, std::string& outErr);
     bool DoAttach(uint32_t pid, const std::string& targetDllsCsv, std::string& outErr);
@@ -127,8 +147,8 @@ private:
 
     void SuspendOtherThreads(ProcessRecord& proc, uint32_t activeTid);
     void ResumeSuspendedThreads(ProcessRecord& proc);
-    bool PatchBreakpointByte(ProcessRecord& proc, uint64_t addr, uint8_t byteVal);
-    bool ReadOriginalByte(ProcessRecord& proc, uint64_t addr, uint8_t& outByte);
+    bool PatchBreakpointBytes(ProcessRecord& proc, uint64_t addr, std::span<const std::byte> bytes);
+    bool ReadCodeBytes(ProcessRecord& proc, uint64_t addr, std::array<std::byte, Arch::kBreakpointSize>& outBytes);
     bool InstallInternalBp(ProcessRecord& proc, uint64_t addr);
     void RemoveInternalBp(ProcessRecord& proc, uint64_t addr);
     void ClearRangeStep(ProcessRecord& proc);
@@ -138,6 +158,9 @@ private:
     void EmitStopped(const StoppedInfo& info);
     void CleanupProcess(uint32_t pid);
     void ResetAllState();
+
+    // Stateful ProcessBackend component wired via Traits
+    Backend m_backend{};
 
     EventCallback m_onEvent;
     std::thread m_thread;
@@ -157,9 +180,9 @@ private:
     bool m_pendingBreakOnResume = false;
     bool m_resumeRequested = false;
     bool m_detachAfterResume = false;
-    DWORD m_pausedPid = 0;
-    DWORD m_pausedTid = 0;
-    DWORD m_continueStatus = DBG_CONTINUE;
+    uint32_t m_pausedPid = 0;
+    uint32_t m_pausedTid = 0;
+    ContinueDisposition m_continueStatus = ContinueDisposition::Handled;
     uint32_t m_nextBpId = 1;
     std::mutex m_idleMtx;
     std::condition_variable m_idleCv;
@@ -170,3 +193,5 @@ private:
 };
 
 } // namespace wdbg
+
+#include "debug_session.inl"

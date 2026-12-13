@@ -1,5 +1,4 @@
-#include "debug_session.hpp"
-#include "pe_inspector.hpp"
+#pragma once
 
 #include <algorithm>
 #include <cctype>
@@ -8,15 +7,15 @@
 
 namespace wdbg {
 
-namespace {
+namespace detail {
 
-std::string ToLowerAscii(std::string s) {
+inline std::string ToLowerAscii(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return s;
 }
 
-std::string TrimAscii(const std::string& s) {
+inline std::string TrimAscii(const std::string& s) {
     size_t start = 0;
     while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
         ++start;
@@ -28,7 +27,7 @@ std::string TrimAscii(const std::string& s) {
     return s.substr(start, end - start);
 }
 
-std::string EscapeJsonStr(const std::string& s) {
+inline std::string EscapeJsonStr(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
     for (unsigned char c : s) {
@@ -52,60 +51,25 @@ std::string EscapeJsonStr(const std::string& s) {
     return out;
 }
 
-constexpr uint8_t kX64Int3 = 0xCC;
-constexpr DWORD kX64TrapFlag = 0x100;
+} // namespace detail
 
-void CopyContextToX64Regs(const CONTEXT& ctx, X64Regs& out) {
-    out.rax = ctx.Rax;
-    out.rbx = ctx.Rbx;
-    out.rcx = ctx.Rcx;
-    out.rdx = ctx.Rdx;
-    out.rsi = ctx.Rsi;
-    out.rdi = ctx.Rdi;
-    out.rbp = ctx.Rbp;
-    out.rsp = ctx.Rsp;
-    out.r8 = ctx.R8;
-    out.r9 = ctx.R9;
-    out.r10 = ctx.R10;
-    out.r11 = ctx.R11;
-    out.r12 = ctx.R12;
-    out.r13 = ctx.R13;
-    out.r14 = ctx.R14;
-    out.r15 = ctx.R15;
-    out.rip = ctx.Rip;
-    out.eflags = ctx.EFlags;
-    out.xmmLow[0] = ctx.Xmm0.Low;
-    out.xmmLow[1] = ctx.Xmm1.Low;
-    out.xmmLow[2] = ctx.Xmm2.Low;
-    out.xmmLow[3] = ctx.Xmm3.Low;
-    out.xmmLow[4] = ctx.Xmm4.Low;
-    out.xmmLow[5] = ctx.Xmm5.Low;
-    out.xmmLow[6] = ctx.Xmm6.Low;
-    out.xmmLow[7] = ctx.Xmm7.Low;
-    out.xmmLow[8] = ctx.Xmm8.Low;
-    out.xmmLow[9] = ctx.Xmm9.Low;
-    out.xmmLow[10] = ctx.Xmm10.Low;
-    out.xmmLow[11] = ctx.Xmm11.Low;
-    out.xmmLow[12] = ctx.Xmm12.Low;
-    out.xmmLow[13] = ctx.Xmm13.Low;
-    out.xmmLow[14] = ctx.Xmm14.Low;
-    out.xmmLow[15] = ctx.Xmm15.Low;
-}
+template <AgentTraits Traits>
+DebugSessionT<Traits>::DebugSessionT(EventCallback onEvent)
+    : m_onEvent(std::move(onEvent)) {}
 
-} // namespace
-
-DebugSession::DebugSession(EventCallback onEvent) : m_onEvent(std::move(onEvent)) {}
-
-DebugSession::~DebugSession() {
+template <AgentTraits Traits>
+DebugSessionT<Traits>::~DebugSessionT() {
     Stop();
 }
 
-void DebugSession::Start() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::Start() {
     m_shutdown = false;
-    m_thread = std::thread(&DebugSession::DebugLoopMain, this);
+    m_thread = std::thread(&DebugSessionT::DebugLoopMain, this);
 }
 
-void DebugSession::Stop() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::Stop() {
     m_shutdown = true;
     m_cmdCv.notify_all();
     if (m_thread.joinable()) {
@@ -113,7 +77,8 @@ void DebugSession::Stop() {
     }
 }
 
-void DebugSession::RunOnDebugThread(std::function<void()> fn) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::RunOnDebugThread(std::function<void()> fn) {
     if (m_shutdown) {
         return;
     }
@@ -129,7 +94,8 @@ void DebugSession::RunOnDebugThread(std::function<void()> fn) {
     cmd.doneCv.wait(doneLk, [&] { return cmd.done || m_shutdown.load(); });
 }
 
-void DebugSession::DrainCommands() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::DrainCommands() {
     while (true) {
         PendingCommand* cmd = nullptr;
         {
@@ -151,7 +117,8 @@ void DebugSession::DrainCommands() {
     }
 }
 
-void DebugSession::WaitWhilePaused() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::WaitWhilePaused() {
     m_isPaused = true;
     m_resumeRequested = false;
 
@@ -168,7 +135,8 @@ void DebugSession::WaitWhilePaused() {
     m_isPaused = false;
 }
 
-void DebugSession::DebugLoopMain() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::DebugLoopMain() {
     while (!m_shutdown) {
         DrainCommands();
 
@@ -179,19 +147,19 @@ void DebugSession::DebugLoopMain() {
             continue;
         }
 
-        DEBUG_EVENT ev{};
-        if (!WaitForDebugEvent(&ev, 15)) {
+        DebugEvent ev{};
+        if (!m_backend.WaitForEvent(ev, 15)) {
             continue;
         }
 
-        DWORD continueStatus = DBG_CONTINUE;
+        ContinueDisposition continueStatus = ContinueDisposition::Handled;
         bool shouldPause = false;
         HandleDebugEvent(ev, continueStatus, shouldPause);
 
-        if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
-            DWORD exitCode = ev.u.ExitProcess.dwExitCode;
-            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continueStatus);
-            CleanupProcess(ev.dwProcessId);
+        if (ev.kind == OsDebugEventKind::ProcessExited) {
+            uint32_t exitCode = ev.exitCode;
+            m_backend.ContinueEvent(ev.pid, ev.tid, continueStatus);
+            CleanupProcess(ev.pid);
 
             // Fast game launchers (e.g. Steam / test_launcher.exe) can exit 1-15ms BEFORE Windows
             // delivers CREATE_PROCESS_DEBUG_EVENT for the spawned child game (in both filtered and
@@ -200,21 +168,21 @@ void DebugSession::DebugLoopMain() {
                 auto graceEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
                 while (m_processes.empty() && !m_shutdown && !m_terminating &&
                        std::chrono::steady_clock::now() < graceEnd) {
-                    DEBUG_EVENT childEv{};
-                    if (WaitForDebugEvent(&childEv, 25)) {
-                        DWORD cStatus = DBG_CONTINUE;
+                    DebugEvent childEv{};
+                    if (m_backend.WaitForEvent(childEv, 25)) {
+                        ContinueDisposition cStatus = ContinueDisposition::Handled;
                         bool cPause = false;
                         HandleDebugEvent(childEv, cStatus, cPause);
                         if (cPause && m_attached) {
-                            m_pausedPid = childEv.dwProcessId;
-                            m_pausedTid = childEv.dwThreadId;
+                            m_pausedPid = childEv.pid;
+                            m_pausedTid = childEv.tid;
                             m_continueStatus = cStatus;
                             WaitWhilePaused();
                             if (m_attached) {
-                                ContinueDebugEvent(m_pausedPid, m_pausedTid, m_continueStatus);
+                                m_backend.ContinueEvent(m_pausedPid, m_pausedTid, m_continueStatus);
                             }
                         } else {
-                            ContinueDebugEvent(childEv.dwProcessId, childEv.dwThreadId, cStatus);
+                            m_backend.ContinueEvent(childEv.pid, childEv.tid, cStatus);
                         }
                         break;
                     }
@@ -231,12 +199,12 @@ void DebugSession::DebugLoopMain() {
         }
 
         if (shouldPause && m_attached) {
-            m_pausedPid = ev.dwProcessId;
-            m_pausedTid = ev.dwThreadId;
+            m_pausedPid = ev.pid;
+            m_pausedTid = ev.tid;
             m_continueStatus = continueStatus;
             WaitWhilePaused();
             if (m_attached) {
-                ContinueDebugEvent(m_pausedPid, m_pausedTid, m_continueStatus);
+                m_backend.ContinueEvent(m_pausedPid, m_pausedTid, m_continueStatus);
                 if (m_pendingBreakOnResume && !m_detachAfterResume && !m_processes.empty()) {
                     m_pendingBreakOnResume = false;
                     ProcessRecord* target = nullptr;
@@ -247,119 +215,120 @@ void DebugSession::DebugLoopMain() {
                         if (target) break;
                     }
                     if (!target) target = m_processes.begin()->second.get();
-                    if (target && target->hProcess) {
+                    if (target && HasHandle(target->hProcess)) {
                         target->pauseRequested = true;
-                        DebugBreakProcess(target->hProcess);
+                        m_backend.BreakProcess(target->hProcess);
                     }
                 }
                 if (m_detachAfterResume) {
                     m_detachAfterResume = false;
-                    // Drain any queued sibling-thread 0xCC hits or in-flight ntdll!DbgUiRemoteBreakin
-                    // before calling DebugActiveProcessStop so the detached process never crashes with 0x80000003!
+                    // Drain any queued sibling-thread breakpoint hits or in-flight remote breakin
+                    // before detaching so the target never crashes with 0x80000003!
                     auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
                     while (std::chrono::steady_clock::now() < drainDeadline) {
                         bool anyWaitingInit = false;
                         for (const auto& [dpid, dproc] : m_processes) {
                             if (dproc && !dproc->sawInitialBreakpoint) { anyWaitingInit = true; break; }
                         }
-                        DEBUG_EVENT dev{};
-                        if (!WaitForDebugEvent(&dev, anyWaitingInit ? 25 : 15)) {
+                        DebugEvent dev{};
+                        if (!m_backend.WaitForEvent(dev, anyWaitingInit ? 25 : 15)) {
                             if (!anyWaitingInit) break;
                             continue;
                         }
-                        DWORD st = DBG_CONTINUE;
-                        if (dev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
-                            DWORD ecode = dev.u.Exception.ExceptionRecord.ExceptionCode;
-                            uint64_t eaddr = reinterpret_cast<uint64_t>(dev.u.Exception.ExceptionRecord.ExceptionAddress);
-                            auto* dp = ResolveProcess(dev.dwProcessId);
-                            if (ecode == EXCEPTION_BREAKPOINT && dp) {
+                        ContinueDisposition st = ContinueDisposition::Handled;
+                        if (dev.kind == OsDebugEventKind::Exception) {
+                            uint32_t ecode = dev.exceptionCode;
+                            uint64_t eaddr = dev.exceptionAddress;
+                            auto* dp = ResolveProcess(dev.pid);
+                            if (ecode == kExcCodeBreakpoint && dp) {
                                 if (dp->recentlyRemovedBreakpoints.count(eaddr)) {
-                                    auto tit = dp->threads.find(dev.dwThreadId);
-                                    if (tit != dp->threads.end() && tit->second.handle) {
-                                        CONTEXT rctx{};
-                                        rctx.ContextFlags = CONTEXT_CONTROL;
-                                        if (GetThreadContext(tit->second.handle, &rctx)) {
-                                            rctx.Rip = eaddr;
-                                            SetThreadContext(tit->second.handle, &rctx);
+                                    auto tit = dp->threads.find(dev.tid);
+                                    if (tit != dp->threads.end() && HasThreadHandle(tit->second.handle)) {
+                                        Registers r{};
+                                        if (m_backend.GetThreadRegs(tit->second.handle, r, false)) {
+                                            Arch::SetIp(r, eaddr);
+                                            m_backend.SetThreadRegs(tit->second.handle, r);
                                         }
                                     }
-                                    st = DBG_CONTINUE;
+                                    st = ContinueDisposition::Handled;
                                 } else if (!dp->sawInitialBreakpoint) {
                                     dp->sawInitialBreakpoint = true;
-                                    st = DBG_CONTINUE;
+                                    st = ContinueDisposition::Handled;
                                 } else {
-                                    st = DBG_EXCEPTION_NOT_HANDLED;
+                                    st = ContinueDisposition::NotHandled;
                                 }
-                            } else if (ecode != EXCEPTION_SINGLE_STEP) {
-                                st = DBG_EXCEPTION_NOT_HANDLED;
+                            } else if (ecode != kExcCodeSingleStep) {
+                                st = ContinueDisposition::NotHandled;
                             }
-                        } else if (dev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && dev.u.CreateProcessInfo.hFile) {
-                            CloseHandle(dev.u.CreateProcessInfo.hFile);
-                        } else if (dev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && dev.u.LoadDll.hFile) {
-                            CloseHandle(dev.u.LoadDll.hFile);
+                        } else if ((dev.kind == OsDebugEventKind::ProcessCreated ||
+                                    dev.kind == OsDebugEventKind::DllLoaded) &&
+                                   HasFileHandle(dev.fileHandle)) {
+                            m_backend.CloseFileHandle(dev.fileHandle);
                         }
-                        ContinueDebugEvent(dev.dwProcessId, dev.dwThreadId, st);
+                        m_backend.ContinueEvent(dev.pid, dev.tid, st);
                     }
-                    DebugSetProcessKillOnExit(FALSE);
+                    m_backend.SetKillOnExit(false);
                     std::vector<uint32_t> pids;
                     for (const auto& [pid, p] : m_processes) pids.push_back(pid);
                     for (uint32_t pid : pids) {
-                        DebugActiveProcessStop(pid);
+                        m_backend.DetachProcess(pid);
                     }
                     ResetAllState();
                 }
             }
         } else if (m_attached) {
-            ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, continueStatus);
+            m_backend.ContinueEvent(ev.pid, ev.tid, continueStatus);
         }
     }
 
     for (auto& [pid, proc] : m_processes) {
-        if (proc && proc->hProcess) {
-            TerminateProcess(proc->hProcess, 1);
+        if (proc && HasHandle(proc->hProcess)) {
+            m_backend.TerminateProcess(proc->hProcess, 1);
         }
     }
     ResetAllState();
     DrainCommands();
 }
 
-void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueStatus, bool& outShouldPause) {
-    outContinueStatus = DBG_CONTINUE;
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
+                                             ContinueDisposition& outContinueStatus,
+                                             bool& outShouldPause) {
+    outContinueStatus = ContinueDisposition::Handled;
     outShouldPause = false;
 
-    switch (ev.dwDebugEventCode) {
-    case CREATE_PROCESS_DEBUG_EVENT: {
-        const auto& info = ev.u.CreateProcessInfo;
+    switch (ev.kind) {
+    case OsDebugEventKind::ProcessCreated: {
         auto proc = std::make_unique<ProcessRecord>();
-        proc->pid = ev.dwProcessId;
-        proc->hProcess = info.hProcess;
-        proc->isRootProcess = (ev.dwProcessId == m_rootPid) || (m_processes.empty() && m_rootPid == 0);
+        proc->pid = ev.pid;
+        proc->hProcess = ev.processHandle;
+        proc->isRootProcess = (ev.pid == m_rootPid) || (m_processes.empty() && m_rootPid == 0);
         if (m_rootPid == 0) {
-            m_rootPid = ev.dwProcessId;
+            m_rootPid = ev.pid;
         }
 
         ThreadRecord tr{};
-        tr.pid = ev.dwProcessId;
-        tr.tid = ev.dwThreadId;
-        tr.handle = info.hThread;
-        tr.startAddress = reinterpret_cast<uint64_t>(info.lpStartAddress);
+        tr.pid = ev.pid;
+        tr.tid = ev.tid;
+        tr.handle = ev.threadHandle;
+        tr.startAddress = ev.startAddress;
         proc->threads[tr.tid] = tr;
-        m_threadToPid[tr.tid] = ev.dwProcessId;
+        m_threadToPid[tr.tid] = ev.pid;
 
         ModuleInfo mod{};
-        if (InspectRemotePeModule(proc->hProcess, reinterpret_cast<uint64_t>(info.lpBaseOfImage), info.hFile, mod)) {
-            mod.pid = ev.dwProcessId;
+        if (m_backend.InspectModule(proc->hProcess, ev.imageBase, ev.fileHandle, mod)) {
+            mod.pid = ev.pid;
             mod.isTarget = MatchesTargetFilter(mod.dllName) ? 1 : 0;
             proc->hasTargetExe = (mod.isTarget != 0);
             proc->modules[mod.baseAddress] = mod;
             std::fprintf(stderr, "[agent] process created: pid=%u exe=%s @ 0x%llx (target=%u, root=%d)\n",
-                         ev.dwProcessId, mod.dllName.c_str(),
+                         ev.pid, mod.dllName.c_str(),
                          static_cast<unsigned long long>(mod.baseAddress),
                          mod.isTarget, proc->isRootProcess ? 1 : 0);
             char diagBuf[512];
             std::snprintf(diagBuf, sizeof(diagBuf),
                           "{\"pid\":%u,\"exe\":\"%s\",\"base\":\"0x%llx\",\"target\":%u,\"root\":%s}",
-                          ev.dwProcessId, EscapeJsonStr(mod.dllName).c_str(),
+                          ev.pid, detail::EscapeJsonStr(mod.dllName).c_str(),
                           static_cast<unsigned long long>(mod.baseAddress),
                           mod.isTarget, proc->isRootProcess ? "true" : "false");
             EmitDiag(DiagLevel::Info, "agent", "process_created", diagBuf);
@@ -367,23 +336,23 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
             w.WriteModuleInfo(mod);
             EmitEvent(MsgType::EvtModuleLoad, w);
         }
-        if (info.hFile) {
-            CloseHandle(info.hFile);
+        if (HasFileHandle(ev.fileHandle)) {
+            m_backend.CloseFileHandle(ev.fileHandle);
         }
-        m_processes[ev.dwProcessId] = std::move(proc);
+        m_processes[ev.pid] = std::move(proc);
         break;
     }
 
-    case CREATE_THREAD_DEBUG_EVENT: {
-        auto* proc = ResolveProcess(ev.dwProcessId);
+    case OsDebugEventKind::ThreadCreated: {
+        auto* proc = ResolveProcess(ev.pid);
         if (!proc) break;
         ThreadRecord tr{};
-        tr.pid = ev.dwProcessId;
-        tr.tid = ev.dwThreadId;
-        tr.handle = ev.u.CreateThread.hThread;
-        tr.startAddress = reinterpret_cast<uint64_t>(ev.u.CreateThread.lpStartAddress);
+        tr.pid = ev.pid;
+        tr.tid = ev.tid;
+        tr.handle = ev.threadHandle;
+        tr.startAddress = ev.startAddress;
         proc->threads[tr.tid] = tr;
-        m_threadToPid[tr.tid] = ev.dwProcessId;
+        m_threadToPid[tr.tid] = ev.pid;
 
         ByteWriter w;
         w.WriteU32(tr.tid);
@@ -391,25 +360,23 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
         break;
     }
 
-    case EXIT_THREAD_DEBUG_EVENT: {
-        if (auto* proc = ResolveProcess(ev.dwProcessId)) {
-            proc->threads.erase(ev.dwThreadId);
+    case OsDebugEventKind::ThreadExited: {
+        if (auto* proc = ResolveProcess(ev.pid)) {
+            proc->threads.erase(ev.tid);
         }
-        m_threadToPid.erase(ev.dwThreadId);
+        m_threadToPid.erase(ev.tid);
         ByteWriter w;
-        w.WriteU32(ev.dwThreadId);
+        w.WriteU32(ev.tid);
         EmitEvent(MsgType::EvtThreadExit, w);
         break;
     }
 
-    case LOAD_DLL_DEBUG_EVENT: {
-        auto* proc = ResolveProcess(ev.dwProcessId);
-        const auto& info = ev.u.LoadDll;
+    case OsDebugEventKind::DllLoaded: {
+        auto* proc = ResolveProcess(ev.pid);
         if (proc) {
-            uint64_t base = reinterpret_cast<uint64_t>(info.lpBaseOfDll);
             ModuleInfo mod{};
-            if (InspectRemotePeModule(proc->hProcess, base, info.hFile, mod)) {
-                mod.pid = ev.dwProcessId;
+            if (m_backend.InspectModule(proc->hProcess, ev.imageBase, ev.fileHandle, mod)) {
+                mod.pid = ev.pid;
                 mod.isTarget = MatchesTargetFilter(mod.dllName) ? 1 : 0;
                 proc->modules[mod.baseAddress] = mod;
 
@@ -420,44 +387,43 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 if (mod.isTarget) {
                     proc->sawTargetDll = true;
                     std::fprintf(stderr, "[agent] target DLL loaded (pid=%u): %s @ 0x%llx (pdb=%s)\n",
-                                 ev.dwProcessId, mod.dllName.c_str(),
+                                 ev.pid, mod.dllName.c_str(),
                                  static_cast<unsigned long long>(mod.baseAddress),
                                  mod.pdbPath.c_str());
                     char diagBuf[1024];
                     std::snprintf(diagBuf, sizeof(diagBuf),
                                   "{\"pid\":%u,\"dll\":\"%s\",\"base\":\"0x%llx\",\"size\":%u,\"pdbAge\":%u}",
-                                  ev.dwProcessId, EscapeJsonStr(mod.dllName).c_str(),
+                                  ev.pid, detail::EscapeJsonStr(mod.dllName).c_str(),
                                   static_cast<unsigned long long>(mod.baseAddress),
                                   mod.imageSize, mod.pdbAge);
                     EmitDiag(DiagLevel::Info, "agent", "target_dll_loaded", diagBuf);
                     StoppedInfo stop{};
                     stop.reason = StopReason::TargetDllLoaded;
-                    stop.pid = ev.dwProcessId;
-                    stop.threadId = ev.dwThreadId;
+                    stop.pid = ev.pid;
+                    stop.threadId = ev.tid;
                     stop.address = mod.baseAddress;
                     EmitStopped(stop);
                     outShouldPause = true;
                 }
             }
         }
-        if (info.hFile) {
-            CloseHandle(info.hFile);
+        if (HasFileHandle(ev.fileHandle)) {
+            m_backend.CloseFileHandle(ev.fileHandle);
         }
         break;
     }
 
-    case UNLOAD_DLL_DEBUG_EVENT: {
-        uint64_t base = reinterpret_cast<uint64_t>(ev.u.UnloadDll.lpBaseOfDll);
+    case OsDebugEventKind::DllUnloaded: {
+        uint64_t base = ev.imageBase;
         uint32_t imgSize = 0;
         uint32_t purgedBps = 0;
         bool wasTarget = false;
         std::string unloadedName;
-        if (auto* proc = ResolveProcess(ev.dwProcessId)) {
+        if (auto* proc = ResolveProcess(ev.pid)) {
             if (auto mit = proc->modules.find(base); mit != proc->modules.end()) {
                 imgSize = mit->second.imageSize;
                 wasTarget = (mit->second.isTarget != 0);
                 unloadedName = mit->second.dllName;
-                // Purge breakpoints that lived in the unloaded DLL's address range
                 for (auto bit = proc->breakpoints.begin(); bit != proc->breakpoints.end(); ) {
                     if (bit->first >= base && bit->first < base + imgSize) {
                         proc->recentlyRemovedBreakpoints.erase(bit->first);
@@ -474,73 +440,50 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
             char diagBuf[512];
             std::snprintf(diagBuf, sizeof(diagBuf),
                           "{\"pid\":%u,\"dll\":\"%s\",\"base\":\"0x%llx\",\"size\":%u,\"purgedBps\":%u}",
-                          ev.dwProcessId, EscapeJsonStr(unloadedName).c_str(),
+                          ev.pid, detail::EscapeJsonStr(unloadedName).c_str(),
                           static_cast<unsigned long long>(base), imgSize, purgedBps);
             EmitDiag(DiagLevel::Info, "agent", "dll_unloaded", diagBuf);
         }
         ByteWriter w;
-        w.WriteU32(ev.dwProcessId);
+        w.WriteU32(ev.pid);
         w.WriteU64(base);
         w.WriteU32(imgSize);
         EmitEvent(MsgType::EvtModuleUnload, w);
         break;
     }
 
-    case OUTPUT_DEBUG_STRING_EVENT: {
-        auto* proc = ResolveProcess(ev.dwProcessId);
+    case OsDebugEventKind::DebugOutput: {
+        auto* proc = ResolveProcess(ev.pid);
         if (!proc) break;
-        const auto& dbgStr = ev.u.DebugString;
-        if (dbgStr.nDebugStringLength > 0 && dbgStr.lpDebugStringData) {
-            std::string text;
-            if (dbgStr.fUnicode) {
-                std::vector<wchar_t> wbuf(dbgStr.nDebugStringLength + 1, L'\0');
-                SIZE_T read = 0;
-                if (ReadProcessMemory(proc->hProcess, dbgStr.lpDebugStringData, wbuf.data(),
-                                      dbgStr.nDebugStringLength * sizeof(wchar_t), &read)) {
-                    int needed = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), -1, nullptr, 0, nullptr, nullptr);
-                    if (needed > 1) {
-                        text.resize(static_cast<size_t>(needed - 1));
-                        WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), -1, text.data(), needed, nullptr, nullptr);
-                    }
-                }
-            } else {
-                std::vector<char> buf(dbgStr.nDebugStringLength + 1, '\0');
-                SIZE_T read = 0;
-                if (ReadProcessMemory(proc->hProcess, dbgStr.lpDebugStringData, buf.data(),
-                                      dbgStr.nDebugStringLength, &read)) {
-                    text.assign(buf.data());
-                }
-            }
-            if (!text.empty()) {
-                ByteWriter w;
-                w.WriteString(text);
-                EmitEvent(MsgType::EvtOutput, w);
-            }
+        std::string text;
+        if (m_backend.ReadDebugString(proc->hProcess, ev.debugStringAddr, ev.debugStringLen,
+                                      ev.debugStringUnicode, text) &&
+            !text.empty()) {
+            ByteWriter w;
+            w.WriteString(text);
+            EmitEvent(MsgType::EvtOutput, w);
         }
         break;
     }
 
-    case EXIT_PROCESS_DEBUG_EVENT: {
-        // Actual cleanup & conditional EvtProcessExit happen right after ContinueDebugEvent in DebugLoopMain
+    case OsDebugEventKind::ProcessExited:
         break;
-    }
 
-    case EXCEPTION_DEBUG_EVENT: {
-        auto* proc = ResolveProcess(ev.dwProcessId);
+    case OsDebugEventKind::Exception: {
+        auto* proc = ResolveProcess(ev.pid);
         if (!proc) break;
 
-        const auto& exc = ev.u.Exception;
-        const DWORD code = exc.ExceptionRecord.ExceptionCode;
-        const uint64_t excAddr = reinterpret_cast<uint64_t>(exc.ExceptionRecord.ExceptionAddress);
-        const bool firstChance = (exc.dwFirstChance != 0);
+        const uint32_t code = ev.exceptionCode;
+        const uint64_t excAddr = ev.exceptionAddress;
+        const bool firstChance = ev.firstChance;
 
-        if (code == EXCEPTION_BREAKPOINT) {
+        if (code == kExcCodeBreakpoint) {
             if (proc->pauseRequested) {
                 proc->pauseRequested = false;
                 StoppedInfo stop{};
                 stop.reason = StopReason::Pause;
-                stop.pid = ev.dwProcessId;
-                stop.threadId = ev.dwThreadId;
+                stop.pid = ev.pid;
+                stop.threadId = ev.tid;
                 stop.address = excAddr;
                 stop.exceptionCode = code;
                 stop.isFirstChance = 1;
@@ -550,59 +493,57 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
             }
 
             // Check our own installed software breakpoints BEFORE !sawInitialBreakpoint
-            // (during DebugActiveProcess attach, a worker thread may hit a newly bound DLL BP
-            // before Windows delivers the synthetic ntdll!DbgUiRemoteBreakin exception).
             auto bpIt = proc->breakpoints.find(excAddr);
             if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-                auto tIt = proc->threads.find(ev.dwThreadId);
-                CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-                bool gotCtx = (tIt != proc->threads.end() && tIt->second.handle && GetThreadContext(tIt->second.handle, &ctx));
+                auto tIt = proc->threads.find(ev.tid);
+                Registers regs{};
+                bool gotCtx = (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle) &&
+                               m_backend.GetThreadRegs(tIt->second.handle, regs, false));
                 if (gotCtx) {
-                    ctx.Rip = excAddr;
-                    SetThreadContext(tIt->second.handle, &ctx);
+                    Arch::SetIp(regs, excAddr);
+                    m_backend.SetThreadRegs(tIt->second.handle, regs);
                 }
 
-                // If another thread's queued EXCEPTION_BREAKPOINT arrives while rearmThreadId is mid-rearm
-                // at this exact address, keep this sibling rewound at excAddr and suspended until re-arm completes.
-                if (proc->rearmBpAddr == excAddr && ev.dwThreadId != proc->rearmThreadId) {
-                    outContinueStatus = DBG_CONTINUE;
+                // Sibling thread arrived while rearmThreadId is mid-rearm at this exact address
+                if (proc->rearmBpAddr == excAddr && ev.tid != proc->rearmThreadId) {
+                    outContinueStatus = ContinueDisposition::Handled;
                     outShouldPause = false;
                     break;
                 }
 
                 // Handle agent-side StepRange temporary return breakpoint
                 if (proc->rangeStepping && proc->rangeTempBpAddr == excAddr) {
-                    if (ev.dwThreadId == proc->userStepThreadId) {
-                        // In a recursive call, inner frames return to the exact same retAddr with a deeper RSP
-                        // (ctx.Rsp < rangeCallRsp). Step past and re-arm until we return to the originating frame!
-                        if (gotCtx && proc->rangeCallRsp != 0 && ctx.Rsp < proc->rangeCallRsp && !bpIt->second.userVisible) {
-                            PatchBreakpointByte(*proc, excAddr, bpIt->second.originalByte);
-                            SuspendOtherThreads(*proc, ev.dwThreadId);
-                            ctx.EFlags |= kX64TrapFlag;
-                            SetThreadContext(tIt->second.handle, &ctx);
+                    if (ev.tid == proc->userStepThreadId) {
+                        // In a recursive call, inner frames return to the exact same retAddr with a deeper SP
+                        if (gotCtx && proc->rangeCallSp != 0 && Arch::GetSp(regs) < proc->rangeCallSp &&
+                            !bpIt->second.userVisible) {
+                            PatchBreakpointBytes(*proc, excAddr, bpIt->second.originalBytes);
+                            SuspendOtherThreads(*proc, ev.tid);
+                            Arch::SetSingleStep(regs, true);
+                            m_backend.SetThreadRegs(tIt->second.handle, regs);
                             proc->rearmBpAddr = excAddr;
-                            proc->rearmThreadId = ev.dwThreadId;
+                            proc->rearmThreadId = ev.tid;
                             proc->rearmResumeAfter = true;
-                            outContinueStatus = DBG_CONTINUE;
+                            outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
                             break;
                         }
 
                         RemoveInternalBp(*proc, excAddr);
                         proc->rangeTempBpAddr = 0;
-                        proc->rangeCallRsp = 0;
+                        proc->rangeCallSp = 0;
                         if (gotCtx) {
-                            proc->rangePrevRsp = ctx.Rsp;
+                            proc->rangePrevSp = Arch::GetSp(regs);
                         }
                         // If still inside the same source line (e.g., two calls on one line), keep stepping!
-                        if (gotCtx && ctx.Rip >= proc->rangeStart && ctx.Rip < proc->rangeEnd && proc->rangeStepCount < 256) {
+                        if (gotCtx && Arch::GetIp(regs) >= proc->rangeStart && Arch::GetIp(regs) < proc->rangeEnd &&
+                            proc->rangeStepCount < 256) {
                             if (proc->rangeFreezeOthers) {
-                                SuspendOtherThreads(*proc, ev.dwThreadId);
+                                SuspendOtherThreads(*proc, ev.tid);
                             }
-                            ctx.EFlags |= kX64TrapFlag;
-                            SetThreadContext(tIt->second.handle, &ctx);
-                            outContinueStatus = DBG_CONTINUE;
+                            Arch::SetSingleStep(regs, true);
+                            m_backend.SetThreadRegs(tIt->second.handle, regs);
+                            outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
                             break;
                         }
@@ -610,8 +551,8 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                         ResumeSuspendedThreads(*proc);
                         StoppedInfo stop{};
                         stop.reason = StopReason::SingleStep;
-                        stop.pid = ev.dwProcessId;
-                        stop.threadId = ev.dwThreadId;
+                        stop.pid = ev.pid;
+                        stop.threadId = ev.tid;
                         stop.address = excAddr;
                         stop.exceptionCode = code;
                         stop.isFirstChance = 1;
@@ -620,22 +561,26 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                         break;
                     } else if (!bpIt->second.userVisible) {
                         // Another thread hit our internal StepRange return BP: step it past silently
-                        PatchBreakpointByte(*proc, excAddr, bpIt->second.originalByte);
-                        SuspendOtherThreads(*proc, ev.dwThreadId);
+                        PatchBreakpointBytes(*proc, excAddr, bpIt->second.originalBytes);
+                        SuspendOtherThreads(*proc, ev.tid);
                         if (gotCtx) {
-                            ctx.EFlags |= kX64TrapFlag;
-                            SetThreadContext(tIt->second.handle, &ctx);
+                            Arch::SetSingleStep(regs, true);
+                            m_backend.SetThreadRegs(tIt->second.handle, regs);
                         }
                         proc->rearmBpAddr = excAddr;
-                        proc->rearmThreadId = ev.dwThreadId;
+                        proc->rearmThreadId = ev.tid;
                         proc->rearmResumeAfter = true;
-                        outContinueStatus = DBG_CONTINUE;
+                        outContinueStatus = ContinueDisposition::Handled;
                         outShouldPause = false;
                         break;
                     }
                 }
 
                 ClearRangeStep(*proc);
+                if (gotCtx && Arch::IsSingleStepEnabled(regs)) {
+                    Arch::SetSingleStep(regs, false);
+                    m_backend.SetThreadRegs(tIt->second.handle, regs);
+                }
                 if (!proc->suspendedThreads.empty()) {
                     ResumeSuspendedThreads(*proc);
                 }
@@ -643,8 +588,8 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
 
                 StoppedInfo stop{};
                 stop.reason = bpIt->second.userVisible ? StopReason::Breakpoint : StopReason::InternalBreakpoint;
-                stop.pid = ev.dwProcessId;
-                stop.threadId = ev.dwThreadId;
+                stop.pid = ev.pid;
+                stop.threadId = ev.tid;
                 stop.address = excAddr;
                 stop.exceptionCode = code;
                 stop.isFirstChance = 1;
@@ -658,19 +603,18 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 if (proc->isRootProcess) {
                     StoppedInfo stop{};
                     stop.reason = StopReason::Entry;
-                    stop.pid = ev.dwProcessId;
-                    stop.threadId = ev.dwThreadId;
+                    stop.pid = ev.pid;
+                    stop.threadId = ev.tid;
                     stop.address = excAddr;
                     stop.exceptionCode = code;
                     stop.isFirstChance = 1;
                     EmitStopped(stop);
                     outShouldPause = true;
                 } else if (proc->hasTargetExe) {
-                    // Child process whose EXE matches targetDlls: pause briefly so adapter binds EXE breakpoints before main()!
                     StoppedInfo stop{};
                     stop.reason = StopReason::TargetDllLoaded;
-                    stop.pid = ev.dwProcessId;
-                    stop.threadId = ev.dwThreadId;
+                    stop.pid = ev.pid;
+                    stop.threadId = ev.tid;
                     stop.address = excAddr;
                     stop.exceptionCode = code;
                     stop.isFirstChance = 1;
@@ -680,29 +624,32 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 break;
             }
 
-            // Stale multi-thread breakpoint: another thread hit 0xCC before we removed the breakpoint.
-            uint8_t curByte = 0;
-            if (proc->recentlyRemovedBreakpoints.count(excAddr) &&
-                ReadOriginalByte(*proc, excAddr, curByte) && curByte != kX64Int3) {
-                auto tIt = proc->threads.find(ev.dwThreadId);
-                if (tIt != proc->threads.end() && tIt->second.handle) {
-                    CONTEXT ctx{};
-                    ctx.ContextFlags = CONTEXT_CONTROL;
-                    if (GetThreadContext(tIt->second.handle, &ctx)) {
-                        ctx.Rip = excAddr;
-                        SetThreadContext(tIt->second.handle, &ctx);
+            // Stale multi-thread breakpoint: another thread hit the BP opcode before removal completed
+            std::array<std::byte, Arch::kBreakpointSize> curBytes{};
+            auto bpOp = Arch::BreakpointBytes();
+            bool isStillBpOpcode = false;
+            if (proc->recentlyRemovedBreakpoints.count(excAddr) && ReadCodeBytes(*proc, excAddr, curBytes)) {
+                isStillBpOpcode = std::equal(curBytes.begin(), curBytes.end(), bpOp.begin());
+                if (!isStillBpOpcode) {
+                    auto tIt = proc->threads.find(ev.tid);
+                    if (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle)) {
+                        Registers regs{};
+                        if (m_backend.GetThreadRegs(tIt->second.handle, regs, false)) {
+                            Arch::SetIp(regs, excAddr);
+                            m_backend.SetThreadRegs(tIt->second.handle, regs);
+                        }
                     }
+                    outContinueStatus = ContinueDisposition::Handled;
+                    outShouldPause = false;
+                    break;
                 }
-                outContinueStatus = DBG_CONTINUE;
-                outShouldPause = false;
-                break;
             }
 
             // Explicit DebugBreak() in target code
             StoppedInfo stop{};
             stop.reason = StopReason::Breakpoint;
-            stop.pid = ev.dwProcessId;
-            stop.threadId = ev.dwThreadId;
+            stop.pid = ev.pid;
+            stop.threadId = ev.tid;
             stop.address = excAddr;
             stop.exceptionCode = code;
             stop.isFirstChance = firstChance ? 1 : 0;
@@ -711,11 +658,11 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
             break;
         }
 
-        if (code == EXCEPTION_SINGLE_STEP) {
-            if (proc->rearmBpAddr != 0 && ev.dwThreadId == proc->rearmThreadId) {
+        if (code == kExcCodeSingleStep) {
+            if (proc->rearmBpAddr != 0 && ev.tid == proc->rearmThreadId) {
                 auto bpIt = proc->breakpoints.find(proc->rearmBpAddr);
                 if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-                    PatchBreakpointByte(*proc, proc->rearmBpAddr, kX64Int3);
+                    PatchBreakpointBytes(*proc, proc->rearmBpAddr, Arch::BreakpointBytes());
                 }
                 bool resumeAfter = proc->rearmResumeAfter;
                 proc->rearmBpAddr = 0;
@@ -724,18 +671,17 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
 
                 if (resumeAfter) {
                     ResumeSuspendedThreads(*proc);
-                    outContinueStatus = DBG_CONTINUE;
+                    outContinueStatus = ContinueDisposition::Handled;
                     outShouldPause = false;
                     break;
                 }
-                // If we are in StepRange, fall through to StepRange check below!
                 if (!proc->rangeStepping) {
                     ResumeSuspendedThreads(*proc);
                     proc->userStepThreadId = 0;
                     StoppedInfo stop{};
                     stop.reason = StopReason::SingleStep;
-                    stop.pid = ev.dwProcessId;
-                    stop.threadId = ev.dwThreadId;
+                    stop.pid = ev.pid;
+                    stop.threadId = ev.tid;
                     stop.address = excAddr;
                     stop.exceptionCode = code;
                     stop.isFirstChance = 1;
@@ -745,59 +691,59 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 }
             }
 
-            if (proc->rangeStepping && ev.dwThreadId == proc->userStepThreadId) {
-                auto tIt = proc->threads.find(ev.dwThreadId);
-                CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                bool gotCtx = (tIt != proc->threads.end() && tIt->second.handle && GetThreadContext(tIt->second.handle, &ctx));
+            if (proc->rangeStepping && ev.tid == proc->userStepThreadId) {
+                auto tIt = proc->threads.find(ev.tid);
+                Registers regs{};
+                bool gotCtx = (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle) &&
+                               m_backend.GetThreadRegs(tIt->second.handle, regs, false));
                 ++proc->rangeStepCount;
 
                 if (gotCtx) {
-                    bool outsideLine = (ctx.Rip < proc->rangeStart || ctx.Rip >= proc->rangeEnd);
+                    uint64_t ip = Arch::GetIp(regs);
+                    uint64_t sp = Arch::GetSp(regs);
+                    bool outsideLine = (ip < proc->rangeStart || ip >= proc->rangeEnd);
                     bool outsideFunc = (proc->rangeFuncEnd > proc->rangeFuncStart)
-                                           ? (ctx.Rip < proc->rangeFuncStart || ctx.Rip >= proc->rangeFuncEnd)
+                                           ? (ip < proc->rangeFuncStart || ip >= proc->rangeFuncEnd)
                                            : outsideLine;
                     bool isRecursiveEntry =
-                        (proc->rangeFuncEnd > proc->rangeFuncStart && ctx.Rip == proc->rangeFuncStart);
+                        (proc->rangeFuncEnd > proc->rangeFuncStart && ip == proc->rangeFuncStart);
 
-                    // A real CALL into a callee (or a direct recursive call to rangeFuncStart) leaves the line,
-                    // decrements RSP by 8, and pushes a return address that points back inside [funcStart, funcEnd).
-                    if (proc->rangeStepOver && (outsideFunc || isRecursiveEntry) && ctx.Rsp + 8 == proc->rangePrevRsp) {
+                    // Detect CALL (or direct recursive call): SP dropped by 8 and [SP] holds return addr in func
+                    if (proc->rangeStepOver && (outsideFunc || isRecursiveEntry) && sp + 8 == proc->rangePrevSp) {
                         uint64_t retAddr = 0;
-                        SIZE_T rd = 0;
+                        size_t rd = 0;
+                        std::span<std::byte> retSpan(reinterpret_cast<std::byte*>(&retAddr), sizeof(retAddr));
                         bool validRet =
-                            ReadProcessMemory(proc->hProcess, reinterpret_cast<LPCVOID>(ctx.Rsp), &retAddr, 8, &rd) &&
-                            rd == 8 && retAddr != 0 &&
+                            m_backend.ReadMemory(proc->hProcess, sp, retSpan, rd) &&
+                            rd == sizeof(retAddr) && retAddr != 0 &&
                             (proc->rangeFuncEnd <= proc->rangeFuncStart ||
                              (retAddr >= proc->rangeFuncStart && retAddr < proc->rangeFuncEnd));
                         if (validRet && InstallInternalBp(*proc, retAddr)) {
                             proc->rangeTempBpAddr = retAddr;
-                            proc->rangeCallRsp = proc->rangePrevRsp;
+                            proc->rangeCallSp = proc->rangePrevSp;
                             ResumeSuspendedThreads(*proc);
-                            outContinueStatus = DBG_CONTINUE;
+                            outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
                             break;
                         }
                     }
 
-                    proc->rangePrevRsp = ctx.Rsp;
+                    proc->rangePrevSp = sp;
 
                     if (!outsideLine && proc->rangeStepCount < 256) {
-                        // Still inside same source line: step again locally without any TCP round-trip!
-                        ctx.EFlags |= kX64TrapFlag;
-                        SetThreadContext(tIt->second.handle, &ctx);
-                        outContinueStatus = DBG_CONTINUE;
+                        Arch::SetSingleStep(regs, true);
+                        m_backend.SetThreadRegs(tIt->second.handle, regs);
+                        outContinueStatus = ContinueDisposition::Handled;
                         outShouldPause = false;
                         break;
                     }
                 }
 
-                // Finished range step!
                 if (proc->rangeStepCount >= 256) {
                     char diagBuf[256];
                     std::snprintf(diagBuf, sizeof(diagBuf),
                                   "{\"pid\":%u,\"tid\":%u,\"rip\":\"0x%llx\",\"steps\":%d}",
-                                  ev.dwProcessId, ev.dwThreadId, static_cast<unsigned long long>(excAddr),
+                                  ev.pid, ev.tid, static_cast<unsigned long long>(excAddr),
                                   proc->rangeStepCount);
                     EmitDiag(DiagLevel::Warn, "agent", "range_step_limit_reached", diagBuf);
                 }
@@ -805,8 +751,8 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 ResumeSuspendedThreads(*proc);
                 StoppedInfo stop{};
                 stop.reason = StopReason::SingleStep;
-                stop.pid = ev.dwProcessId;
-                stop.threadId = ev.dwThreadId;
+                stop.pid = ev.pid;
+                stop.threadId = ev.tid;
                 stop.address = excAddr;
                 stop.exceptionCode = code;
                 stop.isFirstChance = 1;
@@ -815,13 +761,13 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 break;
             }
 
-            if (proc->userStepThreadId != 0 && ev.dwThreadId == proc->userStepThreadId) {
+            if (proc->userStepThreadId != 0 && ev.tid == proc->userStepThreadId) {
                 proc->userStepThreadId = 0;
                 ResumeSuspendedThreads(*proc);
                 StoppedInfo stop{};
                 stop.reason = StopReason::SingleStep;
-                stop.pid = ev.dwProcessId;
-                stop.threadId = ev.dwThreadId;
+                stop.pid = ev.pid;
+                stop.threadId = ev.tid;
                 stop.address = excAddr;
                 stop.exceptionCode = code;
                 stop.isFirstChance = 1;
@@ -830,61 +776,53 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
                 break;
             }
 
-            outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+            outContinueStatus = ContinueDisposition::NotHandled;
             break;
         }
 
-        // Always auto-continue well-known benign first-chance exceptions (even when targetDlls="" is unfiltered):
-        // - 0x406D1388: MSVC SetThreadName debugger notification
-        // - 0xE06D7363: MSVC C++ throw (caught try/catch continues; uncaught re-raises as second-chance!)
-        // - 0x40010006 / 0x4001000A: OutputDebugStringA / OutputDebugStringW notifications
+        // Always auto-continue well-known benign first-chance exceptions
         if (firstChance && (code == 0x406D1388u || code == 0xE06D7363u ||
                             code == 0x40010006u || code == 0x4001000Au)) {
             if (code == 0x406D1388u || code == 0xE06D7363u) {
                 char diagBuf[256];
                 std::snprintf(diagBuf, sizeof(diagBuf),
                               "{\"pid\":%u,\"tid\":%u,\"code\":\"0x%08lx\",\"addr\":\"0x%llx\"}",
-                              ev.dwProcessId, ev.dwThreadId, static_cast<unsigned long>(code),
+                              ev.pid, ev.tid, static_cast<unsigned long>(code),
                               static_cast<unsigned long long>(excAddr));
                 EmitDiag(DiagLevel::Info, "agent", "benign_exception_suppressed", diagBuf);
             }
-            outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+            outContinueStatus = ContinueDisposition::NotHandled;
             outShouldPause = false;
             break;
         }
 
-        // Auto-continue benign first-chance exceptions outside our target DLLs/EXEs
         if (firstChance && !IsAddressInTargetDll(*proc, excAddr)) {
-            outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+            outContinueStatus = ContinueDisposition::NotHandled;
             outShouldPause = false;
             break;
         }
 
         StoppedInfo stop{};
         stop.reason = StopReason::Exception;
-        stop.pid = ev.dwProcessId;
-        stop.threadId = ev.dwThreadId;
+        stop.pid = ev.pid;
+        stop.threadId = ev.tid;
         stop.address = excAddr;
         stop.exceptionCode = code;
         stop.isFirstChance = firstChance ? 1 : 0;
-        if (exc.ExceptionRecord.NumberParameters >= 1) {
-            stop.excParam0 = exc.ExceptionRecord.ExceptionInformation[0];
-        }
-        if (exc.ExceptionRecord.NumberParameters >= 2) {
-            stop.excParam1 = exc.ExceptionRecord.ExceptionInformation[1];
-        }
+        stop.excParam0 = ev.excParam0;
+        stop.excParam1 = ev.excParam1;
         {
             char diagBuf[384];
             std::snprintf(diagBuf, sizeof(diagBuf),
                           "{\"pid\":%u,\"tid\":%u,\"code\":\"0x%08lx\",\"addr\":\"0x%llx\",\"firstChance\":%s,\"param0\":\"0x%llx\",\"param1\":\"0x%llx\"}",
-                          ev.dwProcessId, ev.dwThreadId, static_cast<unsigned long>(code),
+                          ev.pid, ev.tid, static_cast<unsigned long>(code),
                           static_cast<unsigned long long>(excAddr), firstChance ? "true" : "false",
                           static_cast<unsigned long long>(stop.excParam0),
                           static_cast<unsigned long long>(stop.excParam1));
             EmitDiag(DiagLevel::Warn, "agent", "exception_break", diagBuf);
         }
         EmitStopped(stop);
-        outContinueStatus = DBG_EXCEPTION_NOT_HANDLED;
+        outContinueStatus = ContinueDisposition::NotHandled;
         outShouldPause = true;
         break;
     }
@@ -894,13 +832,14 @@ void DebugSession::HandleDebugEvent(const DEBUG_EVENT& ev, DWORD& outContinueSta
     }
 }
 
-void DebugSession::ParseTargetDllFilter(const std::string& csv) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::ParseTargetDllFilter(const std::string& csv) {
     m_targetDllFilters.clear();
     size_t start = 0;
     while (start <= csv.size()) {
         size_t comma = csv.find(',', start);
         std::string token = (comma == std::string::npos) ? csv.substr(start) : csv.substr(start, comma - start);
-        token = ToLowerAscii(TrimAscii(token));
+        token = detail::ToLowerAscii(detail::TrimAscii(token));
         if (!token.empty()) {
             m_targetDllFilters.push_back(token);
         }
@@ -911,14 +850,15 @@ void DebugSession::ParseTargetDllFilter(const std::string& csv) {
     }
 }
 
-bool DebugSession::MatchesTargetFilter(const std::string& dllName) const {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::MatchesTargetFilter(const std::string& dllName) const {
     if (dllName.empty()) {
         return false;
     }
     if (m_targetDllFilters.empty()) {
         return true;
     }
-    std::string lower = ToLowerAscii(dllName);
+    std::string lower = detail::ToLowerAscii(dllName);
     for (const auto& f : m_targetDllFilters) {
         if (lower == f) {
             return true;
@@ -927,7 +867,8 @@ bool DebugSession::MatchesTargetFilter(const std::string& dllName) const {
     return false;
 }
 
-bool DebugSession::IsAddressInTargetDll(const ProcessRecord& proc, uint64_t addr) const {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::IsAddressInTargetDll(const ProcessRecord& proc, uint64_t addr) const {
     for (const auto& [base, mod] : proc.modules) {
         if (mod.isTarget && addr >= base && addr < base + mod.imageSize) {
             return true;
@@ -936,7 +877,8 @@ bool DebugSession::IsAddressInTargetDll(const ProcessRecord& proc, uint64_t addr
     return false;
 }
 
-DebugSession::ProcessRecord* DebugSession::ResolveProcess(uint32_t pid) {
+template <AgentTraits Traits>
+typename DebugSessionT<Traits>::ProcessRecord* DebugSessionT<Traits>::ResolveProcess(uint32_t pid) {
     if (pid != 0) {
         auto it = m_processes.find(pid);
         return (it != m_processes.end()) ? it->second.get() : nullptr;
@@ -952,7 +894,8 @@ DebugSession::ProcessRecord* DebugSession::ResolveProcess(uint32_t pid) {
     return (it != m_processes.end()) ? it->second.get() : nullptr;
 }
 
-DebugSession::ProcessRecord* DebugSession::ResolveProcessForThread(uint32_t tid) {
+template <AgentTraits Traits>
+typename DebugSessionT<Traits>::ProcessRecord* DebugSessionT<Traits>::ResolveProcessForThread(uint32_t tid) {
     auto it = m_threadToPid.find(tid);
     if (it != m_threadToPid.end()) {
         return ResolveProcess(it->second);
@@ -960,80 +903,80 @@ DebugSession::ProcessRecord* DebugSession::ResolveProcessForThread(uint32_t tid)
     return ResolveProcess(0);
 }
 
-void DebugSession::SuspendOtherThreads(ProcessRecord& proc, uint32_t activeTid) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::SuspendOtherThreads(ProcessRecord& proc, uint32_t activeTid) {
     ResumeSuspendedThreads(proc);
     for (const auto& [tid, tr] : proc.threads) {
-        if (tid != activeTid && tr.handle) {
-            if (SuspendThread(tr.handle) != static_cast<DWORD>(-1)) {
+        if (tid != activeTid && HasThreadHandle(tr.handle)) {
+            if (m_backend.SuspendThread(tr.handle)) {
                 proc.suspendedThreads.push_back(tid);
             }
         }
     }
 }
 
-void DebugSession::ResumeSuspendedThreads(ProcessRecord& proc) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::ResumeSuspendedThreads(ProcessRecord& proc) {
     for (uint32_t tid : proc.suspendedThreads) {
         auto it = proc.threads.find(tid);
-        if (it != proc.threads.end() && it->second.handle) {
-            ResumeThread(it->second.handle);
+        if (it != proc.threads.end() && HasThreadHandle(it->second.handle)) {
+            m_backend.ResumeThread(it->second.handle);
         }
     }
     proc.suspendedThreads.clear();
 }
 
-bool DebugSession::PatchBreakpointByte(ProcessRecord& proc, uint64_t addr, uint8_t byteVal) {
-    if (!proc.hProcess) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::PatchBreakpointBytes(ProcessRecord& proc, uint64_t addr, std::span<const std::byte> bytes) {
+    if (!HasHandle(proc.hProcess)) {
         return false;
     }
-    DWORD oldProt = 0;
-    VirtualProtectEx(proc.hProcess, reinterpret_cast<LPVOID>(addr), 1, PAGE_EXECUTE_READWRITE, &oldProt);
-    SIZE_T written = 0;
-    BOOL ok = WriteProcessMemory(proc.hProcess, reinterpret_cast<LPVOID>(addr), &byteVal, 1, &written);
-    if (oldProt != 0) {
-        DWORD tmp = 0;
-        VirtualProtectEx(proc.hProcess, reinterpret_cast<LPVOID>(addr), 1, oldProt, &tmp);
-    }
-    if (ok && written == 1) {
-        FlushInstructionCache(proc.hProcess, reinterpret_cast<LPCVOID>(addr), 1);
+    uint32_t osErr = 0;
+    if (m_backend.PatchCode(proc.hProcess, addr, bytes, osErr)) {
         return true;
     }
     {
+        unsigned firstByte = bytes.empty() ? 0u : static_cast<unsigned>(std::to_integer<uint8_t>(bytes[0]));
         char diagBuf[256];
         std::snprintf(diagBuf, sizeof(diagBuf),
                       "{\"pid\":%u,\"addr\":\"0x%llx\",\"byte\":\"0x%02x\",\"winErr\":%lu}",
                       proc.pid, static_cast<unsigned long long>(addr),
-                      static_cast<unsigned>(byteVal), static_cast<unsigned long>(GetLastError()));
+                      firstByte, static_cast<unsigned long>(osErr));
         EmitDiag(DiagLevel::Error, "agent", "bp_patch_failed", diagBuf);
     }
     return false;
 }
 
-bool DebugSession::ReadOriginalByte(ProcessRecord& proc, uint64_t addr, uint8_t& outByte) {
-    if (!proc.hProcess) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::ReadCodeBytes(ProcessRecord& proc, uint64_t addr,
+                                          std::array<std::byte, Arch::kBreakpointSize>& outBytes) {
+    if (!HasHandle(proc.hProcess)) {
         return false;
     }
-    SIZE_T read = 0;
-    return ReadProcessMemory(proc.hProcess, reinterpret_cast<LPCVOID>(addr), &outByte, 1, &read) != 0 && read == 1;
+    size_t rd = 0;
+    return m_backend.ReadMemory(proc.hProcess, addr, std::span<std::byte>(outBytes), rd) &&
+           rd == Arch::kBreakpointSize;
 }
 
-bool DebugSession::InstallInternalBp(ProcessRecord& proc, uint64_t addr) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::InstallInternalBp(ProcessRecord& proc, uint64_t addr) {
     auto it = proc.breakpoints.find(addr);
     if (it != proc.breakpoints.end()) {
         it->second.isInternal = true;
         if (!it->second.active) {
-            PatchBreakpointByte(proc, addr, kX64Int3);
+            PatchBreakpointBytes(proc, addr, Arch::BreakpointBytes());
             it->second.active = true;
         }
         return true;
     }
-    uint8_t orig = 0;
-    if (!ReadOriginalByte(proc, addr, orig) || !PatchBreakpointByte(proc, addr, kX64Int3)) {
+    std::array<std::byte, Arch::kBreakpointSize> orig{};
+    if (!ReadCodeBytes(proc, addr, orig) || !PatchBreakpointBytes(proc, addr, Arch::BreakpointBytes())) {
         return false;
     }
     BreakpointRecord rec{};
     rec.id = m_nextBpId++;
     rec.address = addr;
-    rec.originalByte = orig;
+    rec.originalBytes = orig;
     rec.isInternal = true;
     rec.userVisible = false;
     rec.active = true;
@@ -1042,23 +985,35 @@ bool DebugSession::InstallInternalBp(ProcessRecord& proc, uint64_t addr) {
     return true;
 }
 
-void DebugSession::RemoveInternalBp(ProcessRecord& proc, uint64_t addr) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::RemoveInternalBp(ProcessRecord& proc, uint64_t addr) {
     auto it = proc.breakpoints.find(addr);
     if (it == proc.breakpoints.end()) return;
     it->second.isInternal = false;
     if (!it->second.userVisible) {
         if (it->second.active) {
-            PatchBreakpointByte(proc, addr, it->second.originalByte);
+            PatchBreakpointBytes(proc, addr, it->second.originalBytes);
         }
         proc.recentlyRemovedBreakpoints.insert(addr);
         proc.breakpoints.erase(it);
     }
 }
 
-void DebugSession::ClearRangeStep(ProcessRecord& proc) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::ClearRangeStep(ProcessRecord& proc) {
     if (proc.rangeTempBpAddr != 0) {
         RemoveInternalBp(proc, proc.rangeTempBpAddr);
         proc.rangeTempBpAddr = 0;
+    }
+    if (proc.userStepThreadId != 0) {
+        auto tIt = proc.threads.find(proc.userStepThreadId);
+        if (tIt != proc.threads.end() && HasThreadHandle(tIt->second.handle)) {
+            Registers regs{};
+            if (m_backend.GetThreadRegs(tIt->second.handle, regs, false) && Arch::IsSingleStepEnabled(regs)) {
+                Arch::SetSingleStep(regs, false);
+                m_backend.SetThreadRegs(tIt->second.handle, regs);
+            }
+        }
     }
     proc.rangeStepping = false;
     proc.rangeStepOver = false;
@@ -1066,20 +1021,23 @@ void DebugSession::ClearRangeStep(ProcessRecord& proc) {
     proc.rangeEnd = 0;
     proc.rangeFuncStart = 0;
     proc.rangeFuncEnd = 0;
-    proc.rangePrevRsp = 0;
-    proc.rangeStartRsp = 0;
-    proc.rangeCallRsp = 0;
+    proc.rangePrevSp = 0;
+    proc.rangeStartSp = 0;
+    proc.rangeCallSp = 0;
     proc.rangeStepCount = 0;
     proc.userStepThreadId = 0;
 }
 
-void DebugSession::EmitEvent(MsgType type, const ByteWriter& writer) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::EmitEvent(MsgType type, const ByteWriter& writer) {
     if (m_onEvent) {
         m_onEvent(type, writer.Data());
     }
 }
 
-void DebugSession::EmitDiag(DiagLevel level, const char* comp, const std::string& msg, const std::string& detailsJson) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::EmitDiag(DiagLevel level, const char* comp,
+                                     const std::string& msg, const std::string& detailsJson) {
     ByteWriter w;
     w.WriteU8(static_cast<uint8_t>(level));
     w.WriteString(comp ? comp : "agent");
@@ -1088,18 +1046,20 @@ void DebugSession::EmitDiag(DiagLevel level, const char* comp, const std::string
     EmitEvent(MsgType::EvtDiagLog, w);
 }
 
-void DebugSession::EmitStopped(const StoppedInfo& info) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::EmitStopped(const StoppedInfo& info) {
     m_pausedForUser = (info.reason != StopReason::TargetDllLoaded && info.reason != StopReason::Entry);
     StoppedInfo copy = info;
     if (!copy.hasRegs && copy.threadId != 0) {
         if (auto* proc = ResolveProcess(copy.pid)) {
             auto tIt = proc->threads.find(copy.threadId);
-            if (tIt != proc->threads.end() && tIt->second.handle) {
-                CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL | CONTEXT_FLOATING_POINT;
-                if (GetThreadContext(tIt->second.handle, &ctx)) {
+            if (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle)) {
+                Registers regs{};
+                if (m_backend.GetThreadRegs(tIt->second.handle, regs, true)) {
                     copy.hasRegs = 1;
-                    CopyContextToX64Regs(ctx, copy.regs);
+                    if constexpr (std::is_same_v<Registers, X64Regs>) {
+                        copy.regs = regs;
+                    }
                 }
             }
         }
@@ -1121,7 +1081,8 @@ void DebugSession::EmitStopped(const StoppedInfo& info) {
     EmitEvent(MsgType::EvtStopped, w);
 }
 
-void DebugSession::CleanupProcess(uint32_t pid) {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::CleanupProcess(uint32_t pid) {
     auto it = m_processes.find(pid);
     if (it == m_processes.end()) return;
 
@@ -1148,7 +1109,8 @@ void DebugSession::CleanupProcess(uint32_t pid) {
     m_processes.erase(it);
 }
 
-void DebugSession::ResetAllState() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::ResetAllState() {
     for (auto& [pid, proc] : m_processes) {
         if (proc) ResumeSuspendedThreads(*proc);
     }
@@ -1170,60 +1132,34 @@ void DebugSession::ResetAllState() {
     m_pausedTid = 0;
 }
 
-bool DebugSession::DoLaunch(const std::string& exePath, const std::string& args, const std::string& cwd,
-                            const std::string& targetDllsCsv, bool followChildren, std::string& outErr) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::DoLaunch(const std::string& exePath, const std::string& args, const std::string& cwd,
+                                     const std::string& targetDllsCsv, bool followChildren, std::string& outErr) {
     if (m_attached) {
         outErr = "Already debugging a process";
         return false;
     }
     ResetAllState();
     ParseTargetDllFilter(targetDllsCsv);
-
-    std::string cmdLine = "\"" + exePath + "\"";
-    if (!args.empty()) {
-        cmdLine += " " + args;
-    }
-
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-
-    const char* cwdPtr = cwd.empty() ? nullptr : cwd.c_str();
-    std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
-    mutableCmd.push_back('\0');
-
-    DWORD creationFlags = followChildren ? DEBUG_PROCESS : DEBUG_ONLY_THIS_PROCESS;
     m_followChildren = followChildren;
-    BOOL ok = CreateProcessA(
-        exePath.c_str(),
-        mutableCmd.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        creationFlags,
-        nullptr,
-        cwdPtr,
-        &si,
-        &pi);
 
-    if (!ok) {
-        DWORD err = GetLastError();
-        outErr = "CreateProcessA failed with error " + std::to_string(err);
+    uint32_t rootPid = 0;
+    uint32_t osErr = 0;
+    if (!m_backend.Launch(exePath, args, cwd, followChildren, rootPid, osErr, outErr)) {
         char diagBuf[768];
         std::snprintf(diagBuf, sizeof(diagBuf), "{\"exe\":\"%s\",\"winErr\":%lu}",
-                      EscapeJsonStr(exePath).c_str(), static_cast<unsigned long>(err));
+                      detail::EscapeJsonStr(exePath).c_str(), static_cast<unsigned long>(osErr));
         EmitDiag(DiagLevel::Error, "agent", "launch_failed", diagBuf);
         return false;
     }
 
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    m_rootPid = pi.dwProcessId;
+    m_rootPid = rootPid;
     m_attached = true;
     return true;
 }
 
-bool DebugSession::DoAttach(uint32_t pid, const std::string& targetDllsCsv, std::string& outErr) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::DoAttach(uint32_t pid, const std::string& targetDllsCsv, std::string& outErr) {
     if (m_attached) {
         outErr = "Already debugging a process";
         return false;
@@ -1231,16 +1167,14 @@ bool DebugSession::DoAttach(uint32_t pid, const std::string& targetDllsCsv, std:
     ResetAllState();
     ParseTargetDllFilter(targetDllsCsv);
 
-    if (!DebugActiveProcess(pid)) {
-        DWORD err = GetLastError();
-        outErr = "DebugActiveProcess failed with error " + std::to_string(err);
+    uint32_t osErr = 0;
+    if (!m_backend.Attach(pid, osErr, outErr)) {
         char diagBuf[192];
         std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"winErr\":%lu}",
-                      pid, static_cast<unsigned long>(err));
+                      pid, static_cast<unsigned long>(osErr));
         EmitDiag(DiagLevel::Error, "agent", "attach_failed", diagBuf);
         return false;
     }
-    DebugSetProcessKillOnExit(FALSE);
     m_rootPid = pid;
     m_attached = true;
     return true;
@@ -1248,17 +1182,19 @@ bool DebugSession::DoAttach(uint32_t pid, const std::string& targetDllsCsv, std:
 
 // --- Public thread-safe RPC entry points ---
 
-bool DebugSession::HandleHello(uint32_t& outPid, bool& outPaused, TargetArch& outArch) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::HandleHello(uint32_t& outPid, bool& outPaused, TargetArch& outArch) {
     RunOnDebugThread([&] {
         outPid = m_isPaused ? m_pausedPid : m_rootPid;
         outPaused = m_isPaused;
-        outArch = TargetArch::X64;
+        outArch = Arch::kTargetArch;
     });
     return true;
 }
 
-bool DebugSession::Launch(const std::string& exePath, const std::string& args, const std::string& cwd,
-                          const std::string& targetDllsCsv, bool followChildren, std::string& outErr) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::Launch(const std::string& exePath, const std::string& args, const std::string& cwd,
+                                   const std::string& targetDllsCsv, bool followChildren, std::string& outErr) {
     bool ok = false;
     RunOnDebugThread([&] {
         ok = DoLaunch(exePath, args, cwd, targetDllsCsv, followChildren, outErr);
@@ -1266,7 +1202,8 @@ bool DebugSession::Launch(const std::string& exePath, const std::string& args, c
     return ok;
 }
 
-bool DebugSession::Attach(uint32_t pid, const std::string& targetDllsCsv, std::string& outErr) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::Attach(uint32_t pid, const std::string& targetDllsCsv, std::string& outErr) {
     bool ok = false;
     RunOnDebugThread([&] {
         ok = DoAttach(pid, targetDllsCsv, outErr);
@@ -1274,30 +1211,33 @@ bool DebugSession::Attach(uint32_t pid, const std::string& targetDllsCsv, std::s
     return ok;
 }
 
-bool DebugSession::Continue(uint32_t /*threadId*/) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::Continue(uint32_t /*threadId*/) {
     bool ok = false;
     RunOnDebugThread([&] {
         if (!m_attached || !m_isPaused) {
             return;
         }
-        // Always check m_pausedTid for active BP re-arming (even if UI selected another thread before F5!)
         uint32_t tid = m_pausedTid;
         auto* proc = ResolveProcess(m_pausedPid);
         if (proc) {
             auto tIt = proc->threads.find(tid);
-            if (tIt != proc->threads.end() && tIt->second.handle) {
-                CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(tIt->second.handle, &ctx)) {
-                    auto bpIt = proc->breakpoints.find(ctx.Rip);
+            if (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle)) {
+                Registers regs{};
+                if (m_backend.GetThreadRegs(tIt->second.handle, regs, false)) {
+                    uint64_t ip = Arch::GetIp(regs);
+                    auto bpIt = proc->breakpoints.find(ip);
                     if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-                        PatchBreakpointByte(*proc, ctx.Rip, bpIt->second.originalByte);
+                        PatchBreakpointBytes(*proc, ip, bpIt->second.originalBytes);
                         SuspendOtherThreads(*proc, tid);
-                        ctx.EFlags |= kX64TrapFlag;
-                        SetThreadContext(tIt->second.handle, &ctx);
-                        proc->rearmBpAddr = ctx.Rip;
+                        Arch::SetSingleStep(regs, true);
+                        m_backend.SetThreadRegs(tIt->second.handle, regs);
+                        proc->rearmBpAddr = ip;
                         proc->rearmThreadId = tid;
                         proc->rearmResumeAfter = true;
+                    } else if (Arch::IsSingleStepEnabled(regs) && proc->userStepThreadId == 0 && proc->rearmBpAddr == 0) {
+                        Arch::SetSingleStep(regs, false);
+                        m_backend.SetThreadRegs(tIt->second.handle, regs);
                     }
                 }
             }
@@ -1308,7 +1248,8 @@ bool DebugSession::Continue(uint32_t /*threadId*/) {
     return ok;
 }
 
-bool DebugSession::SingleStep(uint32_t threadId, bool freezeOthers) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::SingleStep(uint32_t threadId, bool freezeOthers) {
     bool ok = false;
     RunOnDebugThread([&] {
         if (!m_attached || !m_isPaused) {
@@ -1318,29 +1259,25 @@ bool DebugSession::SingleStep(uint32_t threadId, bool freezeOthers) {
         auto* proc = ResolveProcessForThread(tid);
         if (!proc) return;
         auto tIt = proc->threads.find(tid);
-        if (tIt == proc->threads.end() || !tIt->second.handle) {
+        if (tIt == proc->threads.end() || !HasThreadHandle(tIt->second.handle)) {
             return;
         }
 
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(tIt->second.handle, &ctx)) {
+        Registers regs{};
+        if (!m_backend.GetThreadRegs(tIt->second.handle, regs, false)) {
             return;
         }
 
         if (freezeOthers) {
             SuspendOtherThreads(*proc, tid);
         } else if (tid != m_pausedTid && m_pausedPid == proc->pid) {
-            // If stepping a sibling thread while m_pausedTid sits on an active 0xCC BP,
-            // keep m_pausedTid suspended for this single step so it doesn't re-hit immediately.
             auto ptIt = proc->threads.find(m_pausedTid);
-            if (ptIt != proc->threads.end() && ptIt->second.handle) {
-                CONTEXT pctx{};
-                pctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(ptIt->second.handle, &pctx)) {
-                    auto pbp = proc->breakpoints.find(pctx.Rip);
+            if (ptIt != proc->threads.end() && HasThreadHandle(ptIt->second.handle)) {
+                Registers pregs{};
+                if (m_backend.GetThreadRegs(ptIt->second.handle, pregs, false)) {
+                    auto pbp = proc->breakpoints.find(Arch::GetIp(pregs));
                     if (pbp != proc->breakpoints.end() && pbp->second.active) {
-                        if (SuspendThread(ptIt->second.handle) != static_cast<DWORD>(-1)) {
+                        if (m_backend.SuspendThread(ptIt->second.handle)) {
                             proc->suspendedThreads.push_back(m_pausedTid);
                         }
                     }
@@ -1348,29 +1285,31 @@ bool DebugSession::SingleStep(uint32_t threadId, bool freezeOthers) {
             }
         }
 
-        auto bpIt = proc->breakpoints.find(ctx.Rip);
+        uint64_t ip = Arch::GetIp(regs);
+        auto bpIt = proc->breakpoints.find(ip);
         if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-            PatchBreakpointByte(*proc, ctx.Rip, bpIt->second.originalByte);
+            PatchBreakpointBytes(*proc, ip, bpIt->second.originalBytes);
             if (!freezeOthers) {
                 SuspendOtherThreads(*proc, tid);
             }
-            proc->rearmBpAddr = ctx.Rip;
+            proc->rearmBpAddr = ip;
             proc->rearmThreadId = tid;
             proc->rearmResumeAfter = false;
         } else {
             proc->userStepThreadId = tid;
         }
 
-        ctx.EFlags |= kX64TrapFlag;
-        SetThreadContext(tIt->second.handle, &ctx);
+        Arch::SetSingleStep(regs, true);
+        m_backend.SetThreadRegs(tIt->second.handle, regs);
         m_resumeRequested = true;
         ok = true;
     });
     return ok;
 }
 
-bool DebugSession::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t rangeEnd,
-                             uint64_t funcStart, uint64_t funcEnd, bool stepOver, bool freezeOthers) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t rangeEnd,
+                                      uint64_t funcStart, uint64_t funcEnd, bool stepOver, bool freezeOthers) {
     bool ok = false;
     RunOnDebugThread([&] {
         if (!m_attached || !m_isPaused) {
@@ -1380,13 +1319,12 @@ bool DebugSession::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t ra
         auto* proc = ResolveProcessForThread(tid);
         if (!proc) return;
         auto tIt = proc->threads.find(tid);
-        if (tIt == proc->threads.end() || !tIt->second.handle) {
+        if (tIt == proc->threads.end() || !HasThreadHandle(tIt->second.handle)) {
             return;
         }
 
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_CONTROL;
-        if (!GetThreadContext(tIt->second.handle, &ctx)) {
+        Registers regs{};
+        if (!m_backend.GetThreadRegs(tIt->second.handle, regs, false)) {
             return;
         }
 
@@ -1398,8 +1336,8 @@ bool DebugSession::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t ra
         proc->rangeEnd = rangeEnd;
         proc->rangeFuncStart = funcStart;
         proc->rangeFuncEnd = funcEnd;
-        proc->rangePrevRsp = ctx.Rsp;
-        proc->rangeStartRsp = ctx.Rsp;
+        proc->rangePrevSp = Arch::GetSp(regs);
+        proc->rangeStartSp = Arch::GetSp(regs);
         proc->rangeStepCount = 0;
         proc->userStepThreadId = tid;
 
@@ -1407,13 +1345,12 @@ bool DebugSession::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t ra
             SuspendOtherThreads(*proc, tid);
         } else if (tid != m_pausedTid && m_pausedPid == proc->pid) {
             auto ptIt = proc->threads.find(m_pausedTid);
-            if (ptIt != proc->threads.end() && ptIt->second.handle) {
-                CONTEXT pctx{};
-                pctx.ContextFlags = CONTEXT_CONTROL;
-                if (GetThreadContext(ptIt->second.handle, &pctx)) {
-                    auto pbp = proc->breakpoints.find(pctx.Rip);
+            if (ptIt != proc->threads.end() && HasThreadHandle(ptIt->second.handle)) {
+                Registers pregs{};
+                if (m_backend.GetThreadRegs(ptIt->second.handle, pregs, false)) {
+                    auto pbp = proc->breakpoints.find(Arch::GetIp(pregs));
                     if (pbp != proc->breakpoints.end() && pbp->second.active) {
-                        if (SuspendThread(ptIt->second.handle) != static_cast<DWORD>(-1)) {
+                        if (m_backend.SuspendThread(ptIt->second.handle)) {
                             proc->suspendedThreads.push_back(m_pausedTid);
                         }
                     }
@@ -1421,26 +1358,28 @@ bool DebugSession::StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t ra
             }
         }
 
-        auto bpIt = proc->breakpoints.find(ctx.Rip);
+        uint64_t ip = Arch::GetIp(regs);
+        auto bpIt = proc->breakpoints.find(ip);
         if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-            PatchBreakpointByte(*proc, ctx.Rip, bpIt->second.originalByte);
+            PatchBreakpointBytes(*proc, ip, bpIt->second.originalBytes);
             if (!freezeOthers) {
                 SuspendOtherThreads(*proc, tid);
             }
-            proc->rearmBpAddr = ctx.Rip;
+            proc->rearmBpAddr = ip;
             proc->rearmThreadId = tid;
             proc->rearmResumeAfter = false;
         }
 
-        ctx.EFlags |= kX64TrapFlag;
-        SetThreadContext(tIt->second.handle, &ctx);
+        Arch::SetSingleStep(regs, true);
+        m_backend.SetThreadRegs(tIt->second.handle, regs);
         m_resumeRequested = true;
         ok = true;
     });
     return ok;
 }
 
-bool DebugSession::Pause() {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::Pause() {
     bool ok = false;
     RunOnDebugThread([&] {
         if (!m_attached || m_processes.empty()) {
@@ -1448,13 +1387,11 @@ bool DebugSession::Pause() {
         }
         if (m_isPaused) {
             if (!m_pausedForUser) {
-                // Currently inside an internal Entry/TargetDllLoaded micro-pause: break immediately once it resumes!
                 m_pendingBreakOnResume = true;
             }
             ok = true;
             return;
         }
-        // Prefer pausing a process that has a target module loaded; fallback to any active process
         ProcessRecord* target = nullptr;
         for (auto& [pid, proc] : m_processes) {
             for (const auto& [base, mod] : proc->modules) {
@@ -1469,20 +1406,21 @@ bool DebugSession::Pause() {
             target = m_processes.begin()->second.get();
         }
         target->pauseRequested = true;
-        ok = (DebugBreakProcess(target->hProcess) != 0);
+        ok = m_backend.BreakProcess(target->hProcess);
     });
     return ok;
 }
 
-bool DebugSession::Terminate() {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::Terminate() {
     bool ok = false;
     bool wasAttached = false;
     RunOnDebugThread([&] {
         wasAttached = m_attached.load();
         m_terminating = true;
         for (auto& [pid, proc] : m_processes) {
-            if (proc && proc->hProcess) {
-                TerminateProcess(proc->hProcess, 0);
+            if (proc && HasHandle(proc->hProcess)) {
+                m_backend.TerminateProcess(proc->hProcess, 0);
             }
         }
         if (m_isPaused) {
@@ -1490,7 +1428,6 @@ bool DebugSession::Terminate() {
         }
         ok = true;
     });
-    // Wait briefly for EXIT_PROCESS_DEBUG_EVENT to drain so immediate relaunch on persistent agent never races!
     if (wasAttached) {
         std::unique_lock<std::mutex> lk(m_idleMtx);
         bool drained = m_idleCv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return !m_attached.load(); });
@@ -1498,10 +1435,10 @@ bool DebugSession::Terminate() {
             lk.unlock();
             RunOnDebugThread([&] {
                 for (auto& [pid, proc] : m_processes) {
-                    if (proc && proc->hProcess) {
-                        TerminateProcess(proc->hProcess, 1);
+                    if (proc && HasHandle(proc->hProcess)) {
+                        m_backend.TerminateProcess(proc->hProcess, 1);
                     }
-                    DebugActiveProcessStop(pid);
+                    m_backend.DetachProcess(pid);
                 }
                 ResetAllState();
             });
@@ -1510,7 +1447,8 @@ bool DebugSession::Terminate() {
     return ok;
 }
 
-bool DebugSession::Detach() {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::Detach() {
     bool ok = false;
     bool waitDetach = false;
     RunOnDebugThread([&] {
@@ -1518,13 +1456,12 @@ bool DebugSession::Detach() {
             ok = true;
             return;
         }
-        // Restore every patched 0xCC byte, clear trap flags, and resume suspended threads across all processes
         for (auto& [pid, proc] : m_processes) {
             if (!proc) continue;
             ClearRangeStep(*proc);
             for (const auto& [bpAddr, bp] : proc->breakpoints) {
                 if (bp.active) {
-                    PatchBreakpointByte(*proc, bpAddr, bp.originalByte);
+                    PatchBreakpointBytes(*proc, bpAddr, bp.originalBytes);
                     proc->recentlyRemovedBreakpoints.insert(bpAddr);
                 }
             }
@@ -1534,12 +1471,11 @@ bool DebugSession::Detach() {
             proc->rearmResumeAfter = false;
             proc->pauseRequested = false;
             for (const auto& [tid, tr] : proc->threads) {
-                if (tr.handle) {
-                    CONTEXT ctx{};
-                    ctx.ContextFlags = CONTEXT_CONTROL;
-                    if (GetThreadContext(tr.handle, &ctx) && (ctx.EFlags & kX64TrapFlag)) {
-                        ctx.EFlags &= ~kX64TrapFlag;
-                        SetThreadContext(tr.handle, &ctx);
+                if (HasThreadHandle(tr.handle)) {
+                    Registers regs{};
+                    if (m_backend.GetThreadRegs(tr.handle, regs, false) && Arch::IsSingleStepEnabled(regs)) {
+                        Arch::SetSingleStep(regs, false);
+                        m_backend.SetThreadRegs(tr.handle, regs);
                     }
                 }
             }
@@ -1547,17 +1483,16 @@ bool DebugSession::Detach() {
         }
 
         if (m_isPaused) {
-            // Must ContinueDebugEvent BEFORE DebugActiveProcessStop so target doesn't remain halted
-            m_continueStatus = DBG_CONTINUE;
+            m_continueStatus = ContinueDisposition::Handled;
             m_detachAfterResume = true;
             m_resumeRequested = true;
             waitDetach = true;
         } else {
-            DebugSetProcessKillOnExit(FALSE);
+            m_backend.SetKillOnExit(false);
             std::vector<uint32_t> pids;
             for (const auto& [pid, p] : m_processes) pids.push_back(pid);
             for (uint32_t pid : pids) {
-                DebugActiveProcessStop(pid);
+                m_backend.DetachProcess(pid);
             }
             ResetAllState();
         }
@@ -1571,18 +1506,20 @@ bool DebugSession::Detach() {
     return ok;
 }
 
-void DebugSession::OnClientDisconnected() {
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::OnClientDisconnected() {
     if (m_attached.load()) {
         std::fprintf(stderr, "[agent] client dropped while attached; cleaning up debuggee so agent stays ready\n");
         Terminate();
     }
 }
 
-bool DebugSession::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, uint32_t& outBpId) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal, uint32_t& outBpId) {
     bool ok = false;
     RunOnDebugThread([&] {
         auto* proc = ResolveProcess(pid);
-        if (!proc || !proc->hProcess) {
+        if (!proc || !HasHandle(proc->hProcess)) {
             return;
         }
         auto it = proc->breakpoints.find(address);
@@ -1593,7 +1530,7 @@ bool DebugSession::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal
                 it->second.isInternal = true;
             }
             if (!it->second.active) {
-                PatchBreakpointByte(*proc, address, kX64Int3);
+                PatchBreakpointBytes(*proc, address, Arch::BreakpointBytes());
                 it->second.active = true;
             }
             outBpId = it->second.id;
@@ -1601,18 +1538,18 @@ bool DebugSession::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal
             return;
         }
 
-        uint8_t orig = 0;
-        if (!ReadOriginalByte(*proc, address, orig)) {
+        std::array<std::byte, Arch::kBreakpointSize> orig{};
+        if (!ReadCodeBytes(*proc, address, orig)) {
             return;
         }
-        if (!PatchBreakpointByte(*proc, address, kX64Int3)) {
+        if (!PatchBreakpointBytes(*proc, address, Arch::BreakpointBytes())) {
             return;
         }
 
         BreakpointRecord rec{};
         rec.id = m_nextBpId++;
         rec.address = address;
-        rec.originalByte = orig;
+        rec.originalBytes = orig;
         rec.isInternal = isInternal;
         rec.userVisible = !isInternal;
         rec.active = true;
@@ -1624,7 +1561,8 @@ bool DebugSession::SetBreakpoint(uint32_t pid, uint64_t address, bool isInternal
     return ok;
 }
 
-bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal) {
     bool ok = false;
     RunOnDebugThread([&] {
         auto* proc = ResolveProcess(pid);
@@ -1637,7 +1575,6 @@ bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInter
             ok = true;
             return;
         }
-        // Preserve co-located breakpoints: removing an internal BP must not destroy a user BP (and vice versa)
         if (isInternal) {
             it->second.isInternal = false;
             if (it->second.userVisible) {
@@ -1652,7 +1589,7 @@ bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInter
             }
         }
         if (it->second.active) {
-            PatchBreakpointByte(*proc, address, it->second.originalByte);
+            PatchBreakpointBytes(*proc, address, it->second.originalBytes);
         }
         proc->recentlyRemovedBreakpoints.insert(address);
         proc->breakpoints.erase(it);
@@ -1661,27 +1598,34 @@ bool DebugSession::RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInter
     return ok;
 }
 
-bool DebugSession::ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std::vector<uint8_t>& outData) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std::vector<uint8_t>& outData) {
     bool ok = false;
     RunOnDebugThread([&] {
         outData.clear();
         auto* proc = ResolveProcess(pid);
-        if (!proc || !proc->hProcess || size == 0) {
+        if (!proc || !HasHandle(proc->hProcess) || size == 0) {
             return;
         }
         outData.resize(size);
-        SIZE_T bytesRead = 0;
-        if (!ReadProcessMemory(proc->hProcess, reinterpret_cast<LPCVOID>(address),
-                               outData.data(), size, &bytesRead) ||
-            bytesRead == 0) {
+        size_t bytesRead = 0;
+        std::span<std::byte> outSpan(reinterpret_cast<std::byte*>(outData.data()), outData.size());
+        if (!m_backend.ReadMemory(proc->hProcess, address, outSpan, bytesRead) || bytesRead == 0) {
             outData.clear();
             return;
         }
         outData.resize(bytesRead);
 
+        // Mask active software breakpoints (supports 1-byte x64 0xCC and 4-byte ARM64 BRK!)
+        const uint64_t readEnd = address + outData.size();
         for (const auto& [bpAddr, bp] : proc->breakpoints) {
-            if (bp.active && bpAddr >= address && bpAddr < address + outData.size()) {
-                outData[static_cast<size_t>(bpAddr - address)] = bp.originalByte;
+            if (!bp.active) continue;
+            for (size_t i = 0; i < Arch::kBreakpointSize; ++i) {
+                uint64_t byteAddr = bpAddr + i;
+                if (byteAddr >= address && byteAddr < readEnd) {
+                    outData[static_cast<size_t>(byteAddr - address)] =
+                        std::to_integer<uint8_t>(bp.originalBytes[i]);
+                }
             }
         }
         ok = true;
@@ -1689,22 +1633,23 @@ bool DebugSession::ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std
     return ok;
 }
 
-bool DebugSession::WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data) {
     bool ok = false;
     RunOnDebugThread([&] {
         auto* proc = ResolveProcess(pid);
-        if (!proc || !proc->hProcess || data.empty()) {
+        if (!proc || !HasHandle(proc->hProcess) || data.empty()) {
             return;
         }
-        SIZE_T written = 0;
-        ok = (WriteProcessMemory(proc->hProcess, reinterpret_cast<LPVOID>(address),
-                                 data.data(), data.size(), &written) != 0 &&
-              written == data.size());
+        size_t written = 0;
+        std::span<const std::byte> inSpan(reinterpret_cast<const std::byte*>(data.data()), data.size());
+        ok = m_backend.WriteMemory(proc->hProcess, address, inSpan, written);
     });
     return ok;
 }
 
-bool DebugSession::GetRegs(uint32_t threadId, X64Regs& outRegs) {
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::GetRegs(uint32_t threadId, Registers& outRegs) {
     bool ok = false;
     RunOnDebugThread([&] {
         std::memset(&outRegs, 0, sizeof(outRegs));
@@ -1712,21 +1657,16 @@ bool DebugSession::GetRegs(uint32_t threadId, X64Regs& outRegs) {
         auto* proc = ResolveProcessForThread(tid);
         if (!proc) return;
         auto it = proc->threads.find(tid);
-        if (it == proc->threads.end() || !it->second.handle) {
+        if (it == proc->threads.end() || !HasThreadHandle(it->second.handle)) {
             return;
         }
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_INTEGER | CONTEXT_CONTROL | CONTEXT_FLOATING_POINT;
-        if (!GetThreadContext(it->second.handle, &ctx)) {
-            return;
-        }
-        CopyContextToX64Regs(ctx, outRegs);
-        ok = true;
+        ok = m_backend.GetThreadRegs(it->second.handle, outRegs, true);
     });
     return ok;
 }
 
-std::vector<ThreadInfo> DebugSession::ListThreads() {
+template <AgentTraits Traits>
+std::vector<ThreadInfo> DebugSessionT<Traits>::ListThreads() {
     std::vector<ThreadInfo> result;
     RunOnDebugThread([&] {
         for (const auto& [pid, proc] : m_processes) {
@@ -1738,7 +1678,8 @@ std::vector<ThreadInfo> DebugSession::ListThreads() {
     return result;
 }
 
-std::vector<ModuleInfo> DebugSession::ListModules() {
+template <AgentTraits Traits>
+std::vector<ModuleInfo> DebugSessionT<Traits>::ListModules() {
     std::vector<ModuleInfo> result;
     RunOnDebugThread([&] {
         for (const auto& [pid, proc] : m_processes) {

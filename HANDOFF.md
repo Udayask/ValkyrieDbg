@@ -11,9 +11,10 @@
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
 - **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.7) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py`) — 1,962 / 1,962 passing in ~163 s (`--tier full --jobs 8`)**
-  - Tiers: `smoke` (30), `core` (160 handcrafted cases, ~24 s), `wine` (22), `soak` (8), `matrix` (1,802 cross-axis combinations across Windows/Wine × `/Od`/`/O2` × direct/launcher/grandchild3/dual/attach × filter/option modes), `full` (1,962).
-  - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.43 ms**, **p95 = 3.96 ms**, **max = 5.19 ms** (`stackTrace` **~1.05 ms**, `locals` **~4.0–6.5 ms**).
+- **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 161/161 core (~20 s), 1,802/1,802 matrix (~2.5 m), 13/13 native C++20 unit tests (~80 ms)**
+  - Tiers: `unit` (13 in-memory C++20 tests), `smoke` (31), `core` (161), `wine` (22), `soak` (8), `matrix` (1,802), `full` (1,963).
+  - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Next milestone**
 
 ---
@@ -56,18 +57,29 @@ python C:\Learning\wine-dll-debugger\tools\run_all_tests.py --tier full --jobs 8
 ```text
 protocol/
   wire_protocol.hpp         # Binary TCP protocol v3 (TargetArch, per-PID routing, Detach RPC, isInternal BP flag, StepRange, X64Regs with xmmLow[16])
+  arch_traits.hpp           # Leaf C++20 ArchConcept, HasArch<T>, and X64Arch (breakpoint opcode span, IP/SP/FP, single-step flag, display register iterator)
 agent/                      # dbg_agent.exe — pure Win32 Debug API + Winsock2 (static CRT /MT)
-  main.cpp                  # CLI: --port <port>
+  main.cpp                  # Instantiates DebugSessionT<WinX64AgentTraits> + TcpServerT<WinX64AgentTraits>
+  agent_traits.hpp          # OS-neutral OsDebugEvent, ProcessBackendConcept, HasProcessBackend<T>, AgentTraits<T>
+  win32_process_backend.hpp # Win32ProcessBackend<HasArch> + WinX64AgentTraits bundle (static_assert verified)
   pe_inspector.hpp/.cpp     # Reads PE Export name + GetMappedFileNameA + CodeView RSDS PDB GUID/Age/path via ReadProcessMemory (handles zero-export DLLs)
-  debug_session.hpp/.cpp    # Dedicated Win32 debug-loop thread (DEBUG_PROCESS multi-process, fast-launcher grace poll, Detach 150ms drain, Pause-during-micro-pause latch, ref-counted user/internal BPs, XMM context)
-  tcp_server.hpp/.cpp       # Single-send() coalesced TCP framing server + OnClientDisconnected() cleanup
+  debug_session.hpp/.inl    # DebugSessionT<AgentTraits> — OS-header-free debug loop, generalized multi-byte BP patching/masking, Trap Flag hygiene (B26)
+  tcp_server.hpp/.cpp       # TcpServerT<AgentTraits> single-send() coalesced TCP framing server + OnClientDisconnected() cleanup
 adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA SDK (static CRT /MT)
-  main.cpp                  # CLI: [--log <path>] [--log-dir <dir>] [--verbose-log]
+  main.cpp                  # Instantiates DapServerT<WinX64AdapterTraits>
+  adapter_traits.hpp        # AgentClientConcept, SymbolEngineConcept, DapTransportConcept, AdapterTraits<T>
+  win32_adapter_traits.hpp  # TcpAgentClient<T>, DiaSymbolEngine<T>, WinX64AdapterTraits bundle (static_assert verified)
+  dap_transport.hpp         # StdioDapTransport<T> (Content-Length framing over stdin/stdout)
+  symbol_types.hpp          # Lightweight DIA-free symbol/frame/variable types shared by production and mock symbol engines
   diag_log.hpp              # Structured JSONL Flight Recorder (ISO timestamps, t_ms/dt_ms, rotating 10-session pruning)
   json.hpp                  # Self-contained JSON parser/serializer (std::isfinite guard, UTF-16 surrogate pair decoding)
   tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + Detach RPC + RPC latency telemetry
   dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; 2-pass exact/inlinee source BP resolution (+15 snap bound), live-range findChildrenExByVA + XMM/8/16-bit reg decoding, bitfields/wchar_t*/typedefs/base-class/static/ptr[i], UWOP_SET_FPREG unwind fix
-  dap_server.hpp/.cpp       # DAP state machine, multi-site BP binding, recursive/multi-thread StepOut, clean Detach, Win32 arg quoting, 4 KB per-stop memory page cache, deadlock-aware Pause, EvtDiagLog ingestion
+  dap_server.hpp/.inl       # DapServerT<AdapterTraits> — multi-site BP binding, recursive/multi-thread StepOut, symbol-less 1-step stop (B27), clean Detach, Win32 arg quoting, 4 KB page cache, deadlock-aware Pause
+tests/                      # Native C++20 Traits-Bundle unit tests (links only wire_protocol, ~80 ms)
+  mock_process_backend.hpp  # MockProcessBackend<HasArch> + TestX64AgentTraits : WinX64AgentTraits
+  mock_adapter_components.hpp # MockAgentClient, MockSymbolEngine, MemoryDapTransport + TestX64AdapterTraits : WinX64AdapterTraits
+  unit_tests.cpp            # 13 deterministic in-memory unit tests (incl. 4-byte SyntheticArm64Arch, B9/B12/B17/B22/B23/B26/B27)
 vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 18)
   ValkyrieDbg.csproj        # PackageReference VSSDK project bundling Release Native\ binaries + logos
   source.extension.vsixmanifest
@@ -119,7 +131,8 @@ tools/
 13. **Fast-launcher child-spawn grace poll (`agent/debug_session.cpp`):** When a fast launcher calls `CreateProcess` and exits before `WaitForDebugEvent` delivers the child's `CREATE_PROCESS_DEBUG_EVENT`, `EXIT_PROCESS_DEBUG_EVENT` empties `m_processes` prematurely. When `m_followChildren && !m_terminating`, the debug loop polls for up to 150 ms for a queued child `CREATE_PROCESS_DEBUG_EVENT` before emitting `EvtProcessExit`.
 14. **`/O2` live-range locals, inlinees & snap bounds (`adapter/dia_symbols.cpp`):** Use `findChildrenExByVA(..., frame.rip)` instead of `findChildren(SymTagData)` so `/O2` variables in `XMM0..15` (`CV_AMD64_XMM0L` / `XMM0_0`) and 8/16-bit GPRs read live register values instead of unwritten shadow stack slots. Always enforce `actualLine >= line && actualLine <= line + 15` on BOTH `findLinesByLinenum` AND `findInlineeLinesByLinenum` so `/O2` breakpoints never jump >100 lines into unrelated functions.
 15. **Ref-counted user vs internal breakpoints (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Internal BPs (`stopOnEntry`, `StepOut` temp BPs) pass `isInternal = true` on removal so clearing them never deletes a co-located user breakpoint.
-16. **Pooled agent pipe hygiene (`tools/tests_matrix.py`):** Never attach `stderr=subprocess.PIPE` to a persistent `dbg_agent.exe` without a reader thread—Windows' 4 KB anonymous pipe fills up after ~5 sessions and deadlocks the debug loop (`DEVNULL` is required). Under WSL2, terminate Wine agents with `wsl -- pkill -f "dbg_agent.exe --port <port>"` since killing `wsl.exe` leaves the Linux Wine process running.
+16. **Pooled agent pipe hygiene (`tools/tests_matrix.py`, `tools/run_all_tests.py`):** Never attach `stderr=subprocess.PIPE` to a persistent `dbg_agent.exe` without a reader thread—Windows' 4 KB anonymous pipe fills up after ~5 sessions and deadlocks the debug loop (`DEVNULL` is required). Under WSL2, poll TCP readiness before launching and terminate Wine agents with `wsl -- pkill -f "dbg_agent.exe --port <port>"` since killing `wsl.exe` leaves the Linux Wine process running.
+17. **Orphaned Trap Flag & symbol-less stepping hygiene (`B26`, `B27`):** Whenever `ClearRangeStep()` or a queued sibling `0xCC` breakpoint cancels an active step, always clear `Arch::SetSingleStep(regs, false)` (`EFlags.TF`) so the thread never fires an unhandled `EXCEPTION_SINGLE_STEP` after `Continue()`. When `next`/`stepIn` starts inside a symbol-less module (`startFile.empty()`), stop cleanly after 1 instruction step rather than spinning 256 frozen single-steps inside OS exception dispatchers.
 
 ---
 

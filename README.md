@@ -26,6 +26,7 @@ Visual Studio 2022 / VS 18 (ValkyrieDbg VSIX -> DebugAdapterHost / DAP)
 - **Launcher → Child EXE → Dynamic DLL:** Uses `DEBUG_PROCESS` with `(pid, baseAddress)` module keying—stays attached to spawned child games after the launcher exits, and binds deferred DLL breakpoints before `DllMain` runs.
 - **D3D12-ready ergonomics:** Silently suppresses non-target first-chance SEH noise (e.g. `SetThreadName`), auto-breaks on Access Violations with exact read/write faulting address, deadlock-aware **Break All** (skips `ntdll!DbgBreakPoint` and focuses the target DLL thread), and multi-thread-safe breakpoint re-arming.
 - **ValkyrieDbg VSIX (`vsix/`):** Dark-glass Skunkworks launcher dialog (browse `.exe`, working directory, args, target DLLs, PDB symbol paths, `Win → WSL Z:\` path converter, live TCP agent ping, one-click **Export Diagnostics .zip**) bundling `/O2` `dbg_adapter.exe`, `msdia140.dll`, and `dbg_agent.exe`.
+- **C++20 Traits-Bundle Dependency Injection:** Zero-overhead compile-time architecture & backend wiring across both `agent/` (`DebugSessionT<AgentTraits>`, `Win32ProcessBackend<T>`) and `adapter/` (`DapServerT<AdapterTraits>`, `TcpAgentClient<T>`, `DiaSymbolEngine<T>`, `StdioDapTransport<T>`) using layered acyclic C++20 `concepts` (`ArchConcept`, `HasArch`, `AgentTraits`, `AdapterTraits`) and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides for 75 ms deterministic in-memory C++ unit tests (`unit_tests.exe`).
 - **Always-on Flight Recorder & Triage CLI:** Structured rotating JSONL logs (`%LocalAppData%\ValkyrieDbg\logs\session_*.jsonl`, last 10 sessions) interleaving adapter (`session`, `dap`, `rpc`, `pdb`, `bp`, `step`) and target agent (`EvtDiagLog`) events with millisecond timings, PDB GUID/Age verification, and `tools\analyze_log.py` for 1-page root-cause reports from `.jsonl` or exported `.zip` bundles.
 
 ## Build Native Binaries (CMake + MSVC + Ninja Multi-Config)
@@ -50,14 +51,16 @@ msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release
 
 Output: `vsix\bin\Release\ValkyrieDbg.vsix` (v1.0.7 — installs into VS 2022 and VS 18).
 
-## Run the 1,962-Case Tiered Automated Test Suite (Windows + WSL2 Wine 9.0 + `/O2` + VSIX)
+## Run the 1,963-Case Tiered Automated Test Suite (C++20 Unit + Windows + WSL2 Wine 9.0 + `/O2` + VSIX)
 
 ```bat
-python tools\run_all_tests.py --tier smoke --jobs 8     #   30 cases (~4s)   — fast PR sanity check
-python tools\run_all_tests.py --tier core --jobs 8      #  160 cases (~24s)  — full handcrafted regression suite
+build\bin\Release\unit_tests.exe                        #   13 C++20 in-memory unit tests (~80ms)
+python tools\run_all_tests.py --tier unit               #    1 suite entry wrapping unit_tests.exe
+python tools\run_all_tests.py --tier smoke --jobs 8     #   31 cases (~4s)   — fast PR sanity check
+python tools\run_all_tests.py --tier core --jobs 8      #  161 cases (~20s)  — unit + handcrafted regression suite
 python tools\run_all_tests.py --tier wine --jobs 8      #   22 cases (~15s)  — WSL2 Wine 9.0 integration & soak
 python tools\run_all_tests.py --tier matrix --jobs 8    # 1802 cases (~2.5m) — full cross-axis combinatorial matrix
-python tools\run_all_tests.py --tier full --jobs 8      # 1962 cases (~2.7m) — complete core + matrix verification
+python tools\run_all_tests.py --tier full --jobs 8      # 1963 cases (~2.8m) — complete unit + core + matrix verification
 python tools\run_all_tests.py --list-counts             # print tier breakdown
 ```
 

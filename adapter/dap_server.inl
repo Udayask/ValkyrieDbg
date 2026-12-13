@@ -1,38 +1,36 @@
-#include "dap_server.hpp"
+#pragma once
 
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
-#include <io.h>
 
 namespace wdbg {
 
-namespace {
+namespace dap_detail {
 
-std::string NormalizePathKey(std::string p) {
+inline std::string NormalizePathKey(std::string p) {
     std::replace(p.begin(), p.end(), '/', '\\');
     std::transform(p.begin(), p.end(), p.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return p;
 }
 
-std::string Hex64(uint64_t v) {
+inline std::string Hex64(uint64_t v) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "0x%016llx", static_cast<unsigned long long>(v));
     return buf;
 }
 
-std::string Hex32(uint32_t v) {
+inline std::string Hex32(uint32_t v) {
     char buf[24];
     std::snprintf(buf, sizeof(buf), "0x%08x", v);
     return buf;
 }
 
-std::string QuoteWin32Arg(const std::string& arg) {
+inline std::string QuoteWin32Arg(const std::string& arg) {
     if (arg.empty()) return "\"\"";
     bool needsQuotes = false;
     for (char c : arg) {
@@ -63,17 +61,19 @@ std::string QuoteWin32Arg(const std::string& arg) {
     return out;
 }
 
-} // namespace
+} // namespace dap_detail
 
-DapServer::DapServer(const std::string& logPath) : DapServer(DapServerOptions{logPath, "", false}) {}
+template <AdapterTraits Traits>
+DapServerT<Traits>::DapServerT(const std::string& logPath) : DapServerT(DapServerOptions{logPath, "", false}) {}
 
-DapServer::DapServer(const DapServerOptions& opts) {
+template <AdapterTraits Traits>
+DapServerT<Traits>::DapServerT(const DapServerOptions& opts) {
     if (!opts.logPath.empty()) {
         m_diag.OpenFile(opts.logPath, opts.verboseLog);
     } else if (!opts.logDir.empty()) {
         m_diag.OpenRotatingDir(opts.logDir, opts.verboseLog, 10);
     }
-    m_client = std::make_unique<TcpClient>([this](MsgType type, const std::vector<uint8_t>& payload) {
+    m_client = std::make_unique<AgentClient>([this](MsgType type, const std::vector<uint8_t>& payload) {
         EnqueueAgentEvent(type, payload);
     });
     m_client->SetRpcTraceCallback([this](MsgType type, bool ok, double elapsedMs, uint32_t reqBytes, uint32_t respBytes) {
@@ -96,7 +96,8 @@ DapServer::DapServer(const DapServerOptions& opts) {
     });
 }
 
-bool DapServer::ReadMemoryCached(uint32_t pid, uint64_t addr, uint32_t size, std::vector<uint8_t>& out) {
+template <AdapterTraits Traits>
+bool DapServerT<Traits>::ReadMemoryCached(uint32_t pid, uint64_t addr, uint32_t size, std::vector<uint8_t>& out) {
     out.clear();
     if (!m_client || size == 0) return false;
     if (size > 4096) {
@@ -154,13 +155,15 @@ bool DapServer::ReadMemoryCached(uint32_t pid, uint64_t addr, uint32_t size, std
     return !out.empty();
 }
 
-ReadMemFn DapServer::MakeReadMemForPid(uint32_t pid) {
+template <AdapterTraits Traits>
+ReadMemFn DapServerT<Traits>::MakeReadMemForPid(uint32_t pid) {
     return [this, pid](uint64_t addr, uint32_t size, std::vector<uint8_t>& out) -> bool {
         return ReadMemoryCached(pid, addr, size, out);
     };
 }
 
-bool DapServer::GetRegsCached(uint32_t tid, X64Regs& outRegs) {
+template <AdapterTraits Traits>
+bool DapServerT<Traits>::GetRegsCached(uint32_t tid, Registers& outRegs) {
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         auto it = m_cachedRegsByTid.find(tid);
@@ -179,7 +182,8 @@ bool DapServer::GetRegsCached(uint32_t tid, X64Regs& outRegs) {
     return true;
 }
 
-void DapServer::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip, bool stepOver) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip, bool stepOver) {
     uint64_t lineStart = 0, lineEnd = 0;
     std::string lineFile;
     uint32_t lineNum = 0;
@@ -193,15 +197,15 @@ void DapServer::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip, bool ste
         d["pid"] = pid;
         d["tid"] = tid;
         d["mode"] = stepOver ? "next" : "stepIn";
-        d["rip"] = Hex64(rip);
+        d["rip"] = dap_detail::Hex64(rip);
         d["func"] = loc.functionName;
         d["line"] = loc.valid ? (std::filesystem::path(loc.sourceFile).filename().string() + ":" + std::to_string(loc.line)) : "";
         d["useStepRange"] = hasRange;
         if (hasRange) {
-            d["lineStart"] = Hex64(lineStart);
-            d["lineEnd"] = Hex64(lineEnd);
-            d["funcStart"] = Hex64(funcStart);
-            d["funcEnd"] = Hex64(funcEnd);
+            d["lineStart"] = dap_detail::Hex64(lineStart);
+            d["lineEnd"] = dap_detail::Hex64(lineEnd);
+            d["funcStart"] = dap_detail::Hex64(funcStart);
+            d["funcEnd"] = dap_detail::Hex64(funcEnd);
         }
         m_diag.Info("step", "step_start", d);
     }
@@ -212,14 +216,16 @@ void DapServer::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip, bool ste
     }
 }
 
-uint32_t DapServer::LookupPidForThread(uint32_t tid) {
+template <AdapterTraits Traits>
+uint32_t DapServerT<Traits>::LookupPidForThread(uint32_t tid) {
     std::lock_guard<std::mutex> lk(m_stateMtx);
     auto it = m_threadToPid.find(tid);
     if (it != m_threadToPid.end()) return it->second;
     return m_lastStoppedPid;
 }
 
-DapServer::~DapServer() {
+template <AdapterTraits Traits>
+DapServerT<Traits>::~DapServerT() {
     m_evtShutdown = true;
     m_evtCv.notify_all();
     if (m_evtThread.joinable()) {
@@ -228,14 +234,15 @@ DapServer::~DapServer() {
     if (m_client) {
         m_client->Disconnect();
     }
-    StopLocalAgent();
+    if (m_client) { m_client->StopLocalAgent(); }
     if (m_diag.IsEnabled()) {
         m_diag.Info("session", "adapter_shutdown");
         m_diag.Close();
     }
 }
 
-void DapServer::Log(const char* fmt, ...) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::Log(const char* fmt, ...) {
     if (!m_diag.IsEnabled()) return;
     char buf[1024];
     va_list args;
@@ -245,9 +252,9 @@ void DapServer::Log(const char* fmt, ...) {
     m_diag.Info("adapter", buf);
 }
 
-int DapServer::Run() {
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
+template <AdapterTraits Traits>
+int DapServerT<Traits>::Run() {
+    m_transport.Init();
 
     std::string diaErr;
     bool diaOk = m_symbols.Init(diaErr);
@@ -267,7 +274,7 @@ int DapServer::Run() {
         m_diag.Write("session", diaOk ? "info" : "err", "session_start", hdr);
     }
 
-    m_evtThread = std::thread(&DapServer::EventWorkerLoop, this);
+    m_evtThread = std::thread(&DapServerT::EventWorkerLoop, this);
 
     while (m_running) {
         Json msg;
@@ -311,47 +318,13 @@ int DapServer::Run() {
     return 0;
 }
 
-bool DapServer::ReadDapMessage(Json& outMsg) {
-    int contentLength = -1;
-    std::string line;
-
-    while (true) {
-        line.clear();
-        int ch = 0;
-        while ((ch = std::fgetc(stdin)) != EOF) {
-            if (ch == '\n') break;
-            if (ch != '\r') line.push_back(static_cast<char>(ch));
-        }
-        if (ch == EOF && line.empty()) {
-            return false;
-        }
-        if (line.empty()) {
-            if (contentLength >= 0) break;
-            continue;
-        }
-        const std::string prefix = "Content-Length:";
-        if (line.size() >= prefix.size() && _strnicmp(line.c_str(), prefix.c_str(), prefix.size()) == 0) {
-            contentLength = std::atoi(line.c_str() + prefix.size());
-        }
-    }
-
-    if (contentLength <= 0 || contentLength > 32 * 1024 * 1024) {
-        return false;
-    }
-
-    std::string body(static_cast<size_t>(contentLength), '\0');
-    size_t readTotal = 0;
-    while (readTotal < static_cast<size_t>(contentLength)) {
-        size_t n = std::fread(body.data() + readTotal, 1, static_cast<size_t>(contentLength) - readTotal, stdin);
-        if (n == 0) return false;
-        readTotal += n;
-    }
-
-    return Json::Parse(body, outMsg);
+template <AdapterTraits Traits>
+bool DapServerT<Traits>::ReadDapMessage(Json& outMsg) {
+    return m_transport.ReadMessage(outMsg);
 }
 
-void DapServer::SendDapMessage(const Json& msg) {
-    std::string body = msg.Dump();
+template <AdapterTraits Traits>
+void DapServerT<Traits>::SendDapMessage(const Json& msg) {
     if (m_diag.IsEnabled()) {
         std::string kind = msg.Find("type") ? msg.Find("type")->AsString() : "";
         if (kind == "response") {
@@ -379,15 +352,11 @@ void DapServer::SendDapMessage(const Json& msg) {
             }
         }
     }
-    std::string header = "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-
-    std::lock_guard<std::mutex> lk(m_stdoutMtx);
-    std::fwrite(header.data(), 1, header.size(), stdout);
-    std::fwrite(body.data(), 1, body.size(), stdout);
-    std::fflush(stdout);
+    m_transport.WriteMessage(msg);
 }
 
-void DapServer::SendResponse(int64_t reqSeq, const std::string& command, bool success,
+template <AdapterTraits Traits>
+void DapServerT<Traits>::SendResponse(int64_t reqSeq, const std::string& command, bool success,
                              const Json& body, const std::string& message) {
     Json resp = Json::MakeObject();
     resp["seq"] = m_dapSeq.fetch_add(1);
@@ -404,7 +373,8 @@ void DapServer::SendResponse(int64_t reqSeq, const std::string& command, bool su
     SendDapMessage(resp);
 }
 
-void DapServer::SendEvent(const std::string& eventName, const Json& body) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::SendEvent(const std::string& eventName, const Json& body) {
     Json evt = Json::MakeObject();
     evt["seq"] = m_dapSeq.fetch_add(1);
     evt["type"] = "event";
@@ -415,7 +385,8 @@ void DapServer::SendEvent(const std::string& eventName, const Json& body) {
     SendDapMessage(evt);
 }
 
-void DapServer::DispatchDapRequest(const Json& req) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::DispatchDapRequest(const Json& req) {
     int64_t seq = req.Find("seq") ? req.Find("seq")->AsInt() : 0;
     std::string cmd = req.Find("command") ? req.Find("command")->AsString() : "";
     Json args = req.Find("arguments") ? *req.Find("arguments") : Json::MakeObject();
@@ -440,7 +411,8 @@ void DapServer::DispatchDapRequest(const Json& req) {
     else SendResponse(seq, cmd, true);
 }
 
-void DapServer::HandleInitialize(int64_t seq, const Json& /*args*/) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleInitialize(int64_t seq, const Json& /*args*/) {
     Json caps = Json::MakeObject();
     caps["supportsConfigurationDoneRequest"] = true;
     caps["supportsFunctionBreakpoints"] = true;
@@ -451,55 +423,9 @@ void DapServer::HandleInitialize(int64_t seq, const Json& /*args*/) {
     SendResponse(seq, "initialize", true, caps);
 }
 
-bool DapServer::StartLocalAgent(const std::string& agentPath, uint16_t port, std::string& outErr) {
-    StopLocalAgent();
 
-    std::string exePath = agentPath;
-    if (exePath.empty()) {
-        char selfPath[MAX_PATH]{};
-        GetModuleFileNameA(nullptr, selfPath, MAX_PATH);
-        exePath = (std::filesystem::path(selfPath).parent_path() / "dbg_agent.exe").string();
-    }
-
-    std::string cmdLine = "\"" + exePath + "\" --port " + std::to_string(port);
-    std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
-    mutableCmd.push_back('\0');
-
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-
-    BOOL ok = CreateProcessA(
-        exePath.c_str(),
-        mutableCmd.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi);
-
-    if (!ok) {
-        outErr = "Failed to auto-start dbg_agent.exe at " + exePath + " (err=" + std::to_string(GetLastError()) + ")";
-        return false;
-    }
-
-    CloseHandle(pi.hThread);
-    m_localAgentProcess = pi.hProcess;
-    return true;
-}
-
-void DapServer::StopLocalAgent() {
-    if (m_localAgentProcess) {
-        TerminateProcess(m_localAgentProcess, 0);
-        CloseHandle(m_localAgentProcess);
-        m_localAgentProcess = nullptr;
-    }
-}
-
-void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const Json& args) {
     std::string host = args.Find("host") ? args.Find("host")->AsStringOr("127.0.0.1") : "127.0.0.1";
     uint16_t port = static_cast<uint16_t>(args.Find("port") ? args.Find("port")->AsInt(47110) : 47110);
     bool autoStart = args.Find("autoStartAgent") ? args.Find("autoStartAgent")->AsBool(false) : false;
@@ -529,7 +455,7 @@ void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const 
 
     if (autoStart) {
         std::string startErr;
-        if (!StartLocalAgent(agentPath, port, startErr)) {
+        if (!m_client->StartLocalAgent(agentPath, port, startErr)) {
             Json d = Json::MakeObject();
             d["agentPath"] = agentPath;
             d["port"] = port;
@@ -588,7 +514,7 @@ void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const 
             } else if (a->IsArray()) {
                 for (size_t i = 0; i < a->AsArray().size(); ++i) {
                     if (i > 0) progArgs += " ";
-                    progArgs += QuoteWin32Arg(a->AsArray()[i].AsString());
+                    progArgs += dap_detail::QuoteWin32Arg(a->AsArray()[i].AsString());
                 }
             }
         }
@@ -615,13 +541,14 @@ void DapServer::HandleLaunchOrAttach(int64_t seq, const std::string& cmd, const 
     SendEvent("initialized");
 }
 
-void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
     std::string srcPath;
     if (const Json* src = args.Find("source")) {
         if (const Json* p = src->Find("path")) srcPath = p->AsString();
         else if (const Json* n = src->Find("name")) srcPath = n->AsString();
     }
-    std::string key = NormalizePathKey(srcPath);
+    std::string key = dap_detail::NormalizePathKey(srcPath);
 
     // Collect old bound (pid, address) pairs for this source file to remove from agent
     std::vector<std::pair<uint32_t, uint64_t>> oldAddrs;
@@ -689,7 +616,7 @@ void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
                 d["verified"] = pb.verified;
                 if (pb.verified) {
                     d["pid"] = pb.boundPid;
-                    d["va"] = Hex64(pb.boundAddress);
+                    d["va"] = dap_detail::Hex64(pb.boundAddress);
                     if (pb.actualLine != reqLine) d["snappedDelta"] = static_cast<int64_t>(pb.actualLine) - static_cast<int64_t>(reqLine);
                 } else {
                     d["reason"] = failReason;
@@ -719,7 +646,8 @@ void DapServer::HandleSetBreakpoints(int64_t seq, const Json& args) {
     SendResponse(seq, "setBreakpoints", true, body);
 }
 
-void DapServer::HandleSetFunctionBreakpoints(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleSetFunctionBreakpoints(int64_t seq, const Json& args) {
     std::vector<std::pair<uint32_t, uint64_t>> oldAddrs;
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -777,7 +705,8 @@ void DapServer::HandleSetFunctionBreakpoints(int64_t seq, const Json& args) {
     SendResponse(seq, "setFunctionBreakpoints", true, body);
 }
 
-bool DapServer::TryArmEntryPointBreakpoint(uint32_t pid, bool requireTargetExe) {
+template <AdapterTraits Traits>
+bool DapServerT<Traits>::TryArmEntryPointBreakpoint(uint32_t pid, bool requireTargetExe) {
     uint64_t entryVA = 0;
     bool isTargetExe = false;
     if (!m_symbols.ResolveEntryPoint(pid, MakeReadMemForPid(pid), entryVA, isTargetExe)) {
@@ -796,14 +725,15 @@ bool DapServer::TryArmEntryPointBreakpoint(uint32_t pid, bool requireTargetExe) 
     if (m_diag.IsEnabled()) {
         Json d = Json::MakeObject();
         d["pid"] = pid;
-        d["va"] = Hex64(entryVA);
+        d["va"] = dap_detail::Hex64(entryVA);
         d["isTargetExe"] = isTargetExe;
         m_diag.Info("bp", "entry_bp_armed", d);
     }
     return true;
 }
 
-void DapServer::HandleConfigurationDone(int64_t seq) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleConfigurationDone(int64_t seq) {
     bool waitingAtEntry = false;
     bool stopOnEntry = false;
     bool followChildren = true;
@@ -850,7 +780,8 @@ void DapServer::HandleConfigurationDone(int64_t seq) {
     }
 }
 
-void DapServer::ClearStoppedCaches() {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::ClearStoppedCaches() {
     {
         std::lock_guard<std::mutex> lk(m_memCacheMtx);
         m_memPageCache.clear();
@@ -865,7 +796,8 @@ void DapServer::ClearStoppedCaches() {
     m_symbols.ResetVariableHandles();
 }
 
-void DapServer::HandleThreads(int64_t seq) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleThreads(int64_t seq) {
     std::vector<ThreadInfo> threads;
     m_client->ListThreads(threads);
 
@@ -892,13 +824,14 @@ void DapServer::HandleThreads(int64_t seq) {
     SendResponse(seq, "threads", true, body);
 }
 
-void DapServer::HandleStackTrace(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleStackTrace(int64_t seq, const Json& args) {
     uint32_t tid = static_cast<uint32_t>(args.Find("threadId") ? args.Find("threadId")->AsInt(0) : 0);
     int maxFrames = static_cast<int>(args.Find("levels") ? args.Find("levels")->AsInt(20) : 20);
     if (maxFrames <= 0) maxFrames = 32;
 
     uint32_t pid = LookupPidForThread(tid);
-    X64Regs regs{};
+    Registers regs{};
     if (!GetRegsCached(tid, regs)) {
         Json body = Json::MakeObject();
         body["stackFrames"] = Json::MakeArray();
@@ -927,10 +860,10 @@ void DapServer::HandleStackTrace(int64_t seq, const Json& args) {
 
             Json jf = Json::MakeObject();
             jf["id"] = fid;
-            jf["name"] = uf.loc.functionName.empty() ? Hex64(uf.rip) : uf.loc.functionName;
+            jf["name"] = uf.loc.functionName.empty() ? dap_detail::Hex64(uf.rip) : uf.loc.functionName;
             jf["line"] = uf.loc.valid ? static_cast<int64_t>(uf.loc.line) : int64_t(0);
             jf["column"] = uf.loc.valid ? int64_t(1) : int64_t(0);
-            jf["instructionPointerReference"] = Hex64(uf.rip);
+            jf["instructionPointerReference"] = dap_detail::Hex64(uf.rip);
             if (uf.loc.valid) {
                 Json src = Json::MakeObject();
                 src["name"] = std::filesystem::path(uf.loc.sourceFile).filename().string();
@@ -947,7 +880,8 @@ void DapServer::HandleStackTrace(int64_t seq, const Json& args) {
     SendResponse(seq, "stackTrace", true, body);
 }
 
-void DapServer::HandleScopes(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleScopes(int64_t seq, const Json& args) {
     uint32_t fid = static_cast<uint32_t>(args.Find("frameId") ? args.Find("frameId")->AsInt(0) : 0);
     Json scopesArr = Json::MakeArray();
 
@@ -961,7 +895,7 @@ void DapServer::HandleScopes(int64_t seq, const Json& args) {
         scopesArr.PushBack(std::move(locals));
 
         Json regs = Json::MakeObject();
-        regs["name"] = "Registers (x64)";
+        regs["name"] = Arch::ScopeName();
         regs["variablesReference"] = it->second.regsScopeRef;
         regs["expensive"] = false;
         scopesArr.PushBack(std::move(regs));
@@ -972,7 +906,8 @@ void DapServer::HandleScopes(int64_t seq, const Json& args) {
     SendResponse(seq, "scopes", true, body);
 }
 
-void DapServer::HandleVariables(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
     uint32_t ref = static_cast<uint32_t>(args.Find("variablesReference") ? args.Find("variablesReference")->AsInt(0) : 0);
     Json varsArr = Json::MakeArray();
 
@@ -1014,38 +949,16 @@ void DapServer::HandleVariables(int64_t seq, const Json& args) {
         }
         for (const auto& v : locals) appendVar(v);
     } else if (isRegs) {
-        const auto& r = cf.frame.regs;
-        auto addReg = [&](const char* name, uint64_t val) {
+        Arch::ForEachDisplayRegister(cf.frame.regs, [&](const RegisterDisplayEntry& entry) {
             Json jv = Json::MakeObject();
-            jv["name"] = name;
-            jv["value"] = Hex64(val);
-            jv["type"] = "uint64_t";
+            jv["name"] = entry.name;
+            jv["value"] = (entry.hexBytes == 4)
+                              ? dap_detail::Hex32(static_cast<uint32_t>(entry.value))
+                              : dap_detail::Hex64(entry.value);
+            jv["type"] = entry.typeName;
             jv["variablesReference"] = 0;
             varsArr.PushBack(std::move(jv));
-        };
-        addReg("RIP", r.rip);
-        addReg("RSP", r.rsp);
-        addReg("RBP", r.rbp);
-        addReg("RAX", r.rax);
-        addReg("RBX", r.rbx);
-        addReg("RCX", r.rcx);
-        addReg("RDX", r.rdx);
-        addReg("RSI", r.rsi);
-        addReg("RDI", r.rdi);
-        addReg("R8", r.r8);
-        addReg("R9", r.r9);
-        addReg("R10", r.r10);
-        addReg("R11", r.r11);
-        addReg("R12", r.r12);
-        addReg("R13", r.r13);
-        addReg("R14", r.r14);
-        addReg("R15", r.r15);
-        Json ef = Json::MakeObject();
-        ef["name"] = "EFLAGS";
-        ef["value"] = Hex32(r.eflags);
-        ef["type"] = "uint32_t";
-        ef["variablesReference"] = 0;
-        varsArr.PushBack(std::move(ef));
+        });
     } else if (ref >= 1000) {
         uint32_t activePid = m_symbols.GetExpandableHandlePid(ref);
         if (activePid == 0) {
@@ -1061,7 +974,8 @@ void DapServer::HandleVariables(int64_t seq, const Json& args) {
     SendResponse(seq, "variables", true, body);
 }
 
-void DapServer::HandleEvaluate(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleEvaluate(int64_t seq, const Json& args) {
     std::string expr = args.Find("expression") ? args.Find("expression")->AsString() : "";
     uint32_t fid = static_cast<uint32_t>(args.Find("frameId") ? args.Find("frameId")->AsInt(0) : 0);
 
@@ -1105,7 +1019,8 @@ void DapServer::HandleEvaluate(int64_t seq, const Json& args) {
     SendResponse(seq, "evaluate", true, body);
 }
 
-void DapServer::HandleContinue(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleContinue(int64_t seq, const Json& args) {
     uint32_t tid = static_cast<uint32_t>(args.Find("threadId") ? args.Find("threadId")->AsInt(0) : 0);
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -1120,7 +1035,8 @@ void DapServer::HandleContinue(int64_t seq, const Json& args) {
     m_client->Continue(tid);
 }
 
-void DapServer::HandleNext(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleNext(int64_t seq, const Json& args) {
     uint32_t tid = static_cast<uint32_t>(args.Find("threadId") ? args.Find("threadId")->AsInt(0) : 0);
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -1128,13 +1044,13 @@ void DapServer::HandleNext(int64_t seq, const Json& args) {
     }
 
     uint32_t pid = LookupPidForThread(tid);
-    X64Regs regs{};
+    Registers regs{};
     if (!GetRegsCached(tid, regs)) {
         SendResponse(seq, "next", false, Json::MakeObject(), "GetRegs failed");
         return;
     }
 
-    SourceLocation loc = m_symbols.ResolveAddress(pid, regs.rip);
+    SourceLocation loc = m_symbols.ResolveAddress(pid, Arch::GetIp(regs));
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         m_stepMode = StepMode::StepOver;
@@ -1142,7 +1058,7 @@ void DapServer::HandleNext(int64_t seq, const Json& args) {
         m_stepThreadId = tid;
         m_stepStartFile = loc.sourceFile;
         m_stepStartLine = loc.line;
-        m_stepStartRsp = regs.rsp;
+        m_stepStartSp = Arch::GetSp(regs);
         m_stepStartFuncVA = loc.funcStartVA;
         m_tempStepBpAddr = 0;
         m_stepCount = 0;
@@ -1150,10 +1066,11 @@ void DapServer::HandleNext(int64_t seq, const Json& args) {
 
     ClearStoppedCaches();
     SendResponse(seq, "next", true);
-    StartLineStep(pid, tid, regs.rip, /*stepOver=*/true);
+    StartLineStep(pid, tid, Arch::GetIp(regs), /*stepOver=*/true);
 }
 
-void DapServer::HandleStepIn(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleStepIn(int64_t seq, const Json& args) {
     uint32_t tid = static_cast<uint32_t>(args.Find("threadId") ? args.Find("threadId")->AsInt(0) : 0);
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -1161,13 +1078,13 @@ void DapServer::HandleStepIn(int64_t seq, const Json& args) {
     }
 
     uint32_t pid = LookupPidForThread(tid);
-    X64Regs regs{};
+    Registers regs{};
     if (!GetRegsCached(tid, regs)) {
         SendResponse(seq, "stepIn", false, Json::MakeObject(), "GetRegs failed");
         return;
     }
 
-    SourceLocation loc = m_symbols.ResolveAddress(pid, regs.rip);
+    SourceLocation loc = m_symbols.ResolveAddress(pid, Arch::GetIp(regs));
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         m_stepMode = StepMode::StepIn;
@@ -1175,7 +1092,7 @@ void DapServer::HandleStepIn(int64_t seq, const Json& args) {
         m_stepThreadId = tid;
         m_stepStartFile = loc.sourceFile;
         m_stepStartLine = loc.line;
-        m_stepStartRsp = regs.rsp;
+        m_stepStartSp = Arch::GetSp(regs);
         m_stepStartFuncVA = loc.funcStartVA;
         m_tempStepBpAddr = 0;
         m_stepCount = 0;
@@ -1183,10 +1100,11 @@ void DapServer::HandleStepIn(int64_t seq, const Json& args) {
 
     ClearStoppedCaches();
     SendResponse(seq, "stepIn", true);
-    StartLineStep(pid, tid, regs.rip, /*stepOver=*/false);
+    StartLineStep(pid, tid, Arch::GetIp(regs), /*stepOver=*/false);
 }
 
-void DapServer::HandleStepOut(int64_t seq, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleStepOut(int64_t seq, const Json& args) {
     uint32_t tid = static_cast<uint32_t>(args.Find("threadId") ? args.Find("threadId")->AsInt(0) : 0);
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -1194,7 +1112,7 @@ void DapServer::HandleStepOut(int64_t seq, const Json& args) {
     }
 
     uint32_t pid = LookupPidForThread(tid);
-    X64Regs regs{};
+    Registers regs{};
     if (!GetRegsCached(tid, regs)) {
         SendResponse(seq, "stepOut", false, Json::MakeObject(), "GetRegs failed");
         return;
@@ -1218,7 +1136,7 @@ void DapServer::HandleStepOut(int64_t seq, const Json& args) {
         m_stepMode = StepMode::StepOut;
         m_stepPid = pid;
         m_stepThreadId = tid;
-        m_stepStartRsp = regs.rsp;
+        m_stepStartSp = Arch::GetSp(regs);
         m_tempStepBpAddr = retAddr;
         m_stepCount = 0;
     }
@@ -1228,12 +1146,14 @@ void DapServer::HandleStepOut(int64_t seq, const Json& args) {
     m_client->Continue(tid);
 }
 
-void DapServer::HandlePause(int64_t seq) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandlePause(int64_t seq) {
     m_client->Pause();
     SendResponse(seq, "pause", true);
 }
 
-void DapServer::HandleTerminateOrDisconnect(int64_t seq, const std::string& cmd, const Json& args) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleTerminateOrDisconnect(int64_t seq, const std::string& cmd, const Json& args) {
     bool terminate = (cmd == "terminate") ||
                      (args.Find("terminateDebuggee") ? args.Find("terminateDebuggee")->AsBool(true) : true);
     if (m_client && m_client->IsConnected()) {
@@ -1246,14 +1166,15 @@ void DapServer::HandleTerminateOrDisconnect(int64_t seq, const std::string& cmd,
     SendResponse(seq, cmd, true);
     if (cmd == "disconnect") {
         m_client->Disconnect();
-        StopLocalAgent();
+        if (m_client) { m_client->StopLocalAgent(); }
         m_running = false;
     }
 }
 
 // --- Agent event worker (runs off TcpClient's reader thread so RPCs never deadlock) ---
 
-void DapServer::EnqueueAgentEvent(MsgType type, const std::vector<uint8_t>& payload) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::EnqueueAgentEvent(MsgType type, const std::vector<uint8_t>& payload) {
     {
         std::lock_guard<std::mutex> lk(m_evtMtx);
         m_evtQueue.push(QueuedAgentEvent{type, payload});
@@ -1261,7 +1182,8 @@ void DapServer::EnqueueAgentEvent(MsgType type, const std::vector<uint8_t>& payl
     m_evtCv.notify_one();
 }
 
-void DapServer::EventWorkerLoop() {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::EventWorkerLoop() {
     while (!m_evtShutdown) {
         QueuedAgentEvent ev{};
         {
@@ -1275,7 +1197,8 @@ void DapServer::EventWorkerLoop() {
     }
 }
 
-void DapServer::RebindAllPendingBreakpoints() {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::RebindAllPendingBreakpoints() {
     std::vector<PendingSourceBp> toResolveSrc;
     std::vector<PendingFuncBp> toResolveFunc;
     {
@@ -1306,7 +1229,7 @@ void DapServer::RebindAllPendingBreakpoints() {
             if (m_client->SetBreakpoint(s.pid, s.va, false, agentBpId)) {
                 {
                     std::lock_guard<std::mutex> lk(m_stateMtx);
-                    auto& list = m_sourceBps[NormalizePathKey(bp.sourcePath)];
+                    auto& list = m_sourceBps[dap_detail::NormalizePathKey(bp.sourcePath)];
                     for (auto& entry : list) {
                         if (entry.dapId == bp.dapId) {
                             if (!entry.verified) {
@@ -1329,7 +1252,7 @@ void DapServer::RebindAllPendingBreakpoints() {
                     d["reqLine"] = bp.requestedLine;
                     d["actualLine"] = s.actualLine;
                     d["pid"] = s.pid;
-                    d["va"] = Hex64(s.va);
+                    d["va"] = dap_detail::Hex64(s.va);
                     m_diag.Info("bp", "deferred_bp_rebound", d);
                 }
             }
@@ -1368,7 +1291,7 @@ void DapServer::RebindAllPendingBreakpoints() {
                     d["id"] = fb.dapId;
                     d["func"] = fb.name;
                     d["pid"] = targetPid;
-                    d["va"] = Hex64(va);
+                    d["va"] = dap_detail::Hex64(va);
                     m_diag.Info("bp", "deferred_func_bp_rebound", d);
                 }
                 Json evBody = Json::MakeObject();
@@ -1383,7 +1306,8 @@ void DapServer::RebindAllPendingBreakpoints() {
     }
 }
 
-void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
     ByteReader r(ev.payload);
 
     switch (ev.type) {
@@ -1396,13 +1320,13 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
                 Json d = Json::MakeObject();
                 d["pid"] = mod.pid;
                 d["dll"] = mod.dllName;
-                d["base"] = Hex64(mod.baseAddress);
+                d["base"] = dap_detail::Hex64(mod.baseAddress);
                 d["size"] = mod.imageSize;
                 d["target"] = (mod.isTarget != 0);
                 d["pdbLoaded"] = pdbLoaded;
                 d["pdataCount"] = static_cast<int64_t>(rep.pdataCount);
                 if (!rep.resolvedPdbPath.empty()) d["pdbPath"] = rep.resolvedPdbPath;
-                if (rep.diaHresult != 0) d["diaHresult"] = Hex32(rep.diaHresult);
+                if (rep.diaHresult != 0) d["diaHresult"] = dap_detail::Hex32(rep.diaHresult);
                 if (rep.guidChecked) {
                     d["guidMatched"] = rep.guidMatched;
                     d["ageMatched"] = rep.ageMatched;
@@ -1436,7 +1360,7 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
                 Json outBody = Json::MakeObject();
                 outBody["category"] = "console";
                 outBody["output"] = "[wine-dbg] Loaded target module (pid=" + std::to_string(mod.pid) + "): " +
-                                    mod.dllName + " @ " + Hex64(mod.baseAddress) + suffix + "\n";
+                                    mod.dllName + " @ " + dap_detail::Hex64(mod.baseAddress) + suffix + "\n";
                 SendEvent("output", outBody);
             }
         }
@@ -1553,7 +1477,8 @@ void DapServer::ProcessAgentEvent(const QueuedAgentEvent& ev) {
     }
 }
 
-void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         m_lastStoppedPid = stop.pid;
@@ -1571,10 +1496,10 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
         d["reason"] = std::string(StopReasonName(stop.reason));
         d["pid"] = stop.pid;
         d["tid"] = stop.threadId;
-        d["rip"] = Hex64(stop.address);
-        if (stop.hasRegs) d["rsp"] = Hex64(stop.regs.rsp);
+        d["rip"] = dap_detail::Hex64(stop.address);
+        if (stop.hasRegs) d["rsp"] = dap_detail::Hex64(Arch::GetSp(stop.regs));
         if (stop.exceptionCode != 0) {
-            d["excCode"] = Hex32(stop.exceptionCode);
+            d["excCode"] = dap_detail::Hex32(stop.exceptionCode);
             d["firstChance"] = (stop.isFirstChance != 0);
         }
         m_diag.Write("step", stop.reason == StopReason::Exception ? "warn" : "info", "agent_stopped", d);
@@ -1680,7 +1605,7 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
         stepTid = m_stepThreadId;
         startFile = m_stepStartFile;
         startLine = m_stepStartLine;
-        startRsp = m_stepStartRsp;
+        startRsp = m_stepStartSp;
         startFuncVA = m_stepStartFuncVA;
         tempBp = m_tempStepBpAddr;
         stepCount = ++m_stepCount;
@@ -1695,13 +1620,13 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
             return;
         }
 
-        X64Regs regs{};
+        Registers regs{};
         bool gotRegs = GetRegsCached(stepTid, regs);
 
-        // In recursive StepOut, inner frames return to the exact same retAddr with regs.rsp <= startRsp.
+        // In recursive StepOut, inner frames return to the exact same retAddr with Arch::GetSp(regs) <= startRsp.
         // Keep tempBp armed and let Continue single-step past + re-arm until we unwind above startRsp!
         if (stop.reason == StopReason::InternalBreakpoint && curStep == StepMode::StepOut &&
-            tempBp != 0 && gotRegs && regs.rsp <= startRsp) {
+            tempBp != 0 && gotRegs && Arch::GetSp(regs) <= startRsp) {
             ClearStoppedCaches();
             m_client->Continue(stop.threadId);
             return;
@@ -1714,47 +1639,51 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
         }
 
         if (gotRegs) {
-            SourceLocation loc = m_symbols.ResolveAddress(stepPid, regs.rip);
+            SourceLocation loc = m_symbols.ResolveAddress(stepPid, Arch::GetIp(regs));
 
             if (curStep == StepMode::StepOut) {
                 std::lock_guard<std::mutex> lk(m_stateMtx);
                 m_stepMode = StepMode::None;
             } else if (curStep == StepMode::StepOver) {
-                bool enteredCallee = (regs.rsp < startRsp) &&
-                                     (loc.funcStartVA != startFuncVA || !loc.valid ||
-                                      (startFuncVA != 0 && regs.rip == startFuncVA));
-                if (enteredCallee) {
-                    std::vector<uint8_t> retBuf;
-                    if (m_client->ReadMemory(stepPid, regs.rsp, 8, retBuf) && retBuf.size() == 8) {
-                        uint64_t retAddr = 0;
-                        std::memcpy(&retAddr, retBuf.data(), 8);
-                        uint32_t bpId = 0;
-                        if (retAddr != 0 && m_client->SetBreakpoint(stepPid, retAddr, true, bpId)) {
-                            {
-                                std::lock_guard<std::mutex> lk(m_stateMtx);
-                                m_tempStepBpAddr = retAddr;
+                bool hasStartLine = !startFile.empty() && startLine != 0;
+                if (hasStartLine) {
+                    bool enteredCallee = (Arch::GetSp(regs) < startRsp) &&
+                                         (loc.funcStartVA != startFuncVA || !loc.valid ||
+                                          (startFuncVA != 0 && Arch::GetIp(regs) == startFuncVA));
+                    if (enteredCallee) {
+                        std::vector<uint8_t> retBuf;
+                        if (m_client->ReadMemory(stepPid, Arch::GetSp(regs), 8, retBuf) && retBuf.size() == 8) {
+                            uint64_t retAddr = 0;
+                            std::memcpy(&retAddr, retBuf.data(), 8);
+                            uint32_t bpId = 0;
+                            if (retAddr != 0 && m_client->SetBreakpoint(stepPid, retAddr, true, bpId)) {
+                                {
+                                    std::lock_guard<std::mutex> lk(m_stateMtx);
+                                    m_tempStepBpAddr = retAddr;
+                                }
+                                ClearStoppedCaches();
+                                m_client->Continue(stepTid);
+                                return;
                             }
-                            ClearStoppedCaches();
-                            m_client->Continue(stepTid);
-                            return;
                         }
                     }
-                }
 
-                bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
-                bool leftFunc = (regs.rsp > startRsp);
-                if (!lineChanged && !leftFunc && stepCount < 256) {
-                    ClearStoppedCaches();
-                    StartLineStep(stepPid, stepTid, regs.rip, /*stepOver=*/true);
-                    return;
+                    bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
+                    bool leftFunc = (Arch::GetSp(regs) > startRsp);
+                    if (!lineChanged && !leftFunc && stepCount < 256) {
+                        ClearStoppedCaches();
+                        StartLineStep(stepPid, stepTid, Arch::GetIp(regs), /*stepOver=*/true);
+                        return;
+                    }
                 }
                 std::lock_guard<std::mutex> lk(m_stateMtx);
                 m_stepMode = StepMode::None;
             } else if (curStep == StepMode::StepIn) {
+                bool hasStartLine = !startFile.empty() && startLine != 0;
                 bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
-                if (!lineChanged && stepCount < 256) {
+                if (hasStartLine && !lineChanged && stepCount < 256) {
                     ClearStoppedCaches();
-                    StartLineStep(stepPid, stepTid, regs.rip, /*stepOver=*/false);
+                    StartLineStep(stepPid, stepTid, Arch::GetIp(regs), /*stepOver=*/false);
                     return;
                 }
                 std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -1800,9 +1729,9 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
             uint32_t stackMatchTid = 0;
             for (const auto& t : threads) {
                 if (t.pid != stop.pid || t.threadId == stop.threadId) continue;
-                X64Regs regs{};
+                Registers regs{};
                 if (m_client->GetRegs(t.threadId, regs)) {
-                    SourceLocation loc = m_symbols.ResolveAddress(t.pid, regs.rip);
+                    SourceLocation loc = m_symbols.ResolveAddress(t.pid, Arch::GetIp(regs));
                     if (loc.valid) {
                         reportThreadId = t.threadId;
                         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -1844,28 +1773,28 @@ void DapServer::HandleAgentStopped(const StoppedInfo& stop) {
         dapReason = "exception";
         std::string chanceStr = stop.isFirstChance ? "First-chance" : "Unhandled";
         switch (stop.exceptionCode) {
-        case EXCEPTION_ACCESS_VIOLATION: {
+        case 0xC0000005u: {
             const char* op = (stop.excParam0 == 0) ? "reading" : (stop.excParam0 == 1 ? "writing" : "executing");
             description = "Access Violation";
-            text = chanceStr + " Access Violation (" + Hex32(stop.exceptionCode) + ") " + op +
-                   " location " + Hex64(stop.excParam1) + " at RIP=" + Hex64(stop.address);
+            text = chanceStr + " Access Violation (" + dap_detail::Hex32(stop.exceptionCode) + ") " + op +
+                   " location " + dap_detail::Hex64(stop.excParam1) + " at RIP=" + dap_detail::Hex64(stop.address);
             break;
         }
-        case EXCEPTION_INT_DIVIDE_BY_ZERO:
+        case 0xC0000094u:
             description = "Integer Divide by Zero";
-            text = chanceStr + " Integer Divide by Zero (" + Hex32(stop.exceptionCode) + ") at RIP=" + Hex64(stop.address);
+            text = chanceStr + " Integer Divide by Zero (" + dap_detail::Hex32(stop.exceptionCode) + ") at RIP=" + dap_detail::Hex64(stop.address);
             break;
-        case EXCEPTION_STACK_OVERFLOW:
+        case 0xC00000FDu:
             description = "Stack Overflow";
-            text = chanceStr + " Stack Overflow (" + Hex32(stop.exceptionCode) + ") at RIP=" + Hex64(stop.address);
+            text = chanceStr + " Stack Overflow (" + dap_detail::Hex32(stop.exceptionCode) + ") at RIP=" + dap_detail::Hex64(stop.address);
             break;
-        case EXCEPTION_ILLEGAL_INSTRUCTION:
+        case 0xC000001Du:
             description = "Illegal Instruction";
-            text = chanceStr + " Illegal Instruction (" + Hex32(stop.exceptionCode) + ") at RIP=" + Hex64(stop.address);
+            text = chanceStr + " Illegal Instruction (" + dap_detail::Hex32(stop.exceptionCode) + ") at RIP=" + dap_detail::Hex64(stop.address);
             break;
         default:
-            description = "Exception " + Hex32(stop.exceptionCode);
-            text = chanceStr + " Exception " + Hex32(stop.exceptionCode) + " at RIP=" + Hex64(stop.address);
+            description = "Exception " + dap_detail::Hex32(stop.exceptionCode);
+            text = chanceStr + " Exception " + dap_detail::Hex32(stop.exceptionCode) + " at RIP=" + dap_detail::Hex64(stop.address);
             break;
         }
         Json outBody = Json::MakeObject();

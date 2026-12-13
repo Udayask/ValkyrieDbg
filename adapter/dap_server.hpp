@@ -1,9 +1,9 @@
 #pragma once
 
+#include "adapter_traits.hpp"
 #include "diag_log.hpp"
-#include "dia_symbols.hpp"
 #include "json.hpp"
-#include "tcp_client.hpp"
+#include "symbol_types.hpp"
 #include "wire_protocol.hpp"
 
 #include <atomic>
@@ -17,7 +17,6 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <windows.h>
 
 namespace wdbg {
 
@@ -27,11 +26,26 @@ struct DapServerOptions {
     bool verboseLog = false;
 };
 
-class DapServer {
+template <AdapterTraits Traits>
+class DapServerT {
 public:
-    explicit DapServer(const DapServerOptions& opts = {});
-    explicit DapServer(const std::string& logPath);
-    ~DapServer();
+    using Arch = typename Traits::Arch;
+    using Registers = typename Arch::Registers;
+    using AgentClient = typename Traits::template AgentClient<Traits>;
+    using SymbolEngine = typename Traits::template SymbolEngine<Traits>;
+    using DapTransport = typename Traits::template DapTransport<Traits>;
+
+    explicit DapServerT(const DapServerOptions& opts = {});
+    explicit DapServerT(const std::string& logPath);
+    ~DapServerT();
+
+    DapServerT(const DapServerT&) = delete;
+    DapServerT& operator=(const DapServerT&) = delete;
+
+    // Access stateful components (e.g., for configuring mocks in unit tests)
+    AgentClient& GetClient() noexcept { return *m_client; }
+    SymbolEngine& GetSymbols() noexcept { return m_symbols; }
+    DapTransport& GetTransport() noexcept { return m_transport; }
 
     int Run();
 
@@ -80,7 +94,7 @@ private:
 
     void Log(const char* fmt, ...);
 
-    // DAP transport over stdin/stdout
+    // DAP transport delegation
     bool ReadDapMessage(Json& outMsg);
     void SendDapMessage(const Json& msg);
     void SendResponse(int64_t reqSeq, const std::string& command, bool success,
@@ -124,34 +138,31 @@ private:
     };
 
     bool ReadMemoryCached(uint32_t pid, uint64_t addr, uint32_t size, std::vector<uint8_t>& out);
-    bool GetRegsCached(uint32_t tid, X64Regs& outRegs);
+    bool GetRegsCached(uint32_t tid, Registers& outRegs);
     void StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip, bool stepOver);
+
     // Breakpoint resolution helpers
     void RebindAllPendingBreakpoints();
     bool TryArmEntryPointBreakpoint(uint32_t pid, bool requireTargetExe);
     ReadMemFn MakeReadMemForPid(uint32_t pid);
     uint32_t LookupPidForThread(uint32_t tid);
-    bool StartLocalAgent(const std::string& agentPath, uint16_t port, std::string& outErr);
-    void StopLocalAgent();
     void ClearStoppedCaches();
 
     DiagLogger m_diag;
-    std::mutex m_stdoutMtx;
     std::atomic<int64_t> m_dapSeq{1};
     std::atomic<bool> m_running{true};
 
-    std::unique_ptr<TcpClient> m_client;
-    SymbolManager m_symbols;
+    // Stateful components wired via AdapterTraits
+    DapTransport m_transport{};
+    std::unique_ptr<AgentClient> m_client;
+    SymbolEngine m_symbols{};
 
-    // Event worker thread (keeps RPCs off TcpClient's reader thread)
+    // Event worker thread (keeps RPCs off AgentClient's reader thread)
     std::thread m_evtThread;
     std::mutex m_evtMtx;
     std::condition_variable m_evtCv;
     std::queue<QueuedAgentEvent> m_evtQueue;
     std::atomic<bool> m_evtShutdown{false};
-
-    // Local spawned dbg_agent.exe handle (when autoStartAgent == true)
-    HANDLE m_localAgentProcess = nullptr;
 
     // Session state
     std::mutex m_stateMtx;
@@ -179,7 +190,7 @@ private:
     uint32_t m_stepThreadId = 0;
     std::string m_stepStartFile;
     uint32_t m_stepStartLine = 0;
-    uint64_t m_stepStartRsp = 0;
+    uint64_t m_stepStartSp = 0;
     uint64_t m_stepStartFuncVA = 0;
     uint64_t m_tempStepBpAddr = 0;
     int m_stepCount = 0;
@@ -187,12 +198,14 @@ private:
     // Stopped frame/scope/variable/memory/regs caches (invalidated on every resume)
     std::mutex m_memCacheMtx;
     std::unordered_map<MemPageKey, std::vector<uint8_t>, MemPageKeyHash> m_memPageCache;
-    std::unordered_map<uint32_t, X64Regs> m_cachedRegsByTid;
+    std::unordered_map<uint32_t, Registers> m_cachedRegsByTid;
     uint32_t m_nextFrameId = 1;
-    uint32_t m_nextScopeRef = 1; // 1..999 reserved for scopes, 1000+ for DIA expandables
+    uint32_t m_nextScopeRef = 1; // 1..999 reserved for scopes, 1000+ for expandable handles
     std::unordered_map<uint32_t, CachedFrame> m_framesById;
     std::unordered_map<uint32_t, uint32_t> m_localsScopeToFrame;
     std::unordered_map<uint32_t, uint32_t> m_regsScopeToFrame;
 };
 
 } // namespace wdbg
+
+#include "dap_server.inl"

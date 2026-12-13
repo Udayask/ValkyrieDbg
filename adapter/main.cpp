@@ -1,4 +1,5 @@
 #include "dap_server.hpp"
+#include "win32_adapter_traits.hpp"
 
 #include <cstring>
 #include <string>
@@ -21,9 +22,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    using Traits = wdbg::WinX64AdapterTraits;
+    static_assert(wdbg::AdapterTraits<Traits>);
+
     int rc = 0;
     {
-        wdbg::DapServer server(opts);
+        wdbg::DapServerT<Traits> server(opts);
         rc = server.Run();
     }
 

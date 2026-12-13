@@ -11,10 +11,13 @@
 
 namespace wdbg {
 
-class TcpServer {
+template <AgentTraits Traits>
+class TcpServerT {
 public:
-    TcpServer(uint16_t port, DebugSession& session);
-    ~TcpServer();
+    using Session = DebugSessionT<Traits>;
+
+    TcpServerT(uint16_t port, Session& session);
+    ~TcpServerT();
 
     bool Run();
     void Stop();
@@ -28,7 +31,7 @@ private:
     void DispatchRequest(SOCKET clientSock, const FrameHeader& hdr, const std::vector<uint8_t>& payload);
 
     uint16_t m_port;
-    DebugSession& m_session;
+    Session& m_session;
     std::atomic<bool> m_stop{false};
 
     SOCKET m_listenSock = INVALID_SOCKET;

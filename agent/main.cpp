@@ -1,5 +1,6 @@
 #include "debug_session.hpp"
 #include "tcp_server.hpp"
+#include "win32_process_backend.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,14 +25,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    wdbg::TcpServer* serverPtr = nullptr;
-    wdbg::DebugSession session([&](wdbg::MsgType type, const std::vector<uint8_t>& payload) {
+    using Traits = wdbg::WinX64AgentTraits;
+    static_assert(wdbg::AgentTraits<Traits>);
+
+    wdbg::TcpServerT<Traits>* serverPtr = nullptr;
+    wdbg::DebugSessionT<Traits> session([&](wdbg::MsgType type, const std::vector<uint8_t>& payload) {
         if (serverPtr) {
             serverPtr->SendEvent(type, payload);
         }
     });
 
-    wdbg::TcpServer server(port, session);
+    wdbg::TcpServerT<Traits> server(port, session);
     serverPtr = &server;
 
     session.Start();

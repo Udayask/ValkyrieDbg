@@ -1160,14 +1160,30 @@ def tc129_sequential_debugbreak_3x_loop():
 
 def tc130_step_sibling_thread_while_paused_on_bp():
     bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
-    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "3", "--workers", "3"])
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--loops", "6", "--workers", "4"])
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
         dap.request("configurationDone")
-        ev1 = dap.wait_event("stopped")
-        hit_tid = ev1["body"]["threadId"]
-        threads = dap.request("threads")["body"]["threads"]
-        other = next(t["id"] for t in threads if t["id"] != hit_tid)
+        hit_tid = None
+        other = None
+        # Wait for a BP hit where at least one sibling worker is already inside user code
+        # (never step the main thread blocked in worker.join() waiting on hit_tid!).
+        for _ in range(8):
+            ev1 = dap.wait_event("stopped")
+            hit_tid = ev1["body"]["threadId"]
+            threads = dap.request("threads")["body"]["threads"]
+            for t in threads:
+                if t["id"] == hit_tid:
+                    continue
+                frs = _frames(dap, t["id"], levels=4)
+                top_name = frs[0].get("name", "") if frs else ""
+                if ("Worker" in top_name or "DrawInstanced" in top_name):
+                    other = t["id"]
+                    break
+            if other is not None:
+                break
+            dap.request("continue", {"threadId": hit_tid})
+        assert other is not None, "Never observed an active sibling worker thread alongside paused BP"
         # Step other thread cleanly, then clear BPs and finish!
         dap.request("next", {"threadId": other})
         dap.wait_event("stopped")

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "adapter_traits.hpp"
 #include "wire_protocol.hpp"
 
 #include <atomic>
@@ -14,9 +15,6 @@
 #include <winsock2.h>
 
 namespace wdbg {
-
-using ClientEventCallback = std::function<void(MsgType, const std::vector<uint8_t>&)>;
-using RpcTraceCallback = std::function<void(MsgType, bool ok, double elapsedMs, uint32_t reqBytes, uint32_t respBytes)>;
 
 class TcpClient {
 public:

@@ -2,6 +2,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -19,6 +20,7 @@ DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
 REL_DIR = os.path.join(ROOT, "build", "bin", "Release")
 ADAPTER_EXE = os.path.join(REL_DIR, "dbg_adapter.exe")
 AGENT_EXE = os.path.join(REL_DIR, "dbg_agent.exe")
+UNIT_TESTS_EXE = os.path.join(REL_DIR, "unit_tests.exe")
 TEST_HOST_EXE = os.path.join(DBG_DIR, "test_host.exe")
 TEST_LAUNCHER_EXE = os.path.join(DBG_DIR, "test_launcher.exe")
 TEST_HOST_CPP = os.path.join(ROOT, "test_harness", "test_host.cpp")
@@ -43,6 +45,21 @@ def alloc_port():
         return p
 
 
+def _wait_tcp_ready(port, timeout_s=12.0):
+    deadline = time.perf_counter() + timeout_s
+    while time.perf_counter() < deadline:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.25)
+        try:
+            s.connect(("127.0.0.1", port))
+            s.close()
+            return True
+        except OSError:
+            s.close()
+            time.sleep(0.1)
+    return False
+
+
 def start_session(port, program, args=None, target_dlls="test_host.exe,fake_d3d12.dll",
                   stop_on_entry=False, follow_children=True, wine=False, log_name=""):
     log_path = os.path.join(ROOT, "build", log_name) if log_name else ""
@@ -50,10 +67,11 @@ def start_session(port, program, args=None, target_dlls="test_host.exe,fake_d3d1
     if wine:
         wine_proc = subprocess.Popen(
             ["wsl", "--", "bash", "-lc", f"cd {WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
-        time.sleep(1.2)
+        wine_proc._valkyrie_port = port
+        _wait_tcp_ready(port, timeout_s=12.0)
     dap = DapClient(ADAPTER_EXE, log_path)
     dap.request("initialize", {"adapterID": "wine-dll-dbg"})
     dap.request(
@@ -86,6 +104,15 @@ def cleanup_session(dap, wine_proc=None, terminate=True):
         pass
     dap.close()
     if wine_proc:
+        wport = getattr(wine_proc, "_valkyrie_port", None)
+        if wport is not None:
+            try:
+                subprocess.run(
+                    ["wsl", "--", "pkill", "-f", f"dbg_agent.exe --port {wport}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
+                )
+            except Exception:
+                pass
         try:
             wine_proc.terminate()
             wine_proc.wait(timeout=3)
@@ -1603,10 +1630,18 @@ tests_extended.bind_helpers(
     alloc_port, start_session, cleanup_session, top_frame, get_locals_map, eval_ok, eval_expect_fail
 )
 
-CORE_TESTS = ALL_TESTS + tests_extended.EXTENDED_TESTS
+def tc00_cpp20_traits_unit_tests():
+    exe = UNIT_TESTS_EXE if os.path.exists(UNIT_TESTS_EXE) else os.path.join(DBG_DIR, "unit_tests.exe")
+    assert os.path.exists(exe), f"Missing C++20 unit_tests.exe at {exe}"
+    res = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, f"unit_tests.exe failed (rc={res.returncode}):\n{res.stdout}\n{res.stderr}"
+    assert "passed" in res.stdout, f"Unexpected unit_tests.exe output:\n{res.stdout}"
+
+
+CORE_TESTS = [("00. [C++20 Traits] Native in-memory unit tests (13 cases)", tc00_cpp20_traits_unit_tests)] + ALL_TESTS + tests_extended.EXTENDED_TESTS
 
 SMOKE_NUMS = {
-    "01.", "02.", "04.", "07.", "09.", "16.", "25.", "35.", "40.", "48.", "53.",
+    "00.", "01.", "02.", "04.", "07.", "09.", "16.", "25.", "35.", "40.", "48.", "53.",
     "58.", "60.", "65.", "66.", "71.", "73.", "80.", "81.", "83.", "86.",
     "95.", "99.", "113.", "123.", "131.", "134.", "135.", "146.", "153.",
 }
@@ -1615,7 +1650,9 @@ SOAK_NUMS = {"56.", "64.", "124.", "134.", "135.", "140.", "146.", "160."}
 
 
 def select_tests(tier, filter_arg):
-    if tier == "smoke":
+    if tier == "unit":
+        base = [CORE_TESTS[0]]
+    elif tier == "smoke":
         base = [(n, fn) for n, fn in CORE_TESTS if any(n.startswith(p) for p in SMOKE_NUMS)]
     elif tier == "core":
         base = list(CORE_TESTS)
@@ -1656,15 +1693,15 @@ def _run_one(name, fn):
 def main():
     parser = argparse.ArgumentParser(description="ValkyrieDbg Automated Test Suite (Smoke / Core 160 / Wine / Soak / Full ~2000+ Matrix)")
     parser.add_argument("filter", nargs="?", default="", help="Optional case-insensitive substring filter")
-    parser.add_argument("--tier", choices=["smoke", "core", "wine", "soak", "matrix", "full"], default="core",
-                        help="Test tier to execute (default: core = 160 handcrafted tests)")
+    parser.add_argument("--tier", choices=["unit", "smoke", "core", "wine", "soak", "matrix", "full"], default="core",
+                        help="Test tier to execute (default: core = 161 handcrafted + unit tests)")
     parser.add_argument("--jobs", type=int, default=8, help="Parallel worker threads (default: 8)")
     parser.add_argument("--list-counts", action="store_true", help="Print test counts per tier and exit")
     parser.add_argument("--fail-fast", action="store_true", help="Stop submitting/reporting after first failure")
     args = parser.parse_args()
 
     if args.list_counts:
-        for t in ("smoke", "core", "wine", "soak", "matrix", "full"):
+        for t in ("unit", "smoke", "core", "wine", "soak", "matrix", "full"):
             print(f"  tier={t:8s}: {len(select_tests(t, args.filter)):5d} cases")
         return
 

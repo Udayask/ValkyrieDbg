@@ -61,3 +61,4 @@ target_include_directories(wire_protocol INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/
 add_subdirectory(test_harness)
 add_subdirectory(agent)
 add_subdirectory(adapter)
+add_subdirectory(tests)

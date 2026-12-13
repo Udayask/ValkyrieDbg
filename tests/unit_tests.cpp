@@ -1,0 +1,1221 @@
+#include "dap_server.hpp"
+#include "debug_session.hpp"
+#include "mock_adapter_components.hpp"
+#include "mock_process_backend.hpp"
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+// -----------------------------------------------------------------------------
+// Compile-time Architecture Extensibility Proof (4-byte BRK #0xF000 Arch)
+// Verifies DebugSessionT<Traits> & ArchConcept work for multi-byte opcodes too!
+// -----------------------------------------------------------------------------
+struct SyntheticArm64Arch {
+    struct Registers {
+        uint64_t x[29]{};
+        uint64_t fp = 0;
+        uint64_t lr = 0;
+        uint64_t sp = 0;
+        uint64_t pc = 0;
+        uint32_t cpsr = 0;
+    };
+
+    static constexpr wdbg::TargetArch kTargetArch = wdbg::TargetArch::ARM64EC;
+    static constexpr size_t kBreakpointSize = 4;
+    // BRK #0xF000 little-endian = 0xD43E0000
+    static constexpr std::array<std::byte, 4> kBreakpointOpcode{
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x3E}, std::byte{0xD4}};
+    static constexpr uint32_t kCpsrSingleStep = 0x00200000u;
+
+    static constexpr std::span<const std::byte> BreakpointBytes() noexcept {
+        return std::span<const std::byte>(kBreakpointOpcode);
+    }
+    static constexpr const char* ScopeName() noexcept { return "Registers (ARM64)"; }
+    static constexpr uint64_t GetIp(const Registers& r) noexcept { return r.pc; }
+    static constexpr void SetIp(Registers& r, uint64_t addr) noexcept { r.pc = addr; }
+    static constexpr uint64_t GetSp(const Registers& r) noexcept { return r.sp; }
+    static constexpr uint64_t GetFp(const Registers& r) noexcept { return r.fp; }
+    static constexpr bool IsSingleStepEnabled(const Registers& r) noexcept { return (r.cpsr & kCpsrSingleStep) != 0; }
+    static constexpr void SetSingleStep(Registers& r, bool enable) noexcept {
+        if (enable) r.cpsr |= kCpsrSingleStep;
+        else r.cpsr &= ~kCpsrSingleStep;
+    }
+    template <typename Fn>
+    static void ForEachDisplayRegister(const Registers& r, Fn&& fn) {
+        fn(wdbg::RegisterDisplayEntry{"PC", r.pc, "uint64_t", 8});
+        fn(wdbg::RegisterDisplayEntry{"SP", r.sp, "uint64_t", 8});
+        fn(wdbg::RegisterDisplayEntry{"FP", r.fp, "uint64_t", 8});
+        fn(wdbg::RegisterDisplayEntry{"LR", r.lr, "uint64_t", 8});
+        fn(wdbg::RegisterDisplayEntry{"CPSR", r.cpsr, "uint32_t", 4});
+    }
+};
+
+struct TestArm64AgentTraits {
+    using Arch = SyntheticArm64Arch;
+    template <typename T> using ProcessBackend = wdbg::MockProcessBackend<T>;
+};
+
+static_assert(wdbg::ArchConcept<wdbg::X64Arch>);
+static_assert(wdbg::ArchConcept<SyntheticArm64Arch>);
+static_assert(wdbg::AgentTraits<wdbg::WinX64AgentTraits>);
+static_assert(wdbg::AgentTraits<wdbg::TestX64AgentTraits>);
+static_assert(wdbg::AgentTraits<TestArm64AgentTraits>);
+static_assert(wdbg::AdapterTraits<wdbg::WinX64AdapterTraits>);
+static_assert(wdbg::AdapterTraits<wdbg::TestX64AdapterTraits>);
+
+// Negative concept sanity checks (acyclic concepts fail cleanly on incomplete traits)
+struct EmptyTraits {};
+struct ArchOnlyTraits { using Arch = wdbg::X64Arch; };
+static_assert(!wdbg::HasArch<EmptyTraits>);
+static_assert(wdbg::HasArch<ArchOnlyTraits>);
+static_assert(!wdbg::HasProcessBackend<ArchOnlyTraits>);
+static_assert(!wdbg::AgentTraits<ArchOnlyTraits>);
+static_assert(!wdbg::AdapterTraits<ArchOnlyTraits>);
+
+// -----------------------------------------------------------------------------
+// Minimal Assertion & Event Collector Helpers
+// -----------------------------------------------------------------------------
+struct TestFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+#define CHECK(cond)                                                                                   \
+    do {                                                                                              \
+        if (!(cond)) {                                                                                \
+            throw TestFailure(std::string("CHECK failed at line ") + std::to_string(__LINE__) +       \
+                              ": " #cond);                                                            \
+        }                                                                                             \
+    } while (0)
+
+struct CapturedEvent {
+    wdbg::MsgType type;
+    std::vector<uint8_t> payload;
+};
+
+struct EventCollector {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::vector<CapturedEvent> events;
+
+    void OnEvent(wdbg::MsgType type, const std::vector<uint8_t>& payload) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            events.push_back(CapturedEvent{type, payload});
+        }
+        cv.notify_all();
+    }
+
+    bool WaitFor(wdbg::MsgType type, size_t skipCount, CapturedEvent& outEv, int timeoutMs = 1500) {
+        std::unique_lock<std::mutex> lk(mtx);
+        return cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+            size_t seen = 0;
+            for (const auto& e : events) {
+                if (e.type == type) {
+                    if (seen == skipCount) {
+                        outEv = e;
+                        return true;
+                    }
+                    ++seen;
+                }
+            }
+            return false;
+        });
+    }
+
+    size_t Count(wdbg::MsgType type) {
+        std::lock_guard<std::mutex> lk(mtx);
+        size_t c = 0;
+        for (const auto& e : events) {
+            if (e.type == type) ++c;
+        }
+        return c;
+    }
+};
+
+wdbg::StoppedInfo ParseStopped(const std::vector<uint8_t>& payload) {
+    wdbg::ByteReader r(payload);
+    wdbg::StoppedInfo s{};
+    uint32_t reason = 0;
+    CHECK(r.ReadU32(reason));
+    s.reason = static_cast<wdbg::StopReason>(reason);
+    CHECK(r.ReadU32(s.pid));
+    CHECK(r.ReadU32(s.threadId));
+    CHECK(r.ReadU64(s.address));
+    CHECK(r.ReadU32(s.exceptionCode));
+    CHECK(r.ReadU8(s.isFirstChance));
+    CHECK(r.ReadU64(s.excParam0));
+    CHECK(r.ReadU64(s.excParam1));
+    CHECK(r.ReadU8(s.hasRegs));
+    if (s.hasRegs) {
+        CHECK(r.ReadBytes(&s.regs, sizeof(s.regs)));
+    }
+    return s;
+}
+
+wdbg::ByteWriter MakeStoppedPayload(const wdbg::StoppedInfo& s) {
+    wdbg::ByteWriter w;
+    w.WriteU32(static_cast<uint32_t>(s.reason));
+    w.WriteU32(s.pid);
+    w.WriteU32(s.threadId);
+    w.WriteU64(s.address);
+    w.WriteU32(s.exceptionCode);
+    w.WriteU8(s.isFirstChance);
+    w.WriteU64(s.excParam0);
+    w.WriteU64(s.excParam1);
+    w.WriteU8(s.hasRegs);
+    if (s.hasRegs) {
+        w.WriteBytes(&s.regs, sizeof(s.regs));
+    }
+    return w;
+}
+
+// Helper: boot a MockProcessBackend session with pid=100, tid=1000, exe + target DLL, paused at Entry
+struct AgentFixture {
+    using Session = wdbg::DebugSessionT<wdbg::TestX64AgentTraits>;
+    using Backend = typename Session::Backend;
+    using DebugEvent = typename Session::DebugEvent;
+
+    EventCollector collector;
+    Session session;
+
+    static constexpr uint32_t kPid = 100;
+    static constexpr uint32_t kTid = 1000;
+    static constexpr uint32_t kProcH = 10;
+    static constexpr uint32_t kThreadH = 101;
+    static constexpr uint64_t kExeBase = 0x140000000ULL;
+    static constexpr uint64_t kDllBase = 0x7FF800000000ULL;
+    static constexpr uint64_t kCodeAddr = kDllBase + 0x1000ULL;
+
+    AgentFixture()
+        : session([this](wdbg::MsgType t, const std::vector<uint8_t>& p) { collector.OnEvent(t, p); }) {
+        session.Start();
+    }
+
+    ~AgentFixture() {
+        session.Stop();
+    }
+
+    void BootToEntry(const std::string& targetDlls = "fake_d3d12.dll", bool followChildren = true) {
+        auto& b = session.GetBackend();
+        b.SetNextLaunchPid(kPid);
+
+        wdbg::ModuleInfo exeMod{};
+        exeMod.pid = kPid;
+        exeMod.baseAddress = kExeBase;
+        exeMod.imageSize = 0x20000;
+        exeMod.dllName = "test_host.exe";
+        exeMod.pdbPath = "test_host.pdb";
+        b.RegisterModule(kProcH, exeMod);
+
+        wdbg::ModuleInfo dllMod{};
+        dllMod.pid = kPid;
+        dllMod.baseAddress = kDllBase;
+        dllMod.imageSize = 0x40000;
+        dllMod.dllName = "fake_d3d12.dll";
+        dllMod.pdbPath = "fake_d3d12.pdb";
+        b.RegisterModule(kProcH, dllMod);
+
+        // Seed code bytes in DLL
+        b.WriteRawMemory(kProcH, kCodeAddr, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xC3});
+
+        wdbg::X64Regs regs{};
+        regs.rip = kExeBase + 0x100;
+        regs.rsp = 0x0000005000001000ULL;
+        regs.rbp = 0x0000005000001080ULL;
+        regs.xmmLow[0] = 0x400921FB54442D18ULL; // pi
+        b.SetRegs(kThreadH, regs);
+
+        std::string err;
+        CHECK(session.Launch("test_host.exe", "", "", targetDlls, followChildren, err));
+
+        DebugEvent evProc{};
+        evProc.kind = wdbg::OsDebugEventKind::ProcessCreated;
+        evProc.pid = kPid;
+        evProc.tid = kTid;
+        evProc.processHandle = kProcH;
+        evProc.threadHandle = kThreadH;
+        evProc.imageBase = kExeBase;
+        evProc.startAddress = kExeBase + 0x100;
+        b.PushEvent(evProc);
+
+        DebugEvent evEntry{};
+        evEntry.kind = wdbg::OsDebugEventKind::Exception;
+        evEntry.pid = kPid;
+        evEntry.tid = kTid;
+        evEntry.exceptionCode = wdbg::kExcCodeBreakpoint;
+        evEntry.exceptionAddress = kExeBase + 0x100;
+        evEntry.firstChance = true;
+        b.PushEvent(evEntry);
+
+        CapturedEvent stopped{};
+        CHECK(collector.WaitFor(wdbg::MsgType::EvtStopped, 0, stopped));
+        auto s = ParseStopped(stopped.payload);
+        CHECK(s.reason == wdbg::StopReason::Entry);
+        CHECK(s.hasRegs == 1);
+        CHECK(s.regs.xmmLow[0] == 0x400921FB54442D18ULL);
+    }
+};
+
+// -----------------------------------------------------------------------------
+// AGENT UNIT TESTS (DebugSessionT<TestX64AgentTraits> & TestArm64AgentTraits)
+// -----------------------------------------------------------------------------
+
+void TestAgent_BreakpointPatchMaskAndRefCount() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    // Set user BP at kCodeAddr (original byte 0x48)
+    uint32_t bp1 = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, /*isInternal=*/false, bp1));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, AgentFixture::kCodeAddr) == 0xCC);
+
+    // ReadMemory MUST mask 0xCC back to original 0x48
+    std::vector<uint8_t> mem;
+    CHECK(f.session.ReadMemory(AgentFixture::kPid, AgentFixture::kCodeAddr, 4, mem));
+    CHECK(mem.size() == 4 && mem[0] == 0x48 && mem[1] == 0x89);
+
+    // Co-located internal BP (B12 ref-counting): removing internal BP MUST keep user BP patched!
+    uint32_t bp2 = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, /*isInternal=*/true, bp2));
+    CHECK(bp2 == bp1);
+    CHECK(f.session.RemoveBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, /*isInternal=*/true));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, AgentFixture::kCodeAddr) == 0xCC);
+
+    // Removing user BP now unpatches back to 0x48
+    CHECK(f.session.RemoveBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, /*isInternal=*/false));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, AgentFixture::kCodeAddr) == 0x48);
+}
+
+void TestAgent_FourByteArm64BreakpointMasking() {
+    EventCollector col;
+    wdbg::DebugSessionT<TestArm64AgentTraits> sess(
+        [&](wdbg::MsgType t, const std::vector<uint8_t>& p) { col.OnEvent(t, p); });
+    sess.Start();
+
+    auto& b = sess.GetBackend();
+    b.SetNextLaunchPid(200);
+    wdbg::ModuleInfo exe{};
+    exe.pid = 200;
+    exe.baseAddress = 0x100000;
+    exe.imageSize = 0x10000;
+    exe.dllName = "arm64_app.exe";
+    b.RegisterModule(20, exe);
+    b.WriteRawMemory(20, 0x101000, {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF});
+
+    SyntheticArm64Arch::Registers r{};
+    r.pc = 0x101000;
+    r.sp = 0x800000;
+    b.SetRegs(201, r);
+
+    std::string err;
+    CHECK(sess.Launch("arm64_app.exe", "", "", "", false, err));
+
+    using Ev = typename wdbg::DebugSessionT<TestArm64AgentTraits>::DebugEvent;
+    Ev e1{};
+    e1.kind = wdbg::OsDebugEventKind::ProcessCreated;
+    e1.pid = 200;
+    e1.tid = 2000;
+    e1.processHandle = 20;
+    e1.threadHandle = 201;
+    e1.imageBase = 0x100000;
+    b.PushEvent(e1);
+
+    Ev e2{};
+    e2.kind = wdbg::OsDebugEventKind::Exception;
+    e2.pid = 200;
+    e2.tid = 2000;
+    e2.exceptionCode = wdbg::kExcCodeBreakpoint;
+    e2.exceptionAddress = 0x101000;
+    b.PushEvent(e2);
+
+    CapturedEvent stopEv{};
+    CHECK(col.WaitFor(wdbg::MsgType::EvtStopped, 0, stopEv));
+
+    uint32_t pid = 0;
+    bool paused = false;
+    wdbg::TargetArch arch = wdbg::TargetArch::Unknown;
+    CHECK(sess.HandleHello(pid, paused, arch));
+    CHECK(arch == wdbg::TargetArch::ARM64EC);
+
+    // Patch 4-byte BRK #0xF000 (0x00, 0x00, 0x3E, 0xD4)
+    uint32_t bpId = 0;
+    CHECK(sess.SetBreakpoint(200, 0x101000, false, bpId));
+    CHECK(b.PeekRawByte(20, 0x101000) == 0x00);
+    CHECK(b.PeekRawByte(20, 0x101001) == 0x00);
+    CHECK(b.PeekRawByte(20, 0x101002) == 0x3E);
+    CHECK(b.PeekRawByte(20, 0x101003) == 0xD4);
+
+    // ReadMemory spanning across the 4-byte breakpoint masks ALL 4 bytes back to original!
+    std::vector<uint8_t> mem;
+    CHECK(sess.ReadMemory(200, 0x101000, 6, mem));
+    CHECK(mem == (std::vector<uint8_t>{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}));
+
+    // Removing restores all 4 bytes
+    CHECK(sess.RemoveBreakpoint(200, 0x101000, false));
+    CHECK(b.PeekRawByte(20, 0x101000) == 0xAA);
+    CHECK(b.PeekRawByte(20, 0x101003) == 0xDD);
+
+    sess.Stop();
+}
+
+void TestAgent_StepRangePrologAndRecursiveCallOver() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    const uint64_t funcStart = AgentFixture::kCodeAddr;
+    const uint64_t funcEnd = funcStart + 0x100;
+    const uint64_t lineStart = funcStart;
+    const uint64_t lineEnd = funcStart + 0x10;
+    const uint64_t retAddr = funcStart + 0x0C;
+    const uint64_t nextLineAddr = funcStart + 0x14;
+    const uint64_t baseRsp = 0x5000001000ULL;
+
+    // Seed bytes at retAddr for internal return BP
+    b.WriteRawMemory(AgentFixture::kProcH, retAddr, {0x90, 0x90, 0x90, 0x90});
+
+    // Position thread at funcStart with baseRsp
+    wdbg::X64Regs r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = funcStart;
+    r.rsp = baseRsp;
+    b.SetRegs(AgentFixture::kThreadH, r);
+
+    // Start StepRange (F10 Step Over)
+    CHECK(f.session.StepRange(AgentFixture::kTid, lineStart, lineEnd, funcStart, funcEnd, /*stepOver=*/true, true));
+    CHECK(b.WaitForContinueCount(2)); // ProcessCreated + Entry resumed
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) != 0);
+
+    // Step 1: prolog executes `sub rsp, 0x40` inside same line (NOT a CALL!)
+    r.rip = funcStart + 4;
+    r.rsp = baseRsp - 0x40;
+    r.eflags &= ~wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeSingleStep;
+        ev.exceptionAddress = r.rip;
+        b.PushEvent(ev);
+    }
+    CHECK(b.WaitForContinueCount(3));
+    // Must stay single-stepping without installing a bogus return BP
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) != 0);
+
+    // Step 2: recursive CALL back to funcStart! SP drops by 8 and [SP] = retAddr
+    r.rip = funcStart;
+    r.rsp = baseRsp - 0x48;
+    r.eflags &= ~wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    b.WriteU64(AgentFixture::kProcH, r.rsp, retAddr);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeSingleStep;
+        ev.exceptionAddress = r.rip;
+        b.PushEvent(ev);
+    }
+    CHECK(b.WaitForContinueCount(4));
+    // Return BP MUST be installed at retAddr!
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, retAddr) == 0xCC);
+
+    // Step 3: inner recursive call returns to retAddr with DEEPER SP (baseRsp - 0x80 < baseRsp - 0x40)
+    // Agent MUST silently step past & re-arm without stopping user!
+    r.rip = retAddr + 1;
+    r.rsp = baseRsp - 0x80;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeBreakpoint;
+        ev.exceptionAddress = retAddr;
+        b.PushEvent(ev);
+    }
+    CHECK(b.WaitForContinueCount(5));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, retAddr) == 0x90); // temporarily unpatched for re-arm
+    CHECK(b.PeekRegs(AgentFixture::kThreadH).rip == retAddr);
+
+    // Single-step completes re-arm
+    r.rip = retAddr + 1;
+    r.eflags &= ~wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeSingleStep;
+        ev.exceptionAddress = r.rip;
+        b.PushEvent(ev);
+    }
+    CHECK(b.WaitForContinueCount(6));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, retAddr) == 0xCC); // re-armed!
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == 1);     // still only initial Entry stop!
+
+    // Step 4: outer call returns to retAddr at original SP (baseRsp - 0x40), then steps to nextLineAddr
+    r.rip = retAddr + 1;
+    r.rsp = baseRsp - 0x40;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeBreakpoint;
+        ev.exceptionAddress = retAddr;
+        b.PushEvent(ev);
+    }
+    // retAddr is inside [lineStart, lineEnd), so agent removes temp BP and keeps stepping to nextLineAddr
+    CHECK(b.WaitForContinueCount(7));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, retAddr) == 0x90);
+
+    r.rip = nextLineAddr;
+    r.eflags &= ~wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeSingleStep;
+        ev.exceptionAddress = nextLineAddr;
+        b.PushEvent(ev);
+    }
+
+    CapturedEvent stepStop{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, stepStop));
+    auto s = ParseStopped(stepStop.payload);
+    CHECK(s.reason == wdbg::StopReason::SingleStep);
+    CHECK(s.address == nextLineAddr);
+}
+
+void TestAgent_PauseDuringInternalMicroPauseB22() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    // Currently paused at internal StopReason::Entry (m_pausedForUser == false).
+    // Calling Pause() now MUST latch m_pendingBreakOnResume and fire BreakProcess upon Continue()!
+    CHECK(f.session.Pause());
+    CHECK(b.GetBreakCalls().empty());
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    CHECK(b.WaitForBreakCount(1));
+    CHECK(b.GetBreakCalls().size() == 1);
+    CHECK(b.GetBreakCalls()[0] == AgentFixture::kProcH);
+}
+
+void TestAgent_CleanDetachUnpatchesClearsTfAndDrainsStaleBpB9() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    // Install user BP and arm TrapFlag on thread
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, false, bpId));
+    auto r = b.PeekRegs(AgentFixture::kThreadH);
+    r.eflags |= wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+
+    // Queue a stale sibling 0xCC hit at kCodeAddr to test Detach drain loop!
+    const uint32_t siblingTid = 1001;
+    const uint32_t siblingH = 102;
+    wdbg::X64Regs sr{};
+    sr.rip = AgentFixture::kCodeAddr + 1;
+    b.SetRegs(siblingH, sr);
+
+    // Register sibling thread before Detach by resuming briefly? Instead, test main thread stale hit during drain!
+    AgentFixture::DebugEvent staleBp{};
+    staleBp.kind = wdbg::OsDebugEventKind::Exception;
+    staleBp.pid = AgentFixture::kPid;
+    staleBp.tid = AgentFixture::kTid;
+    staleBp.exceptionCode = wdbg::kExcCodeBreakpoint;
+    staleBp.exceptionAddress = AgentFixture::kCodeAddr;
+    b.PushEvent(staleBp);
+
+    CHECK(f.session.Detach());
+
+    // Original byte restored, TrapFlag cleared, stale hit rewound RIP to kCodeAddr, KillOnExit(false) & DetachProcess(pid) called
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, AgentFixture::kCodeAddr) == 0x48);
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) == 0);
+    CHECK(b.PeekRegs(AgentFixture::kThreadH).rip == AgentFixture::kCodeAddr);
+    CHECK(!b.LastKillOnExit());
+    CHECK(b.GetDetachCalls().size() == 1 && b.GetDetachCalls()[0] == AgentFixture::kPid);
+    CHECK(b.GetTerminateCalls().empty());
+}
+
+void TestAgent_FastLauncherChildGracePollB23() {
+    AgentFixture f;
+    f.BootToEntry("fake_d3d12.dll", /*followChildren=*/true);
+    auto& b = f.session.GetBackend();
+
+    // Register child process (pid=200) module
+    const uint32_t childPid = 200;
+    const uint32_t childTid = 2000;
+    const uint32_t childProcH = 20;
+    const uint32_t childThreadH = 201;
+    wdbg::ModuleInfo childExe{};
+    childExe.pid = childPid;
+    childExe.baseAddress = 0x140000000ULL;
+    childExe.imageSize = 0x20000;
+    childExe.dllName = "game_child.exe";
+    b.RegisterModule(childProcH, childExe);
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+
+    // Launcher exits FIRST, then 15ms later child CreateProcess arrives!
+    AgentFixture::DebugEvent launcherExit{};
+    launcherExit.kind = wdbg::OsDebugEventKind::ProcessExited;
+    launcherExit.pid = AgentFixture::kPid;
+    launcherExit.tid = AgentFixture::kTid;
+    launcherExit.exitCode = 0;
+    b.PushEvent(launcherExit);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+
+    AgentFixture::DebugEvent childCreate{};
+    childCreate.kind = wdbg::OsDebugEventKind::ProcessCreated;
+    childCreate.pid = childPid;
+    childCreate.tid = childTid;
+    childCreate.processHandle = childProcH;
+    childCreate.threadHandle = childThreadH;
+    childCreate.imageBase = 0x140000000ULL;
+    b.PushEvent(childCreate);
+
+    // EvtModuleLoad for child arrives (2nd module load after root exe) and NO premature EvtProcessExit!
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+    CHECK(f.collector.Count(wdbg::MsgType::EvtProcessExit) == 0);
+}
+
+void TestAgent_BenignExceptionSuppressionAndDllUnloadPurge() {
+    AgentFixture f;
+    f.BootToEntry("fake_d3d12.dll");
+    auto& b = f.session.GetBackend();
+
+    // Load target DLL -> triggers TargetDllLoaded stop
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    {
+        AgentFixture::DebugEvent evDll{};
+        evDll.kind = wdbg::OsDebugEventKind::DllLoaded;
+        evDll.pid = AgentFixture::kPid;
+        evDll.tid = AgentFixture::kTid;
+        evDll.imageBase = AgentFixture::kDllBase;
+        b.PushEvent(evDll);
+    }
+    CapturedEvent dllStop{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, dllStop));
+    CHECK(ParseStopped(dllStop.payload).reason == wdbg::StopReason::TargetDllLoaded);
+
+    // Set BP inside target DLL
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, false, bpId));
+    CHECK(f.session.Continue(AgentFixture::kTid));
+
+    // First-chance SetThreadName (0x406D1388) and C++ throw (0xE06D7363) MUST be auto-continued!
+    for (uint32_t benignCode : {0x406D1388u, 0xE06D7363u}) {
+        AgentFixture::DebugEvent exc{};
+        exc.kind = wdbg::OsDebugEventKind::Exception;
+        exc.pid = AgentFixture::kPid;
+        exc.tid = AgentFixture::kTid;
+        exc.exceptionCode = benignCode;
+        exc.exceptionAddress = AgentFixture::kCodeAddr;
+        exc.firstChance = true;
+        b.PushEvent(exc);
+    }
+
+    // Unload target DLL -> purges BP inside DLL
+    {
+        AgentFixture::DebugEvent unload{};
+        unload.kind = wdbg::OsDebugEventKind::DllUnloaded;
+        unload.pid = AgentFixture::kPid;
+        unload.tid = AgentFixture::kTid;
+        unload.imageBase = AgentFixture::kDllBase;
+        b.PushEvent(unload);
+    }
+    CapturedEvent unloadEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleUnload, 0, unloadEv));
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == 2); // still only Entry + TargetDllLoaded!
+
+    // Target-DLL Access Violation (reload DLL first) MUST auto-break!
+    {
+        AgentFixture::DebugEvent evDll{};
+        evDll.kind = wdbg::OsDebugEventKind::DllLoaded;
+        evDll.pid = AgentFixture::kPid;
+        evDll.tid = AgentFixture::kTid;
+        evDll.imageBase = AgentFixture::kDllBase;
+        b.PushEvent(evDll);
+    }
+    CapturedEvent dllStop2{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 2, dllStop2));
+    CHECK(f.session.Continue(AgentFixture::kTid));
+
+    {
+        AgentFixture::DebugEvent av{};
+        av.kind = wdbg::OsDebugEventKind::Exception;
+        av.pid = AgentFixture::kPid;
+        av.tid = AgentFixture::kTid;
+        av.exceptionCode = 0xC0000005u;
+        av.exceptionAddress = AgentFixture::kCodeAddr + 4;
+        av.firstChance = true;
+        av.excParam0 = 1;
+        av.excParam1 = 0xDEAD0000ULL;
+        b.PushEvent(av);
+    }
+    CapturedEvent avStop{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 3, avStop));
+    auto s = ParseStopped(avStop.payload);
+    CHECK(s.reason == wdbg::StopReason::Exception);
+    CHECK(s.exceptionCode == 0xC0000005u);
+    CHECK(s.excParam1 == 0xDEAD0000ULL);
+}
+
+void TestAgent_QueuedSiblingBpDuringStepClearsTrapFlagB26() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    // Add sibling worker thread (tid=1001, handle=102) already at kCodeAddr+1 (queued 0xCC hit!)
+    const uint32_t sibTid = 1001;
+    const uint32_t sibH = 102;
+    wdbg::X64Regs sibRegs{};
+    sibRegs.rip = AgentFixture::kCodeAddr + 1;
+    sibRegs.rsp = 0x5000002000ULL;
+    b.SetRegs(sibH, sibRegs);
+
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, false, bpId));
+    CHECK(f.session.Continue(AgentFixture::kTid));
+
+    {
+        AgentFixture::DebugEvent evTh{};
+        evTh.kind = wdbg::OsDebugEventKind::ThreadCreated;
+        evTh.pid = AgentFixture::kPid;
+        evTh.tid = sibTid;
+        evTh.threadHandle = sibH;
+        b.PushEvent(evTh);
+    }
+
+    // Main worker (kTid) hits BP at kCodeAddr first
+    auto rMain = b.PeekRegs(AgentFixture::kThreadH);
+    rMain.rip = AgentFixture::kCodeAddr + 1;
+    b.SetRegs(AgentFixture::kThreadH, rMain);
+    {
+        AgentFixture::DebugEvent evBp{};
+        evBp.kind = wdbg::OsDebugEventKind::Exception;
+        evBp.pid = AgentFixture::kPid;
+        evBp.tid = AgentFixture::kTid;
+        evBp.exceptionCode = wdbg::kExcCodeBreakpoint;
+        evBp.exceptionAddress = AgentFixture::kCodeAddr;
+        b.PushEvent(evBp);
+    }
+    CapturedEvent stop1{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, stop1));
+    CHECK(ParseStopped(stop1.payload).threadId == AgentFixture::kTid);
+
+    // StepRange on sibling thread (sibTid) sets TF=1 on sibTid, then Windows delivers sibTid's queued 0xCC!
+    CHECK(f.session.StepRange(sibTid, AgentFixture::kCodeAddr, AgentFixture::kCodeAddr + 16,
+                              AgentFixture::kCodeAddr, AgentFixture::kCodeAddr + 64, true, true));
+    CHECK((b.PeekRegs(sibH).eflags & wdbg::X64Arch::kTrapFlag) != 0);
+
+    {
+        AgentFixture::DebugEvent evSibBp{};
+        evSibBp.kind = wdbg::OsDebugEventKind::Exception;
+        evSibBp.pid = AgentFixture::kPid;
+        evSibBp.tid = sibTid;
+        evSibBp.exceptionCode = wdbg::kExcCodeBreakpoint;
+        evSibBp.exceptionAddress = AgentFixture::kCodeAddr;
+        b.PushEvent(evSibBp);
+    }
+    CapturedEvent stop2{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 2, stop2));
+    CHECK(ParseStopped(stop2.payload).threadId == sibTid);
+
+    // B26 invariant: sibTid's RIP MUST be rewound to kCodeAddr AND Trap Flag MUST be cleared (0)!
+    auto afterSib = b.PeekRegs(sibH);
+    CHECK(afterSib.rip == AgentFixture::kCodeAddr);
+    CHECK((afterSib.eflags & wdbg::X64Arch::kTrapFlag) == 0);
+}
+
+// -----------------------------------------------------------------------------
+// ADAPTER UNIT TESTS (DapServerT<TestX64AdapterTraits>)
+// -----------------------------------------------------------------------------
+
+struct AdapterFixture {
+    using Server = wdbg::DapServerT<wdbg::TestX64AdapterTraits>;
+    Server server;
+    std::thread runner;
+
+    AdapterFixture() {
+        runner = std::thread([this] { server.Run(); });
+    }
+
+    ~AdapterFixture() {
+        server.GetTransport().Close();
+        if (runner.joinable()) runner.join();
+    }
+
+    wdbg::Json Request(const std::string& cmd, const wdbg::Json& args = wdbg::Json::MakeObject()) {
+        int64_t seq = server.GetTransport().PushRequest(cmd, args);
+        wdbg::Json resp;
+        CHECK(server.GetTransport().WaitForResponse(seq, resp));
+        return resp;
+    }
+
+    void InitializeAndLaunch(const wdbg::Json& extraLaunchArgs = wdbg::Json::MakeObject()) {
+        auto rInit = Request("initialize");
+        CHECK(rInit["success"].AsBool());
+
+        wdbg::Json args = extraLaunchArgs.IsObject() ? extraLaunchArgs : wdbg::Json::MakeObject();
+        if (!args.Find("program")) args["program"] = "C:\\app\\test_host.exe";
+        if (!args.Find("targetDlls")) args["targetDlls"] = "fake_d3d12.dll";
+        auto rLaunch = Request("launch", args);
+        CHECK(rLaunch["success"].AsBool());
+
+        wdbg::Json initEvt;
+        CHECK(server.GetTransport().WaitForEvent("initialized", initEvt));
+    }
+};
+
+void TestAdapter_HandshakeArgQuotingAndMultiSiteBpLifecycle() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+
+    // Launch with array args containing spaces & quotes (B17 Win32 quoting)
+    wdbg::Json launchArgs = wdbg::Json::MakeObject();
+    launchArgs["program"] = "C:\\app\\test_host.exe";
+    wdbg::Json arr = wdbg::Json::MakeArray();
+    arr.PushBack("--echo-arg");
+    arr.PushBack("hello world");
+    arr.PushBack("say \"hi\"");
+    launchArgs["args"] = std::move(arr);
+
+    f.InitializeAndLaunch(launchArgs);
+    CHECK(client.launchCalls.size() == 1);
+    CHECK(client.launchCalls[0].args == "--echo-arg \"hello world\" \"say \\\"hi\\\"\"");
+
+    // Set source BP BEFORE target DLL loads -> unverified initially
+    wdbg::Json bpArgs = wdbg::Json::MakeObject();
+    wdbg::Json src = wdbg::Json::MakeObject();
+    src["path"] = "C:\\src\\shared_inline.hpp";
+    bpArgs["source"] = std::move(src);
+    wdbg::Json lines = wdbg::Json::MakeArray();
+    wdbg::Json l1 = wdbg::Json::MakeObject();
+    l1["line"] = 42;
+    lines.PushBack(std::move(l1));
+    bpArgs["breakpoints"] = std::move(lines);
+
+    auto rBp = f.Request("setBreakpoints", bpArgs);
+    CHECK(rBp["success"].AsBool());
+    CHECK(!rBp["body"]["breakpoints"].AsArray()[0].Find("verified")->AsBool());
+
+    // Now program multi-site inline BPs (B8) and inject EvtModuleLoad!
+    sym.AddSourceLine("C:\\src\\shared_inline.hpp", 42, 100, 0x7FF800001010ULL, 42);
+    sym.AddSourceLine("C:\\src\\shared_inline.hpp", 42, 100, 0x7FF800002020ULL, 42);
+
+    wdbg::ModuleInfo mod{};
+    mod.pid = 100;
+    mod.baseAddress = 0x7FF800000000ULL;
+    mod.imageSize = 0x10000;
+    mod.dllName = "fake_d3d12.dll";
+    mod.pdbPath = "fake_d3d12.pdb";
+    mod.isTarget = 1;
+    wdbg::ByteWriter mw;
+    mw.WriteModuleInfo(mod);
+    client.EmitAgentEvent(wdbg::MsgType::EvtModuleLoad, mw);
+
+    wdbg::StoppedInfo dllPause{};
+    dllPause.reason = wdbg::StopReason::TargetDllLoaded;
+    dllPause.pid = 100;
+    dllPause.threadId = 1000;
+    dllPause.address = mod.baseAddress;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(dllPause));
+
+    // Wait for verified breakpoint event and verify BOTH inline sites were patched!
+    wdbg::Json bpEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("breakpoint", bpEvt));
+    CHECK(bpEvt["body"]["breakpoint"]["verified"].AsBool());
+    CHECK(client.WaitForSetBpCount(2));
+    CHECK(client.setBpCalls[0].addr == 0x7FF800001010ULL);
+    CHECK(client.setBpCalls[1].addr == 0x7FF800002020ULL);
+    CHECK(client.WaitForContinueCount(1));
+
+    // Unload DLL -> reload at new base -> adapter automatically re-binds!
+    wdbg::ByteWriter uw;
+    uw.WriteU32(100);
+    uw.WriteU64(0x7FF800000000ULL);
+    uw.WriteU32(0x10000);
+    client.EmitAgentEvent(wdbg::MsgType::EvtModuleUnload, uw);
+
+    sym.AddSourceLine("C:\\src\\shared_inline.hpp", 42, 100, 0x7FF900001010ULL, 42);
+    mod.baseAddress = 0x7FF900000000ULL;
+    wdbg::ByteWriter mw2;
+    mw2.WriteModuleInfo(mod);
+    client.EmitAgentEvent(wdbg::MsgType::EvtModuleLoad, mw2);
+    dllPause.address = mod.baseAddress;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(dllPause));
+
+    CHECK(client.WaitForSetBpCount(3));
+    CHECK(client.setBpCalls[2].addr == 0x7FF900001010ULL);
+    CHECK(client.WaitForContinueCount(2));
+}
+
+void TestAdapter_StopOnEntryEmitsStepAndInternalRemoveB12() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+
+    wdbg::Json launchArgs = wdbg::Json::MakeObject();
+    launchArgs["stopOnEntry"] = true;
+    f.InitializeAndLaunch(launchArgs);
+
+    sym.SetEntryPoint(100, 0x140001500ULL, true);
+
+    // Emit initial Entry stop -> adapter holds until configurationDone
+    wdbg::StoppedInfo entryStop{};
+    entryStop.reason = wdbg::StopReason::Entry;
+    entryStop.pid = 100;
+    entryStop.threadId = 1000;
+    entryStop.address = 0x7FF900001000ULL;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(entryStop));
+
+    auto rCfg = f.Request("configurationDone");
+    CHECK(rCfg["success"].AsBool());
+
+    // Adapter should arm internal entry BP at 0x140001500 and resume loader!
+    CHECK(client.WaitForSetBpCount(1));
+    CHECK(client.setBpCalls[0].addr == 0x140001500ULL);
+    CHECK(client.setBpCalls[0].isInternal == true);
+    CHECK(client.WaitForContinueCount(1));
+
+    // Entry BP hits -> must emit DAP stopped reason="step" (VS DebugAdapterHost quirk!) and remove with isInternal=true
+    wdbg::StoppedInfo hitEntry{};
+    hitEntry.reason = wdbg::StopReason::InternalBreakpoint;
+    hitEntry.pid = 100;
+    hitEntry.threadId = 1000;
+    hitEntry.address = 0x140001500ULL;
+    hitEntry.hasRegs = 1;
+    hitEntry.regs.rip = 0x140001500ULL;
+    hitEntry.regs.rsp = 0x5000001000ULL;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(hitEntry));
+
+    wdbg::Json stopEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt));
+    CHECK(stopEvt["body"]["reason"].AsString() == "step");
+    CHECK(!client.removeBpCalls.empty());
+    CHECK(client.removeBpCalls.back().addr == 0x140001500ULL);
+    CHECK(client.removeBpCalls.back().isInternal == true);
+}
+
+void TestAdapter_StackScopesRegistersMemCacheAndDetach() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    // Seed target memory page (4KB) for PID 100 and PID 200 to verify 4KB page cache + expandable PID routing (B18)
+    std::vector<uint8_t> page200(4096, 0x5A);
+    page200[0x10] = 0x42;
+    client.SetMemory(200, 0x200000ULL, page200);
+
+    wdbg::X64Regs regs{};
+    regs.rip = 0x7FF800001234ULL;
+    regs.rsp = 0x5000001000ULL;
+    regs.rbp = 0x5000001080ULL;
+    regs.rax = 0x1122334455667788ULL;
+    regs.eflags = 0x246u;
+
+    wdbg::SourceLocation loc{};
+    loc.valid = true;
+    loc.moduleName = "fake_d3d12.dll";
+    loc.functionName = "DrawInstanced";
+    loc.sourceFile = "C:\\src\\fake_d3d12.cpp";
+    loc.line = 120;
+    loc.address = regs.rip;
+    loc.funcStartVA = 0x7FF800001200ULL;
+    loc.funcLength = 0x80;
+    sym.SetAddressLocation(100, regs.rip, loc);
+
+    wdbg::UnwoundFrame fr{};
+    fr.pid = 100;
+    fr.rip = regs.rip;
+    fr.rsp = regs.rsp;
+    fr.rbp = regs.rbp;
+    fr.regs = regs;
+    fr.loc = loc;
+    sym.SetUnwindStack(100, regs.rip, {fr});
+    sym.SetFrameLocals(regs.rip, {wdbg::VariableView{"vertexCount", "uint32_t", "36", 1005, 0x200010ULL}});
+    sym.SetExpandable(1005, /*pid=*/200, {wdbg::VariableView{"inner", "int", "99", 0, 0}});
+    sym.probeMemOnExpandAddr = 0x200010ULL;
+    sym.probeMemOnExpandSize = 4;
+
+    wdbg::StoppedInfo stop{};
+    stop.reason = wdbg::StopReason::Breakpoint;
+    stop.pid = 100;
+    stop.threadId = 1000;
+    stop.address = regs.rip;
+    stop.hasRegs = 1;
+    stop.regs = regs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(stop));
+
+    wdbg::Json stopEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt));
+
+    // stackTrace
+    wdbg::Json stArgs = wdbg::Json::MakeObject();
+    stArgs["threadId"] = 1000;
+    auto rSt = f.Request("stackTrace", stArgs);
+    CHECK(rSt["success"].AsBool());
+    CHECK(rSt["body"]["stackFrames"].AsArray()[0].Find("name")->AsString() == "DrawInstanced");
+    int64_t frameId = rSt["body"]["stackFrames"].AsArray()[0].Find("id")->AsInt();
+
+    // scopes (verifies Arch::ScopeName() = "Registers (x64)")
+    wdbg::Json scArgs = wdbg::Json::MakeObject();
+    scArgs["frameId"] = frameId;
+    auto rSc = f.Request("scopes", scArgs);
+    CHECK(rSc["body"]["scopes"].AsArray()[0].Find("name")->AsString() == "Locals");
+    CHECK(rSc["body"]["scopes"].AsArray()[1].Find("name")->AsString() == "Registers (x64)");
+    int64_t localsRef = rSc["body"]["scopes"].AsArray()[0].Find("variablesReference")->AsInt();
+    int64_t regsRef = rSc["body"]["scopes"].AsArray()[1].Find("variablesReference")->AsInt();
+
+    // variables: locals
+    wdbg::Json lvArgs = wdbg::Json::MakeObject();
+    lvArgs["variablesReference"] = localsRef;
+    auto rLv = f.Request("variables", lvArgs);
+    CHECK(rLv["body"]["variables"].AsArray()[0].Find("name")->AsString() == "vertexCount");
+
+    // variables: registers (via Arch::ForEachDisplayRegister)
+    wdbg::Json rvArgs = wdbg::Json::MakeObject();
+    rvArgs["variablesReference"] = regsRef;
+    auto rRv = f.Request("variables", rvArgs);
+    bool sawRax = false, sawEflags = false;
+    for (const auto& v : rRv["body"]["variables"].AsArray()) {
+        if (v.Find("name")->AsString() == "RAX" && v.Find("value")->AsString() == "0x1122334455667788") sawRax = true;
+        if (v.Find("name")->AsString() == "EFLAGS" && v.Find("value")->AsString() == "0x00000246") sawEflags = true;
+    }
+    CHECK(sawRax && sawEflags);
+
+    // variables: expandable handle routes to PID 200 and caches 4KB page across repeated reads!
+    wdbg::Json exArgs = wdbg::Json::MakeObject();
+    exArgs["variablesReference"] = 1005;
+    auto rEx1 = f.Request("variables", exArgs);
+    CHECK(rEx1["body"]["variables"].AsArray()[0].Find("name")->AsString() == "inner");
+    CHECK(!sym.lastExpandedReadData.empty() && sym.lastExpandedReadData[0] == 0x42);
+    int readsAfterFirst = client.readMemCalls;
+    CHECK(readsAfterFirst == 1);
+
+    auto rEx2 = f.Request("variables", exArgs);
+    CHECK(client.readMemCalls == readsAfterFirst); // served from 4KB page cache!
+
+    // Clean disconnect(terminateDebuggee=false) calls Detach(), NOT Terminate()!
+    wdbg::Json discArgs = wdbg::Json::MakeObject();
+    discArgs["terminateDebuggee"] = false;
+    auto rDisc = f.Request("disconnect", discArgs);
+    CHECK(rDisc["success"].AsBool());
+    CHECK(client.detachCalls == 1);
+    CHECK(client.terminateCalls == 0);
+}
+
+void TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const uint64_t calleeRip = 0x7FF800003000ULL;
+    const uint64_t callerRet = 0x7FF800002050ULL;
+    const uint64_t startRsp = 0x5000002000ULL;
+
+    wdbg::X64Regs rTop{};
+    rTop.rip = calleeRip;
+    rTop.rsp = startRsp;
+
+    wdbg::SourceLocation calleeLoc{};
+    calleeLoc.valid = true;
+    calleeLoc.functionName = "Recurse";
+    calleeLoc.sourceFile = "C:\\src\\fake_d3d12.cpp";
+    calleeLoc.line = 50;
+    sym.SetAddressLocation(100, calleeRip, calleeLoc);
+
+    wdbg::SourceLocation callerLoc{};
+    callerLoc.valid = true;
+    callerLoc.functionName = "Caller";
+    callerLoc.sourceFile = "C:\\src\\fake_d3d12.cpp";
+    callerLoc.line = 70;
+    sym.SetAddressLocation(100, callerRet, callerLoc);
+
+    wdbg::UnwoundFrame f0{};
+    f0.pid = 100; f0.rip = calleeRip; f0.rsp = startRsp; f0.regs = rTop; f0.loc = calleeLoc;
+    wdbg::UnwoundFrame f1{};
+    f1.pid = 100; f1.rip = callerRet; f1.rsp = startRsp + 0x40; f1.loc = callerLoc;
+    sym.SetUnwindStack(100, calleeRip, {f0, f1});
+
+    // Stop at calleeRip on thread 1000
+    wdbg::StoppedInfo bpStop{};
+    bpStop.reason = wdbg::StopReason::Breakpoint;
+    bpStop.pid = 100; bpStop.threadId = 1000; bpStop.address = calleeRip;
+    bpStop.hasRegs = 1; bpStop.regs = rTop;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(bpStop));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    // Issue stepOut (Shift+F11)
+    wdbg::Json soArgs = wdbg::Json::MakeObject();
+    soArgs["threadId"] = 1000;
+    CHECK(f.Request("stepOut", soArgs)["success"].AsBool());
+    CHECK(client.WaitForSetBpCount(1));
+    CHECK(client.setBpCalls[0].addr == callerRet && client.setBpCalls[0].isInternal);
+
+    // Hit 1: WRONG thread (2000) hits callerRet -> must auto-continue & keep temp BP armed!
+    wdbg::StoppedInfo wrongTid{};
+    wrongTid.reason = wdbg::StopReason::InternalBreakpoint;
+    wrongTid.pid = 100; wrongTid.threadId = 2000; wrongTid.address = callerRet;
+    wrongTid.hasRegs = 1; wrongTid.regs.rip = callerRet; wrongTid.regs.rsp = startRsp + 0x40;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(wrongTid));
+    CHECK(client.WaitForContinueCount(2)); // initial stepOut continue + wrongTid continue
+
+    // Hit 2: Same thread (1000) returns from inner recursion (rsp == startRsp <= startRsp) -> must auto-continue!
+    wdbg::StoppedInfo innerRet{};
+    innerRet.reason = wdbg::StopReason::InternalBreakpoint;
+    innerRet.pid = 100; innerRet.threadId = 1000; innerRet.address = callerRet;
+    innerRet.hasRegs = 1; innerRet.regs.rip = callerRet; innerRet.regs.rsp = startRsp;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(innerRet));
+    CHECK(client.WaitForContinueCount(3));
+    CHECK(f.server.GetTransport().CountEvents("stopped") == 1);
+
+    // Hit 3: Same thread (1000) returns to outer caller (rsp > startRsp) -> removes internal BP & emits stopped!
+    wdbg::StoppedInfo outerRet{};
+    outerRet.reason = wdbg::StopReason::InternalBreakpoint;
+    outerRet.pid = 100; outerRet.threadId = 1000; outerRet.address = callerRet;
+    outerRet.hasRegs = 1; outerRet.regs.rip = callerRet; outerRet.regs.rsp = startRsp + 0x40;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(outerRet));
+
+    wdbg::Json stepDoneEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stepDoneEvt, 1));
+    CHECK(stepDoneEvt["body"]["reason"].AsString() == "step");
+    CHECK(stepDoneEvt["body"]["threadId"].AsInt() == 1000);
+
+    // Deadlock-aware Pause test: break thread 9999 is in ntdll, worker thread 1000 unwinds through target DLL!
+    client.SetThreads({wdbg::ThreadInfo{100, 9999, 0}, wdbg::ThreadInfo{100, 1000, 0}});
+    wdbg::X64Regs waitRegs{};
+    waitRegs.rip = 0x7FF999990000ULL; // inside ntdll!NtWaitForSingleObject (no source loc)
+    waitRegs.rsp = 0x5000003000ULL;
+    client.SetRegs(1000, waitRegs);
+    wdbg::UnwoundFrame ntFr{}; ntFr.pid = 100; ntFr.rip = waitRegs.rip; ntFr.rsp = waitRegs.rsp;
+    wdbg::UnwoundFrame dllFr{}; dllFr.pid = 100; dllFr.rip = callerRet; dllFr.loc = callerLoc;
+    sym.SetUnwindStack(100, waitRegs.rip, {ntFr, dllFr});
+
+    wdbg::StoppedInfo pauseStop{};
+    pauseStop.reason = wdbg::StopReason::Pause;
+    pauseStop.pid = 100; pauseStop.threadId = 9999; pauseStop.address = 0x7FF999991111ULL;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(pauseStop));
+
+    wdbg::Json pauseEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", pauseEvt, 2));
+    CHECK(pauseEvt["body"]["reason"].AsString() == "pause");
+    CHECK(pauseEvt["body"]["threadId"].AsInt() == 1000); // focused deadlocked worker, NOT synthetic break thread 9999!
+}
+
+void TestAdapter_SymbolLessNextStopsAfterOneStepB27() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    // Stop inside symbol-less system DLL (KERNELBASE.dll, no SourceLocation)
+    wdbg::X64Regs r{};
+    r.rip = 0x7FFCEFC656CAULL;
+    r.rsp = 0x5000004000ULL;
+    wdbg::StoppedInfo s0{};
+    s0.reason = wdbg::StopReason::Pause;
+    s0.pid = 100; s0.threadId = 7988; s0.address = r.rip;
+    s0.hasRegs = 1; s0.regs = r;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    wdbg::Json nextArgs = wdbg::Json::MakeObject();
+    nextArgs["threadId"] = 7988;
+    CHECK(f.Request("next", nextArgs)["success"].AsBool());
+    CHECK(client.singleStepCalls.size() == 1);
+
+    // Agent completes 1 instruction step still inside symbol-less code -> adapter MUST stop immediately (NOT spin 256x)!
+    wdbg::StoppedInfo s1{};
+    s1.reason = wdbg::StopReason::SingleStep;
+    s1.pid = 100; s1.threadId = 7988; s1.address = r.rip + 3;
+    s1.hasRegs = 1; s1.regs = r; s1.regs.rip = r.rip + 3;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s1));
+
+    wdbg::Json e1;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e1, 1));
+    CHECK(e1["body"]["reason"].AsString() == "step");
+    CHECK(client.singleStepCalls.size() == 1); // exactly 1 step, zero spinning!
+}
+
+} // namespace
+
+int main() {
+    struct TestCase {
+        const char* name;
+        void (*fn)();
+    };
+
+    const TestCase cases[] = {
+        {"Agent: Breakpoint patch, ReadMemory mask & co-located ref-count (B12)", TestAgent_BreakpointPatchMaskAndRefCount},
+        {"Agent: 4-byte SyntheticArm64Arch BRK opcode patch & ReadMemory mask", TestAgent_FourByteArm64BreakpointMasking},
+        {"Agent: StepRange prolog safety & recursive CALL Step Over", TestAgent_StepRangePrologAndRecursiveCallOver},
+        {"Agent: Pause() latched during internal micro-pause (B22)", TestAgent_PauseDuringInternalMicroPauseB22},
+        {"Agent: Clean Detach unpatches, clears TF & drains stale 0xCC (B9)", TestAgent_CleanDetachUnpatchesClearsTfAndDrainsStaleBpB9},
+        {"Agent: Fast-launcher child-spawn 150ms grace poll (B23)", TestAgent_FastLauncherChildGracePollB23},
+        {"Agent: Benign first-chance suppression, DLL unload purge & AV break", TestAgent_BenignExceptionSuppressionAndDllUnloadPurge},
+        {"Agent: Queued sibling 0xCC during StepRange clears Trap Flag (B26)", TestAgent_QueuedSiblingBpDuringStepClearsTrapFlagB26},
+        {"Adapter: DAP handshake, Win32 arg quoting (B17) & multi-site BP reload (B8)", TestAdapter_HandshakeArgQuotingAndMultiSiteBpLifecycle},
+        {"Adapter: stopOnEntry emits reason='step' & internal BP remove (B12)", TestAdapter_StopOnEntryEmitsStepAndInternalRemoveB12},
+        {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
+        {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
+        {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},
+    };
+
+    int passed = 0;
+    int failed = 0;
+    auto t0 = std::chrono::steady_clock::now();
+
+    for (const auto& tc : cases) {
+        auto ct0 = std::chrono::steady_clock::now();
+        try {
+            tc.fn();
+            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ct0).count();
+            std::printf("[PASS] %s (%lld ms)\n", tc.name, static_cast<long long>(ms));
+            ++passed;
+        } catch (const std::exception& ex) {
+            std::printf("[FAIL] %s -> %s\n", tc.name, ex.what());
+            ++failed;
+        }
+    }
+
+    auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("=== C++20 Traits Unit Tests: %d/%d passed in %lld ms ===\n",
+                passed, passed + failed, static_cast<long long>(totalMs));
+    return failed == 0 ? 0 : 1;
+}
