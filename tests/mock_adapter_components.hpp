@@ -109,6 +109,13 @@ public:
         });
     }
 
+    bool WaitForStepRangeCount(size_t n, int timeoutMs = 1500) {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        return m_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+            return stepRangeCalls.size() >= n;
+        });
+    }
+
     bool WaitForSetBpCount(size_t n, int timeoutMs = 1500) {
         std::unique_lock<std::mutex> lk(m_mtx);
         return m_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
@@ -148,7 +155,7 @@ public:
     }
 
     bool Hello(uint32_t& outProtoVer, TargetArch& outArch, uint32_t& outPid, bool& outPaused) {
-        outProtoVer = kProtocolVersion;
+        outProtoVer = helloProtoVer;
         outArch = Arch::kTargetArch;
         outPid = 0;
         outPaused = false;
@@ -282,6 +289,7 @@ public:
     mutable std::mutex m_mtx;
     std::condition_variable m_cv;
     bool localAgentStarted = false;
+    uint32_t helloProtoVer = kProtocolVersion;  // protocol version the fake agent reports in Hello (B30)
     int pauseCalls = 0;
     int terminateCalls = 0;
     int detachCalls = 0;

@@ -24,6 +24,11 @@ namespace ValkyrieDbg
         [DataMember] public bool FollowChildren { get; set; } = true;
         [DataMember] public bool StopOnEntry { get; set; } = true;
         [DataMember] public bool EnableDapLog { get; set; } = false;
+        /// <summary>
+        /// Wall-clock limit (seconds) for one F10/F11 on a single source line before the adapter stops
+        /// mid-line and hands control back (dbg_adapter.exe --step-timeout). 0 = no limit. Default 10.
+        /// </summary>
+        [DataMember] public int StepTimeoutSeconds { get; set; } = 10;
 
         /// <summary>
         /// Optional dev-checkout root (env var VALKYRIEDBG_ROOT, e.g. C:\src\ValkyrieDbg) used for
@@ -176,7 +181,8 @@ namespace ValkyrieDbg
             string launchJsonPath = Path.Combine(SettingsDir, "active_launch.json");
             // Always enable lightweight rotating JSONL flight recorder; checkbox enables verbose raw DAP payloads
             string adapterArgs = $"--log-dir \\\"{JsonEscape(LogsDir)}\\\"" +
-                                 (EnableDapLog ? " --verbose-log" : "");
+                                 (EnableDapLog ? " --verbose-log" : "") +
+                                 $" --step-timeout {Math.Max(0, StepTimeoutSeconds)}";
 
             var argList = SplitCommandLineArgs(Arguments);
             var argsJson = new StringBuilder("[");

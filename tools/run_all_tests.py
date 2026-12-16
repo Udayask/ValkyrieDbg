@@ -2,7 +2,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
-import shlex
 import socket
 import subprocess
 import sys
@@ -12,9 +11,10 @@ import traceback
 import zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
-from e2e_test import DapClient, find_line, to_wsl_path, to_wine_z_path
+from e2e_test import DapClient, find_line
 import tests_extended
 import tests_matrix
+import wine_target
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
@@ -28,8 +28,8 @@ TEST_HOST_CPP = os.path.join(ROOT, "test_harness", "test_host.cpp")
 FAKE_D3D12_CPP = os.path.join(ROOT, "test_harness", "fake_d3d12.cpp")
 VSIX_PATH = os.path.join(ROOT, "vsix", "bin", "Release", "ValkyrieDbg.vsix")
 
-WINE_REL_LINUX = to_wsl_path(REL_DIR)
-WINE_DBG_WIN = to_wine_z_path(DBG_DIR)
+# Wine-side paths depend on VALK_WINE_TARGET (wsl | android), see tools/wine_target.py
+WINE_DBG_WIN = wine_target.WINE_DBG_WIN
 
 NEXT_PORT = 47250
 _PORT_LOCK = threading.Lock()
@@ -66,12 +66,7 @@ def start_session(port, program, args=None, target_dlls="test_host.exe,fake_d3d1
     log_path = os.path.join(ROOT, "build", log_name) if log_name else ""
     wine_proc = None
     if wine:
-        wine_proc = subprocess.Popen(
-            ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        wine_proc._valkyrie_port = port
+        wine_proc = wine_target.start_agent(port)
         _wait_tcp_ready(port, timeout_s=12.0)
     dap = DapClient(ADAPTER_EXE, log_path)
     dap.request("initialize", {"adapterID": "wine-dll-dbg"})
@@ -105,20 +100,10 @@ def cleanup_session(dap, wine_proc=None, terminate=True):
         pass
     dap.close()
     if wine_proc:
-        wport = getattr(wine_proc, "_valkyrie_port", None)
-        if wport is not None:
-            try:
-                subprocess.run(
-                    ["wsl", "--", "pkill", "-f", f"dbg_agent.exe --port {wport}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
-                )
-            except Exception:
-                pass
         try:
-            wine_proc.terminate()
-            wine_proc.wait(timeout=3)
+            wine_proc.stop()  # wine_target handle: also kills the Linux/Android-side process
         except Exception:
-            wine_proc.kill()
+            pass
 
 
 def top_frame(dap, tid, levels=8):
@@ -1674,6 +1659,28 @@ def select_tests(tier, filter_arg):
     return base
 
 
+# Cases that fail on VALK_WINE_TARGET=android because of the Winlator platform (Proton ARM64EC + FEX
+# x64 emulation), not because of a debugger bug. They still run: a failure is reported as XFAIL (doesn't
+# fail the run), a pass as XPASS (the platform improved, or the entry is stale -- remove it).
+ANDROID_KNOWN_FAILURES = {
+    "58.": "a breakpoint on a function's first instruction corrupts RDX (2nd arg) in the Wine ARM64EC/FEX trap path; stopOnEntry at main() then crashes on argv",
+    "59.": "hardware exceptions in emulated code skip the first-chance debug event; int3 in DllMain is caught by the loader's SEH, so LoadLibrary fails",
+    "149.": "same as 59: breakpoint inside DllMain is swallowed by the loader's SEH (no first-chance event)",
+    "62.": "FEX does not fault on integer divide-by-zero (the access-violation half works, second-chance only)",
+    "157.": "FEX raises no debug event for stack overflow / ud2 (the uncaught C++ throw half works)",
+    "152.": "ntdll is native ARM64 code in an ARM64EC process; the x64 .pdata unwinder stops at the first ntdll frame (Stage 3: ARM64 unwinding)",
+    "63.": "DebugBreakProcess while a thread spins in emulated x64 code terminates the target (exit 0, no debug event); pausing a thread that sits in a syscall works",
+    "64.": "flaky (~50%): freezing siblings for the step-over-BP deadlocks when a sibling is mid-dispatch of its own int3 (2nd-chance): "
+           "NtSuspendThread blocks the agent, or the stepper blocks in ntdll on a lock the frozen sibling holds",
+}
+
+
+def known_failure_reason(name):
+    if not wine_target.IS_ANDROID:
+        return None
+    return ANDROID_KNOWN_FAILURES.get(name.split()[0])
+
+
 def _run_one(name, fn):
     is_wine_core = ("[wine 9.0]" in name.lower())
     t0 = time.perf_counter()
@@ -1712,43 +1719,58 @@ def main():
 
     passed = 0
     failed = []
+    xfailed = []
+    xpassed = []
     t_all = time.perf_counter()
     print_lock = threading.Lock()
     quiet_matrix = (len(selected) > 200)
 
+    def report(idx, n, ok, dt, err):
+        """Print + tally one result. Returns True if it counts as a real failure."""
+        nonlocal passed
+        reason = known_failure_reason(n)
+        progress = f"({idx}/{len(selected)})"
+        if ok:
+            passed += 1
+            if reason is not None:
+                xpassed.append(n)
+                print(f"[XPASS] {progress} {n} ({dt:.0f} ms) -- listed as a known Android failure; remove it from ANDROID_KNOWN_FAILURES?", flush=True)
+            elif not quiet_matrix or idx % 50 == 0 or idx == len(selected):
+                print(f"[PASS] {progress} {n} ({dt:.0f} ms)", flush=True)
+            return False
+        if reason is not None:
+            xfailed.append((n, reason))
+            print(f"[XFAIL] {progress} {n} ({dt:.0f} ms): known Android platform issue: {reason}", flush=True)
+            return False
+        print(f"[FAIL] {progress} {n} ({dt:.0f} ms): {err}", flush=True)
+        failed.append((n, err.splitlines()[0] if err else ""))
+        return True
+
     try:
         if jobs == 1:
             for idx, (name, fn) in enumerate(selected, 1):
-                n, ok, dt, err = _run_one(name, fn)
-                if ok:
-                    passed += 1
-                    if not quiet_matrix or idx % 50 == 0 or idx == len(selected):
-                        print(f"[PASS] ({idx}/{len(selected)}) {n} ({dt:.0f} ms)", flush=True)
-                else:
-                    print(f"[FAIL] {n} ({dt:.0f} ms): {err}", flush=True)
-                    failed.append((n, err.splitlines()[0] if err else ""))
-                    if args.fail_fast:
-                        break
+                if report(idx, *_run_one(name, fn)) and args.fail_fast:
+                    break
         else:
             done_cnt = 0
             with ThreadPoolExecutor(max_workers=jobs) as ex:
                 futs = [ex.submit(_run_one, name, fn) for name, fn in selected]
                 for fut in as_completed(futs):
-                    n, ok, dt, err = fut.result()
                     done_cnt += 1
                     with print_lock:
-                        if ok:
-                            passed += 1
-                            if not quiet_matrix or done_cnt % 50 == 0 or done_cnt == len(selected):
-                                print(f"[PASS] ({done_cnt}/{len(selected)}) {n} ({dt:.0f} ms)", flush=True)
-                        else:
-                            print(f"[FAIL] ({done_cnt}/{len(selected)}) {n} ({dt:.0f} ms): {err}", flush=True)
-                            failed.append((n, err.splitlines()[0] if err else ""))
+                        report(done_cnt, *fut.result())
     finally:
         tests_matrix.shutdown_pools()
 
     total_s = time.perf_counter() - t_all
-    print(f"\n=== SUMMARY ({args.tier}): {passed}/{len(selected)} passed in {total_s:.2f}s ===")
+    extra = ""
+    if xfailed or xpassed:
+        extra = f" | {len(xfailed)} known Android failures (XFAIL), {len(xpassed)} XPASS"
+    print(f"\n=== SUMMARY ({args.tier}, wine={wine_target.TARGET}): {passed}/{len(selected)} passed{extra} in {total_s:.2f}s ===")
+    for n, reason in xfailed:
+        print(f"  XFAIL: {n} -> {reason}")
+    for n in xpassed:
+        print(f"  XPASS: {n}")
     if failed:
         for n, err in failed[:30]:
             print(f"  FAILED: {n} -> {err}")

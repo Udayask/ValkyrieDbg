@@ -7,6 +7,7 @@
 #include "wire_protocol.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -20,10 +21,18 @@
 
 namespace wdbg {
 
+// B33: source-level F10/F11 keep re-issuing agent StepRange requests while the thread is still on the
+// start line. Bounded by wall-clock time (not a fixed 256 count) so long one-line loops finish, while a
+// line that never completes still returns control to the user. The time budget is configurable with
+// `dbg_adapter.exe --step-timeout <seconds>` (0 = no limit); kMaxLineStepReissues is a runaway guard.
+inline constexpr uint32_t kDefaultStepTimeoutSec = 10;
+inline constexpr int kMaxLineStepReissues = 1000000;
+
 struct DapServerOptions {
     std::string logPath;
     std::string logDir;
     bool verboseLog = false;
+    uint32_t stepTimeoutSec = kDefaultStepTimeoutSec;  // 0 = unlimited
 };
 
 template <AdapterTraits Traits>
@@ -194,6 +203,8 @@ private:
     uint64_t m_stepStartFuncVA = 0;
     uint64_t m_tempStepBpAddr = 0;
     int m_stepCount = 0;
+    std::chrono::steady_clock::time_point m_stepStartTime{};  // B33: wall-clock budget per source-level step
+    std::chrono::milliseconds m_stepTimeBudget{kDefaultStepTimeoutSec * 1000};  // 0 = unlimited (--step-timeout 0)
 
     // Stopped frame/scope/variable/memory/regs caches (invalidated on every resume)
     std::mutex m_memCacheMtx;

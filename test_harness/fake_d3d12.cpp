@@ -641,6 +641,16 @@ public:
             return after;
         }
 
+        // Mode 23 (B33): single source lines that need far more than 256 x 256 single-steps.
+        // F10 over each must land on the following line, not stop partway through.
+        if (mode == 23) {
+            static uint8_t s_bigBuf[1u << 20];
+            __stosb(s_bigBuf, 0x5A, sizeof(s_bigBuf)); // EDGE_REP_STOS_LINE (1M-iteration rep stosb)
+            uint32_t acc = 0;                           // EDGE_AFTER_REP_STOS
+            for (uint32_t i = 0; i < 7500u; ++i) { acc += i * 3u; } // EDGE_LONG_LOOP_LINE (~70K+ instructions)
+            return acc + s_bigBuf[12345]; // EDGE_AFTER_LONG_LOOP
+        }
+
         return 0;
     }
 

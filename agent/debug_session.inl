@@ -377,7 +377,9 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
             ModuleInfo mod{};
             if (m_backend.InspectModule(proc->hProcess, ev.imageBase, ev.fileHandle, mod)) {
                 mod.pid = ev.pid;
-                mod.isTarget = MatchesTargetFilter(mod.dllName) ? 1 : 0;
+                // An .exe image arriving as a DLL load (e.g. Wine mapping the child exe into the launcher
+                // during CreateProcess) is never a target: no micro-pause, no entry/deferred BP binding.
+                mod.isTarget = (!mod.isExeImage && MatchesTargetFilter(mod.dllName)) ? 1 : 0;
                 proc->modules[mod.baseAddress] = mod;
 
                 ByteWriter w;
@@ -537,7 +539,7 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         }
                         // If still inside the same source line (e.g., two calls on one line), keep stepping!
                         if (gotCtx && Arch::GetIp(regs) >= proc->rangeStart && Arch::GetIp(regs) < proc->rangeEnd &&
-                            proc->rangeStepCount < 256) {
+                            proc->rangeStepCount < kRangeStepBudget) {
                             if (proc->rangeFreezeOthers) {
                                 SuspendOtherThreads(*proc, ev.tid);
                             }
@@ -730,7 +732,14 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
 
                     proc->rangePrevSp = sp;
 
-                    if (!outsideLine && proc->rangeStepCount < 256) {
+                    if (!outsideLine && proc->rangeStepCount < kRangeStepBudget) {
+                        // B33: a REP string instruction traps once per ITERATION under TF (a 1 MB memset
+                        // is a million traps). Run it to completion behind an internal BP instead.
+                        if (TrySkipRepeatedStringOp(*proc, ev.tid, ip, regs)) {
+                            outContinueStatus = ContinueDisposition::Handled;
+                            outShouldPause = false;
+                            break;
+                        }
                         Arch::SetSingleStep(regs, true);
                         m_backend.SetThreadRegs(tIt->second.handle, regs);
                         outContinueStatus = ContinueDisposition::Handled;
@@ -739,13 +748,13 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                     }
                 }
 
-                if (proc->rangeStepCount >= 256) {
+                if (proc->rangeStepCount >= kRangeStepBudget) {
                     char diagBuf[256];
                     std::snprintf(diagBuf, sizeof(diagBuf),
                                   "{\"pid\":%u,\"tid\":%u,\"rip\":\"0x%llx\",\"steps\":%d}",
                                   ev.pid, ev.tid, static_cast<unsigned long long>(excAddr),
                                   proc->rangeStepCount);
-                    EmitDiag(DiagLevel::Warn, "agent", "range_step_limit_reached", diagBuf);
+                    EmitDiag(DiagLevel::Info, "agent", "range_step_limit_reached", diagBuf);
                 }
                 ClearRangeStep(*proc);
                 ResumeSuspendedThreads(*proc);
@@ -999,6 +1008,37 @@ void DebugSessionT<Traits>::RemoveInternalBp(ProcessRecord& proc, uint64_t addr)
     }
 }
 
+// B33: run a REP-prefixed string instruction (rep stos/movs/...) to completion behind an internal BP at the
+// next instruction instead of trapping once per iteration. Only for arches that can decode one (optional
+// Arch::RepeatedStringOpLength hook); everything else keeps plain single-stepping.
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::TrySkipRepeatedStringOp(ProcessRecord& proc, uint32_t tid, uint64_t ip, Registers& regs) {
+    if constexpr (requires(std::span<const std::byte> c) {
+                      { Arch::RepeatedStringOpLength(c) } -> std::convertible_to<size_t>;
+                  }) {
+        if (proc.rangeTempBpAddr != 0 || !HasHandle(proc.hProcess)) return false;
+        // Raw read on purpose: if a user BP sits at ip we see the BP opcode, decline, and let it fire.
+        std::array<std::byte, 8> code{};
+        size_t rd = 0;
+        if (!m_backend.ReadMemory(proc.hProcess, ip, std::span<std::byte>(code), rd) || rd == 0) return false;
+        size_t len = Arch::RepeatedStringOpLength(std::span<const std::byte>(code.data(), rd));
+        if (len == 0) return false;
+        uint64_t next = ip + len;
+        if (!InstallInternalBp(proc, next)) return false;
+        proc.rangeTempBpAddr = next;
+        proc.rangeCallSp = 0;  // not a call: the temp-BP hit path must not treat it as recursion
+        auto tIt = proc.threads.find(tid);
+        if (Arch::IsSingleStepEnabled(regs) && tIt != proc.threads.end() && HasThreadHandle(tIt->second.handle)) {
+            Arch::SetSingleStep(regs, false);
+            m_backend.SetThreadRegs(tIt->second.handle, regs);
+        }
+        return true;
+    } else {
+        (void)proc; (void)tid; (void)ip; (void)regs;
+        return false;
+    }
+}
+
 template <AgentTraits Traits>
 void DebugSessionT<Traits>::ClearRangeStep(ProcessRecord& proc) {
     if (proc.rangeTempBpAddr != 0) {
@@ -1211,6 +1251,10 @@ bool DebugSessionT<Traits>::Attach(uint32_t pid, const std::string& targetDllsCs
     return ok;
 }
 
+// `threadId` is deliberately unused. DAP `continue` resumes ALL threads (the adapter answers
+// allThreadsContinued=true), and the BP step-over below must be applied to the thread that actually raised
+// the current debug event (m_pausedTid), not to whichever thread the user has selected in the IDE: after a
+// "switch thread + F5" the selected thread is not sitting on an executed int3 (see case 158).
 template <AgentTraits Traits>
 bool DebugSessionT<Traits>::Continue(uint32_t /*threadId*/) {
     bool ok = false;

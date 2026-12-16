@@ -140,6 +140,9 @@ struct ModuleInfo {
     uint8_t isTarget = 0;
     std::string dllName;
     std::string pdbPath;
+    // Agent-local, NOT serialized: the PE lacks IMAGE_FILE_DLL. Some Wine builds (Proton ARM64EC)
+    // map a child's .exe into the *parent* during CreateProcess; that LOAD_DLL event never runs code.
+    bool isExeImage = false;
 };
 
 struct ThreadInfo {

@@ -80,6 +80,30 @@ struct X64Arch {
         }
     }
 
+    // B33 (optional hook, detected with `requires` by the agent): length of a REP/REPNE-prefixed string
+    // instruction (movs/cmps/stos/lods/scas/ins/outs) starting at code[0], or 0 if it is not one.
+    // Under TF these trap once per iteration, so the agent runs them behind a BP at ip + length instead.
+    static constexpr size_t RepeatedStringOpLength(std::span<const std::byte> code) noexcept {
+        bool hasRep = false;
+        size_t i = 0;
+        for (; i < code.size() && i < 4; ++i) {
+            const auto b = static_cast<uint8_t>(code[i]);
+            if (b == 0xF2 || b == 0xF3) {
+                hasRep = true;
+            } else if (b != 0x66 && b != 0x67 && b != 0x2E && b != 0x3E && b != 0x26 && b != 0x36 &&
+                       b != 0x64 && b != 0x65) {
+                break;  // not a legacy prefix
+            }
+        }
+        if (i < code.size() && (static_cast<uint8_t>(code[i]) & 0xF0) == 0x40) {
+            ++i;  // REX must immediately precede the opcode
+        }
+        if (!hasRep || i >= code.size()) return 0;
+        const auto op = static_cast<uint8_t>(code[i]);
+        const bool isString = (op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF) || (op >= 0x6C && op <= 0x6F);
+        return isString ? i + 1 : 0;
+    }
+
     template <typename Fn>
     static void ForEachDisplayRegister(const Registers& r, Fn&& fn) {
         fn(RegisterDisplayEntry{"RIP", r.rip, "uint64_t", 8});

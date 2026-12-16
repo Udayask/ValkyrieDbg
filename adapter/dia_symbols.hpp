@@ -90,7 +90,7 @@ private:
     };
 
     bool CreateDiaDataSource(IDiaDataSource** outSource);
-    std::string FindPdbFile(const ModuleInfo& mod, std::vector<std::string>* outSearched = nullptr) const;
+    std::vector<std::string> FindPdbCandidates(const ModuleInfo& mod, std::vector<std::string>* outSearched = nullptr) const;
     void LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem);
     LoadedModule* FindModuleForVA(uint32_t pid, uint64_t va);
     bool UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem);

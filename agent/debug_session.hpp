@@ -23,6 +23,10 @@ namespace wdbg {
 
 using EventCallback = std::function<void(MsgType, const std::vector<uint8_t>&)>;
 
+// B33: instructions the agent single-steps for one StepRange request before handing back to the adapter
+// (which re-issues while the thread is still on the line, under a wall-clock budget). Was 256.
+inline constexpr int kRangeStepBudget = 4096;
+
 template <AgentTraits Traits>
 class DebugSessionT {
 public:
@@ -152,6 +156,7 @@ private:
     bool InstallInternalBp(ProcessRecord& proc, uint64_t addr);
     void RemoveInternalBp(ProcessRecord& proc, uint64_t addr);
     void ClearRangeStep(ProcessRecord& proc);
+    bool TrySkipRepeatedStringOp(ProcessRecord& proc, uint32_t tid, uint64_t ip, Registers& regs);
 
     void EmitEvent(MsgType type, const ByteWriter& writer);
     void EmitDiag(DiagLevel level, const char* comp, const std::string& msg, const std::string& detailsJson = "");

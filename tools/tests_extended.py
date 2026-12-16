@@ -12,7 +12,6 @@ Covers all 21 audited bugs (B1-B21):
 
 import json
 import os
-import shlex
 import shutil
 import socket
 import subprocess
@@ -21,7 +20,8 @@ import tempfile
 import time
 import zipfile
 
-from e2e_test import DapClient, find_line, to_wsl_path, to_wine_z_path
+from e2e_test import DapClient, find_line
+import wine_target
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
@@ -44,10 +44,9 @@ SHARED_INLINE_HPP = os.path.join(ROOT, "test_harness", "shared_inline.hpp")
 D3D12_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "d3d12_sub", "shared_util.cpp")
 DXGI_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "dxgi_sub", "shared_util.cpp")
 
-WINE_REL_LINUX = to_wsl_path(REL_DIR)
-WINE_DBG_LINUX = to_wsl_path(DBG_DIR)
-WINE_DBG_WIN = to_wine_z_path(DBG_DIR)
-WINE_OPT_WIN = to_wine_z_path(OPT_DIR)
+# Wine-side paths depend on VALK_WINE_TARGET (wsl | android), see tools/wine_target.py
+WINE_DBG_WIN = wine_target.WINE_DBG_WIN
+WINE_OPT_WIN = wine_target.WINE_OPT_WIN
 
 # Injected by run_all_tests.py so port allocation & helpers stay unified and thread-safe
 _CTX = {}
@@ -77,12 +76,9 @@ def _start_custom(port, program, args=None, cwd=DBG_DIR, symbol_paths=None,
                   stop_on_entry=False, follow_children=True, auto_start=True, wine=False, log_path=""):
     wine_proc = None
     if wine:
-        wine_proc = subprocess.Popen(
-            ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        time.sleep(1.2)
+        wine_proc = wine_target.start_agent(port)
+        if not wine_target.IS_ANDROID:
+            time.sleep(1.2)  # WSL: give wine time to bind (Android start_agent waits for LISTEN itself)
     dap = DapClient(ADAPTER_EXE, log_path)
     dap.request("initialize", {"adapterID": "wine-dll-dbg"})
     dap.request("launch", {
@@ -621,6 +617,24 @@ def tc100_stale_mismatched_pdb_guid_warning():
         mismatches = [r for r in recs if r["comp"] == "pdb" and r["msg"] == "pdb_guid_mismatch"]
         assert mismatches and mismatches[0]["lvl"] == "warn", f"Expected pdb_guid_mismatch warn in {recs}"
         assert mismatches[0]["data"]["guidMatched"] is False
+        # B31: the mismatching PDB must be rejected, not used with a warning
+        assert mismatches[0]["data"]["pdbLoaded"] is False, f"Mismatched PDB was used: {mismatches[0]}"
+
+        # B31: a stale PDB earlier in symbolPaths must not hide the matching one later in the list.
+        # The real fake_d3d12.pdb is in DBG_DIR (and the patched RSDS has no full path), so it is found 2nd.
+        log2 = os.path.join(tmp_dir, "stale_then_good.jsonl")
+        dap, wp = _start_custom(_port(), os.path.join(tmp_dir, "test_host.exe"), ["--loops", "1", "--workers", "1"],
+                                cwd=tmp_dir, symbol_paths=[tmp_dir, DBG_DIR], target_dlls="fake_d3d12.dll", log_path=log2)
+        try:
+            dap.request("configurationDone")
+            dap.wait_event("terminated")
+        finally:
+            _cleanup(dap, wp, terminate=False)
+        recs2 = [json.loads(ln) for ln in open(log2, "r", encoding="utf-8") if ln.strip()]
+        loaded = [r for r in recs2 if r["comp"] == "pdb" and r["data"].get("dll", "").lower() == "fake_d3d12.dll"]
+        assert loaded and loaded[0]["msg"] == "pdb_loaded", f"Expected matching PDB from 2nd symbol path: {loaded}"
+        assert loaded[0]["data"]["pdbLoaded"] is True and loaded[0]["data"].get("pdbRejected") == 1, loaded[0]
+        assert os.path.normcase(loaded[0]["data"]["pdbPath"]).startswith(os.path.normcase(DBG_DIR)), loaded[0]
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1527,10 +1541,7 @@ def tc145_analyze_log_detects_errors_and_mismatches():
 # ==============================================================================
 
 def _start_wine_agent(port):
-    proc = subprocess.Popen(
-        ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
+    proc = wine_target.start_agent(port)
     deadline = time.time() + 6.0
     while time.time() < deadline:
         try:
@@ -1752,22 +1763,10 @@ def tc156_wine_attach_to_running_pid_and_detach():
     # Spawn test_host.exe inside WSL2 Wine, read its Win32 PID from stdout `[host] starting (pid=NNN`, attach, hit BP, detach!
     port = _port()
     wp = _start_wine_agent(port)
-    target = subprocess.Popen(
-        ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_DBG_LINUX)} && WINEDEBUG=-all wine test_host.exe --loops 80 --workers 2"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    win_pid = 0
+    target = None
     try:
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            ln = target.stdout.readline()
-            if "pid=" in ln:
-                import re
-                m = re.search(r"pid=(\d+)", ln)
-                if m:
-                    win_pid = int(m.group(1))
-                    break
-        assert win_pid > 0, "Could not parse Wine Win32 PID from test_host output"
+        target, win_pid = wine_target.start_attach_target(str(port), ["--loops", "80", "--workers", "2"])
+        assert win_pid > 0, "Could not obtain Wine Win32 PID of test_host"
         bp = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
         dap = DapClient(ADAPTER_EXE)
         try:
@@ -1789,11 +1788,8 @@ def tc156_wine_attach_to_running_pid_and_detach():
         finally:
             dap.close()
     finally:
-        target.terminate()
-        try:
-            target.wait(timeout=3)
-        except Exception:
-            target.kill()
+        if target is not None:
+            target.stop()
         wp.terminate()
         wp.wait(timeout=3)
 
@@ -1882,6 +1878,149 @@ def tc160_wine_50_step_soak_and_p95_latency():
     finally:
         _cleanup(dap, wp)
 
+# ==============================================================================
+# CATEGORY 15: LATER REGRESSIONS (161+)
+# ==============================================================================
+
+def _win_pid_alive(pid):
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    code = ctypes.c_ulong()
+    ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+    k32.CloseHandle(h)
+    return bool(ok) and code.value == 259  # STILL_ACTIVE
+
+
+def _agent_pids_on_port(port):
+    """PIDs of local dbg_agent.exe processes started with `--port <port>`."""
+    ps = (f"Get-CimInstance Win32_Process -Filter \"Name='dbg_agent.exe'\" | "
+          f"Where-Object {{ $_.CommandLine -match '--port {port}$' }} | ForEach-Object {{ $_.ProcessId }}")
+    out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=30).stdout
+    return [int(x) for x in out.split() if x.strip().isdigit()]
+
+
+def _wait_pid_file(path, timeout_s=10.0):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with open(path, "r", encoding="ascii") as f:
+                txt = f.read().strip()
+            if txt:
+                return int(txt)
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.05)
+    raise TimeoutError(f"test_host never wrote {path}")
+
+
+def tc161_b29_autostarted_agent_dies_with_killed_adapter():
+    """B29: an abruptly killed adapter (VS crash / harness terminate) must not orphan its auto-started agent,
+    while a detached debuggee must still outlive the adapter (it must not be inside the agent's job)."""
+    tmp = tempfile.mkdtemp(prefix="valk_b29_")
+    host_pids = []
+    try:
+        # Phase 1: hard-kill the adapter mid-session -> the auto-started agent must die with it.
+        port = _port()
+        pid_file = os.path.join(tmp, "host1.pid")
+        dap, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "400", "--workers", "1", "--pid-file", pid_file])
+        dap.request("configurationDone")
+        host_pids.append(_wait_pid_file(pid_file))
+        agents = _agent_pids_on_port(port)
+        assert agents, f"auto-started agent on port {port} not found"
+        dap.proc.kill()
+        dap.proc.wait(timeout=5)
+        deadline = time.time() + 5.0
+        while time.time() < deadline and any(_win_pid_alive(a) for a in agents):
+            time.sleep(0.1)
+        leaked = [a for a in agents if _win_pid_alive(a)]
+        assert not leaked, f"B29: dbg_agent.exe {leaked} outlived its killed adapter"
+
+        # Phase 2: detach, adapter exits normally (closes the job) -> the detached debuggee keeps running.
+        port = _port()
+        pid_file = os.path.join(tmp, "host2.pid")
+        dap, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "400", "--workers", "1", "--pid-file", pid_file])
+        dap.request("configurationDone")
+        host_pid = _wait_pid_file(pid_file)
+        host_pids.append(host_pid)
+        dap.request("disconnect", {"terminateDebuggee": False})
+        try:
+            dap.proc.stdin.close()
+            dap.proc.wait(timeout=5)
+        except Exception:
+            pass
+        dap.close()
+        time.sleep(0.5)
+        assert _win_pid_alive(host_pid), "detached test_host died with the adapter (debuggee leaked into the agent job?)"
+        assert not any(_win_pid_alive(a) for a in _agent_pids_on_port(port)), "agent survived a graceful adapter exit"
+    finally:
+        for hp in host_pids:
+            if _win_pid_alive(hp):
+                subprocess.run(["taskkill", "/F", "/PID", str(hp)], capture_output=True)
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tc162_b32_opt_caller_frame_xmm_nonvolatile_locals():
+    """B32: the unwinder must restore XMM6..XMM15 (UWOP_SAVE_XMM128) so /O2 float/double locals held in
+    non-volatile XMM registers read correctly in CALLER frames."""
+    bp_line = find_line(FAKE_OPT_CPP, "OPT_XMM_CALLEE_BP")
+    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped")
+        frames = _frames(dap, ev["body"]["threadId"], levels=8)
+        assert "OptXmmCallee" in frames[0]["name"], [f["name"] for f in frames]
+        caller = next((fr for fr in frames if "OptXmmCaller" in fr["name"]), None)
+        assert caller, f"OptXmmCaller frame missing: {[f['name'] for f in frames]}"
+        locs = _locals(dap, caller["id"])
+        # seed=7 -> keepX = 29.75, keepY = 7.75 (held in XMM6/XMM7 across the call; the callee reuses both)
+        assert "keepX" in locs and "keepY" in locs, f"caller locals: {locs}"
+        assert "29.75" in locs["keepX"]["value"], f"B32: caller keepX shows callee's XMM value: {locs['keepX']}"
+        assert "7.75" in locs["keepY"]["value"], f"B32: caller keepY shows callee's XMM value: {locs['keepY']}"
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc163_b33_f10_over_very_long_single_lines():
+    """B33: F10 over a 1M-iteration `rep stosb` line and a ~70K+-instruction one-line loop must land on the
+    next line. Before: the step gave up after 256 x 256 instructions and stopped in the middle of the line."""
+    rep_line = find_line(FAKE_D3D12_CPP, "EDGE_REP_STOS_LINE")
+    after_rep = find_line(FAKE_D3D12_CPP, "EDGE_AFTER_REP_STOS")
+    loop_line = find_line(FAKE_D3D12_CPP, "EDGE_LONG_LOOP_LINE")
+    after_loop = find_line(FAKE_D3D12_CPP, "EDGE_AFTER_LONG_LOOP")
+    dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "23"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": rep_line}]})
+        dap.request("configurationDone")
+        tid = dap.wait_event("stopped", timeout=20.0)["body"]["threadId"]
+        assert _frames(dap, tid)[0]["line"] == rep_line
+
+        t0 = time.perf_counter()
+        dap.request("next", {"threadId": tid})
+        ev = dap.wait_event("stopped", timeout=20.0)
+        rep_ms = (time.perf_counter() - t0) * 1000.0
+        assert ev["body"]["reason"] == "step"
+        line = _frames(dap, tid)[0]["line"]
+        assert line == after_rep, f"F10 over rep stosb stopped at line {line}, expected {after_rep}"
+
+        dap.request("next", {"threadId": tid})  # onto the loop line
+        dap.wait_event("stopped", timeout=20.0)
+        assert _frames(dap, tid)[0]["line"] == loop_line
+
+        t0 = time.perf_counter()
+        dap.request("next", {"threadId": tid})
+        dap.wait_event("stopped", timeout=20.0)
+        loop_ms = (time.perf_counter() - t0) * 1000.0
+        line = _frames(dap, tid)[0]["line"]
+        assert line == after_loop, f"F10 over the long loop line stopped at line {line}, expected {after_loop}"
+        print(f"    [B33] F10 rep stosb 1MB: {rep_ms:.0f} ms, F10 ~70K-instr loop line: {loop_ms:.0f} ms")
+    finally:
+        _cleanup(dap, wp)
+
 
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
@@ -1916,7 +2055,7 @@ EXTENDED_TESTS = [
     ("97. FreeLibrary(dxgi) preserves fake_d3d12 BPs", tc97_unload_dxgi_preserves_d3d12_bps),
     ("98. Duplicate filename exact-path BP disambiguation", tc98_duplicate_filename_exact_path_disambiguation),
     ("99. Shared header (.hpp) inline multi-site BP", tc99_shared_header_inline_multi_site_bp),
-    ("100. Stale/mismatched PDB GUID warning detection", tc100_stale_mismatched_pdb_guid_warning),
+    ("100. [B31] Stale/mismatched PDB rejected, matching one found", tc100_stale_mismatched_pdb_guid_warning),
     ("101. Missing PDB graceful degradation & searchedPaths", tc101_missing_pdb_graceful_degradation),
     ("102. Zero-export DLL PE inspection & DllMain BP", tc102_zero_export_dll_inspection_and_bp),
     ("103. Case-insensitive & whitespace-padded targetDlls", tc103_case_insensitive_and_padded_target_dlls),
@@ -1980,4 +2119,8 @@ EXTENDED_TESTS = [
     ("158. [Wine 9.0] Co-located BP + switch-thread F5", tc158_wine_colocated_bp_and_switch_thread_continue),
     ("159. [Wine 9.0] Flight Recorder + analyze_log.py", tc159_wine_flight_recorder_and_analyze_log),
     ("160. [Wine 9.0 SOAK] 50x F10 + 25x BP p95 latency", tc160_wine_50_step_soak_and_p95_latency),
+    # Category 15: later regressions
+    ("161. [B29] Killed adapter does not orphan its auto-started agent", tc161_b29_autostarted_agent_dies_with_killed_adapter),
+    ("162. [B32] /O2 caller-frame XMM6+ locals after unwind", tc162_b32_opt_caller_frame_xmm_nonvolatile_locals),
+    ("163. [B33] F10 over very long single lines (rep stos, loop)", tc163_b33_f10_over_very_long_single_lines),
 ]

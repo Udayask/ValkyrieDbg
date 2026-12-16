@@ -507,6 +507,87 @@ void TestAgent_StepRangePrologAndRecursiveCallOver() {
     CHECK(s.address == nextLineAddr);
 }
 
+// B33: x64 REP string-op decoder used to skip per-iteration TF traps.
+void TestArch_RepeatedStringOpLengthB33() {
+    auto len = [](std::initializer_list<uint8_t> bytes) {
+        std::vector<std::byte> v;
+        for (uint8_t b : bytes) v.push_back(static_cast<std::byte>(b));
+        return wdbg::X64Arch::RepeatedStringOpLength(std::span<const std::byte>(v));
+    };
+    CHECK(len({0xF3, 0xAA}) == 2);              // rep stosb
+    CHECK(len({0xF3, 0x48, 0xAB}) == 3);        // rep stosq
+    CHECK(len({0xF3, 0xA4, 0x90}) == 2);        // rep movsb
+    CHECK(len({0x66, 0xF3, 0xA5}) == 3);        // rep movsw
+    CHECK(len({0xF2, 0xAE}) == 2);              // repne scasb
+    CHECK(len({0xF3, 0x48, 0xA6}) == 3);        // repe cmpsq
+    CHECK(len({0xAA}) == 0);                    // stosb without rep: single iteration, plain step
+    CHECK(len({0xF3, 0xC3}) == 0);              // rep ret
+    CHECK(len({0xF3, 0x0F, 0xB8, 0xC0}) == 0);  // popcnt (F3 is a mandatory prefix, not REP)
+    CHECK(len({0xF3}) == 0);                    // truncated read
+    CHECK(len({0xCC, 0xAA}) == 0);              // user BP on the instruction: decline, let it fire
+}
+
+// B33: a StepRange that lands on `rep stosq` must not single-step every iteration: it runs the instruction
+// behind an internal BP at the next instruction, then resumes line-stepping.
+void TestAgent_RepStringOpRunsBehindTempBpB33() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    const uint64_t funcStart = AgentFixture::kCodeAddr;
+    const uint64_t repAddr = funcStart + 4;
+    const uint64_t afterRep = repAddr + 3;  // F3 48 AB
+    const uint64_t nextLineAddr = funcStart + 0x14;
+    const uint64_t baseRsp = 0x5000001000ULL;
+    b.WriteRawMemory(AgentFixture::kProcH, funcStart, {0x90, 0x90, 0x90, 0x90, 0xF3, 0x48, 0xAB, 0x90, 0x90, 0x90, 0x90, 0x90});
+
+    wdbg::X64Regs r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = funcStart;
+    r.rsp = baseRsp;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    CHECK(f.session.StepRange(AgentFixture::kTid, funcStart, funcStart + 0x10, funcStart, funcStart + 0x100, true, true));
+    CHECK(b.WaitForContinueCount(2));
+
+    auto pushStep = [&](uint32_t code, uint64_t addr) {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = code;
+        ev.exceptionAddress = addr;
+        b.PushEvent(ev);
+    };
+
+    // Trap lands on the rep stosq: TF must be OFF and an internal BP armed right after it.
+    r.rip = repAddr;
+    r.eflags &= ~wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    pushStep(wdbg::kExcCodeSingleStep, repAddr);
+    CHECK(b.WaitForContinueCount(3));
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) == 0);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, afterRep) == 0xCC);
+
+    // The whole rep finishes and hits the temp BP: removed, and stepping resumes inside the line.
+    r.rip = afterRep + 1;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    pushStep(wdbg::kExcCodeBreakpoint, afterRep);
+    CHECK(b.WaitForContinueCount(4));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, afterRep) == 0x90);
+    CHECK(b.PeekRegs(AgentFixture::kThreadH).rip == afterRep);
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) != 0);
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == 1);  // only the Entry stop so far
+
+    r.rip = nextLineAddr;
+    r.eflags &= ~wdbg::X64Arch::kTrapFlag;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    pushStep(wdbg::kExcCodeSingleStep, nextLineAddr);
+    CapturedEvent stepStop{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, stepStop));
+    auto s = ParseStopped(stepStop.payload);
+    CHECK(s.reason == wdbg::StopReason::SingleStep);
+    CHECK(s.address == nextLineAddr);
+}
+
 void TestAgent_PauseDuringInternalMicroPauseB22() {
     AgentFixture f;
     f.BootToEntry();
@@ -688,6 +769,49 @@ void TestAgent_BenignExceptionSuppressionAndDllUnloadPurge() {
     CHECK(s.excParam1 == 0xDEAD0000ULL);
 }
 
+// B28: Proton ARM64EC maps the child .exe into the *launcher* as an image during CreateProcess, which
+// arrives as LOAD_DLL_DEBUG_EVENT. It must not be treated as a target (no micro-pause / entry BP).
+void TestAgent_ExeImageMappedAsDllIsNeverTargetB28() {
+    AgentFixture f;
+    f.BootToEntry("game_child.exe,fake_d3d12.dll");
+    auto& b = f.session.GetBackend();
+
+    const uint64_t phantomBase = 0x100200000ULL;
+    wdbg::ModuleInfo phantom{};
+    phantom.pid = AgentFixture::kPid;
+    phantom.baseAddress = phantomBase;
+    phantom.imageSize = 0x20000;
+    phantom.dllName = "game_child.exe"; // matches the target filter by name...
+    phantom.isExeImage = true;          // ...but it's an EXE image, not a DLL
+    b.RegisterModule(AgentFixture::kProcH, phantom);
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    AgentFixture::DebugEvent ev{};
+    ev.kind = wdbg::OsDebugEventKind::DllLoaded;
+    ev.pid = AgentFixture::kPid;
+    ev.tid = AgentFixture::kTid;
+    ev.imageBase = phantomBase;
+    b.PushEvent(ev);
+
+    // Module is still reported (for symbols/unwinding), but as a non-target...
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+    wdbg::ByteReader r(modEv.payload);
+    wdbg::ModuleInfo got{};
+    CHECK(r.ReadModuleInfo(got));
+    CHECK(got.baseAddress == phantomBase);
+    CHECK(got.isTarget == 0);
+
+    // ...and a real target DLL loaded afterwards is the *next* stop (no stop was emitted for the phantom).
+    ev.imageBase = AgentFixture::kDllBase;
+    b.PushEvent(ev);
+    CapturedEvent dllStop{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, dllStop));
+    auto s = ParseStopped(dllStop.payload);
+    CHECK(s.reason == wdbg::StopReason::TargetDllLoaded);
+    CHECK(s.address == AgentFixture::kDllBase);
+}
+
 void TestAgent_QueuedSiblingBpDuringStepClearsTrapFlagB26() {
     AgentFixture f;
     f.BootToEntry();
@@ -764,7 +888,7 @@ struct AdapterFixture {
     Server server;
     std::thread runner;
 
-    AdapterFixture() {
+    explicit AdapterFixture(const wdbg::DapServerOptions& opts = {}) : server(opts) {
         runner = std::thread([this] { server.Run(); });
     }
 
@@ -924,6 +1048,89 @@ void TestAdapter_StopOnEntryEmitsStepAndInternalRemoveB12() {
     CHECK(!client.removeBpCalls.empty());
     CHECK(client.removeBpCalls.back().addr == 0x140001500ULL);
     CHECK(client.removeBpCalls.back().isInternal == true);
+}
+
+// B28 (adapter side): if the module holding the armed one-shot stopOnEntry BP unloads before it is hit,
+// the adapter must forget it so the next target image (the real child) gets an entry BP.
+void TestAdapter_EntryBpRearmedAfterItsModuleUnloadsB28() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+
+    wdbg::Json launchArgs = wdbg::Json::MakeObject();
+    launchArgs["stopOnEntry"] = true;
+    f.InitializeAndLaunch(launchArgs);
+
+    // Launcher (pid 100) is not a target exe: Entry stop just continues after configurationDone.
+    sym.SetEntryPoint(100, 0x140001000ULL, /*isTargetExe=*/false);
+    wdbg::StoppedInfo entryStop{};
+    entryStop.reason = wdbg::StopReason::Entry;
+    entryStop.pid = 100;
+    entryStop.threadId = 1000;
+    entryStop.address = 0x7FF900001000ULL;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(entryStop));
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+    CHECK(client.WaitForContinueCount(1));
+
+    // A transient target-exe image shows up in the launcher -> adapter arms the entry BP there.
+    const uint64_t phantomBase = 0x100200000ULL;
+    const uint64_t phantomMain = phantomBase + 0x1500ULL;
+    sym.SetEntryPoint(100, phantomMain, /*isTargetExe=*/true);
+    wdbg::StoppedInfo phantomLoad{};
+    phantomLoad.reason = wdbg::StopReason::TargetDllLoaded;
+    phantomLoad.pid = 100;
+    phantomLoad.threadId = 1000;
+    phantomLoad.address = phantomBase;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(phantomLoad));
+    CHECK(client.WaitForSetBpCount(1));
+    CHECK(client.setBpCalls[0].addr == phantomMain);
+    CHECK(client.WaitForContinueCount(2));
+
+    // ...then it is unmapped (the agent purges the BP with it).
+    wdbg::ByteWriter unload;
+    unload.WriteU32(100);
+    unload.WriteU64(phantomBase);
+    unload.WriteU32(0x20000);
+    client.EmitAgentEvent(wdbg::MsgType::EvtModuleUnload, unload);
+
+    // The real child (pid 200) loads: it MUST get its own entry BP.
+    const uint64_t childMain = 0x140001500ULL;
+    sym.SetEntryPoint(200, childMain, /*isTargetExe=*/true);
+    wdbg::StoppedInfo childLoad{};
+    childLoad.reason = wdbg::StopReason::TargetDllLoaded;
+    childLoad.pid = 200;
+    childLoad.threadId = 2000;
+    childLoad.address = 0x140000000ULL;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(childLoad));
+    CHECK(client.WaitForSetBpCount(2));
+    CHECK(client.setBpCalls[1].addr == childMain);
+    CHECK(client.setBpCalls[1].pid == 200);
+    CHECK(client.setBpCalls[1].isInternal == true);
+}
+
+// B30: an agent built from a different protocol version must be refused at Hello, before any
+// Launch/Attach frame is sent, and an auto-started agent must be stopped again.
+void TestAdapter_ProtocolVersionMismatchRefusedB30() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    client.helloProtoVer = wdbg::kProtocolVersion - 1;
+
+    CHECK(f.Request("initialize")["success"].AsBool());
+    wdbg::Json args = wdbg::Json::MakeObject();
+    args["program"] = "C:\\app\\test_host.exe";
+    args["autoStartAgent"] = true;
+    auto rLaunch = f.Request("launch", args);
+    CHECK(!rLaunch["success"].AsBool());
+    const wdbg::Json* msg = rLaunch.Find("message");
+    CHECK(msg && msg->AsString().find("protocol v" + std::to_string(wdbg::kProtocolVersion - 1)) != std::string::npos);
+    CHECK(client.launchCalls.empty());
+    CHECK(!client.IsConnected());
+    CHECK(!client.localAgentStarted);
+
+    // A matching agent on retry is accepted.
+    client.helloProtoVer = wdbg::kProtocolVersion;
+    CHECK(f.Request("launch", args)["success"].AsBool());
+    CHECK(client.launchCalls.size() == 1);
 }
 
 void TestAdapter_StackScopesRegistersMemCacheAndDetach() {
@@ -1174,6 +1381,73 @@ void TestAdapter_SymbolLessNextStopsAfterOneStepB27() {
     CHECK(client.singleStepCalls.size() == 1); // exactly 1 step, zero spinning!
 }
 
+// B33: `--step-timeout` bounds how long F10 keeps re-issuing StepRange while the thread is still on the
+// start line; when it runs out the adapter stops mid-line with a console explanation instead of spinning.
+void TestAdapter_LineStepTimeoutStopsMidLineB33() {
+    wdbg::DapServerOptions opts{};
+    opts.stepTimeoutSec = 1;
+    AdapterFixture f(opts);
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const uint32_t pid = 100, tid = 4242;
+    const uint64_t lineStart = 0x180001000ULL, lineEnd = lineStart + 0x40;
+    wdbg::SourceLocation loc{};
+    loc.valid = true;
+    loc.sourceFile = "C:\\src\\spin.cpp";
+    loc.functionName = "Spin";
+    loc.line = 12;
+    loc.funcStartVA = lineStart - 0x20;
+    loc.funcLength = 0x100;
+    for (uint64_t va = lineStart; va < lineEnd; va += 4) {
+        loc.address = va;
+        sym.SetAddressLocation(pid, va, loc);
+        sym.SetLineRange(pid, va, {lineStart, lineEnd, loc.sourceFile, loc.line});
+    }
+
+    wdbg::X64Regs r{};
+    r.rip = lineStart;
+    r.rsp = 0x5000008000ULL;
+    wdbg::StoppedInfo bp{};
+    bp.reason = wdbg::StopReason::Breakpoint;
+    bp.pid = pid; bp.threadId = tid; bp.address = r.rip; bp.hasRegs = 1; bp.regs = r;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(bp));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    wdbg::Json nextArgs = wdbg::Json::MakeObject();
+    nextArgs["threadId"] = tid;
+    CHECK(f.Request("next", nextArgs)["success"].AsBool());
+    auto t0 = std::chrono::steady_clock::now();
+
+    // The agent keeps returning (per-request budget used up) while the thread is still on line 12.
+    wdbg::Json stopEvt;
+    bool stopped = false;
+    for (size_t n = 1; n < 200 && !stopped; ++n) {
+        CHECK(client.WaitForStepRangeCount(n));
+        wdbg::StoppedInfo s{};
+        s.reason = wdbg::StopReason::SingleStep;
+        s.pid = pid; s.threadId = tid; s.address = lineStart + 4 * (n % 8);
+        s.hasRegs = 1; s.regs = r; s.regs.rip = s.address;
+        client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s));
+        stopped = f.server.GetTransport().WaitForEvent("stopped", stopEvt, 1, 50);
+    }
+    double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(stopped);
+    CHECK(stopEvt["body"]["reason"].AsString() == "step");
+    CHECK(secs >= 0.95 && secs < 5.0);  // ran ~ the 1 s budget, not the 10 s default and not 256 re-issues
+
+    bool explained = false;
+    for (size_t k = 0; k < 64 && !explained; ++k) {
+        wdbg::Json out;
+        if (!f.server.GetTransport().WaitForEvent("output", out, k, 10)) break;
+        explained = out["body"]["output"].AsString().find("still executing") != std::string::npos;
+    }
+    CHECK(explained);
+}
+
 } // namespace
 
 int main() {
@@ -1191,8 +1465,14 @@ int main() {
         {"Agent: Fast-launcher child-spawn 150ms grace poll (B23)", TestAgent_FastLauncherChildGracePollB23},
         {"Agent: Benign first-chance suppression, DLL unload purge & AV break", TestAgent_BenignExceptionSuppressionAndDllUnloadPurge},
         {"Agent: Queued sibling 0xCC during StepRange clears Trap Flag (B26)", TestAgent_QueuedSiblingBpDuringStepClearsTrapFlagB26},
+        {"Arch: x64 REP string-op length decoder (B33)", TestArch_RepeatedStringOpLengthB33},
+        {"Agent: StepRange runs REP string op behind a temp BP (B33)", TestAgent_RepStringOpRunsBehindTempBpB33},
+        {"Agent: EXE image mapped via LOAD_DLL is never a target (B28)", TestAgent_ExeImageMappedAsDllIsNeverTargetB28},
         {"Adapter: DAP handshake, Win32 arg quoting (B17) & multi-site BP reload (B8)", TestAdapter_HandshakeArgQuotingAndMultiSiteBpLifecycle},
         {"Adapter: stopOnEntry emits reason='step' & internal BP remove (B12)", TestAdapter_StopOnEntryEmitsStepAndInternalRemoveB12},
+        {"Adapter: entry BP re-armed for child after its module unloads (B28)", TestAdapter_EntryBpRearmedAfterItsModuleUnloadsB28},
+        {"Adapter: mismatched agent protocol version refused at Hello (B30)", TestAdapter_ProtocolVersionMismatchRefusedB30},
+        {"Adapter: --step-timeout stops a still-running line step mid-line (B33)", TestAdapter_LineStepTimeoutStopsMidLineB33},
         {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
         {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
         {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},

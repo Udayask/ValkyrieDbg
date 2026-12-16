@@ -67,6 +67,7 @@ struct PdbLoadReport {
     uint32_t expectedAge = 0;
     uint32_t actualAge = 0;
     size_t pdataCount = 0;
+    uint32_t rejectedPdbs = 0;  // B31: candidates skipped because their GUID/Age did not match the module
 };
 
 } // namespace wdbg

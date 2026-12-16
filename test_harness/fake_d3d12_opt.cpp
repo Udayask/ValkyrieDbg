@@ -51,11 +51,39 @@ __declspec(noinline) uint64_t OptMidFrame(uint64_t a, uint64_t b, uint32_t c, ui
     return r2;
 }
 
+// B32: the caller keeps doubles in non-volatile XMM6+ across a call into a callee that ALSO keeps doubles
+// live across a call, so the callee's prolog saves XMM6+ (UWOP_SAVE_XMM128). Stopped in the callee, the
+// caller frame's locals must show the caller's values (restored by the unwinder), not the callee's.
+static volatile double g_optSinkD = 0.0;
+using PfnOpaque = uint64_t (*)(uint64_t, uint64_t);
+static PfnOpaque volatile g_opaqueCall = &OptTailTarget;  // opaque to the optimizer: clobbers all volatiles
+
+__declspec(noinline) double OptXmmCallee(double x, double y) {
+    double a = x * 1.5;
+    double b = y * 2.5;
+    double c = x + y;
+    double d = x - y;
+    g_optSink = g_opaqueCall(static_cast<uint64_t>(a), static_cast<uint64_t>(b));
+    double r = a * b + c * d; // OPT_XMM_CALLEE_BP
+    g_optSinkD = r;
+    return r + a + b + c + d;
+}
+
+__declspec(noinline) double OptXmmCaller(double seedD) {
+    double keepX = seedD * 4.25;                  // seed 7 -> 29.75
+    double keepY = seedD + 0.75;                  // seed 7 -> 7.75
+    double r = OptXmmCallee(seedD, seedD + 1.0);  // OPT_XMM_CALLER_CALL
+    g_optSinkD = keepX;
+    g_optSinkD = keepY;
+    return r * keepX - keepY;
+}
+
 extern "C" __declspec(dllexport) uint64_t __cdecl FakeD3D12OptRun(uint32_t seed) {
     double fRes = OptComputeFloat(3.5, 1.25f, seed, 1u); // OPT_ENTRY_BP
     uint64_t mRes = OptMidFrame(seed + 10u, seed + 20u, seed + 30u, static_cast<uint16_t>(seed + 40u));
     uint64_t tRes = OptTailCaller(mRes, static_cast<uint64_t>(fRes));
-    return mRes + tRes; // OPT_EXIT_BP
+    uint64_t xRes = static_cast<uint64_t>(OptXmmCaller(static_cast<double>(seed)));
+    return mRes + tRes + xRes; // OPT_EXIT_BP
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID /*lpReserved*/) {

@@ -12,7 +12,6 @@ while simultaneously stress-testing persistent agent session reuse across thousa
 
 import json
 import os
-import shlex
 import queue
 import socket
 import subprocess
@@ -22,6 +21,7 @@ import time
 
 from e2e_test import DapClient, find_line
 import tests_extended as ext
+import wine_target
 
 _POOL_LOCK = threading.Lock()
 _WIN_POOL = queue.Queue()
@@ -58,11 +58,7 @@ class _PooledAgent:
     def start(self):
         self.stop()
         if self.wine:
-            self.proc = subprocess.Popen(
-                ["wsl", "--", "bash", "-lc",
-                 f"cd {shlex.quote(ext.WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {self.port}"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            self.proc = wine_target.start_agent(self.port)  # WSL or Android, per VALK_WINE_TARGET
             timeout = 8.0
         else:
             self.proc = subprocess.Popen(
@@ -102,13 +98,7 @@ class _PooledAgent:
                     self.proc.kill()
                 except Exception:
                     pass
-            self.proc = None
-        if self.wine:
-            try:
-                subprocess.run(["wsl", "--", "pkill", "-f", f"dbg_agent.exe --port {self.port}"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-            except Exception:
-                pass
+            self.proc = None  # wine_target handles also kill the Linux/Android-side process on terminate()
 
 
 def init_pools(alloc_port, win_workers=8, wine_workers=3, need_wine=False):
@@ -135,7 +125,7 @@ def init_pools(alloc_port, win_workers=8, wine_workers=3, need_wine=False):
                     _ALL_AGENTS.append(ag)
                     _WINE_POOL.put(ag)
             except Exception as e:  # noqa: BLE001
-                _WINE_POOL_ERROR = f"Wine agent pool unavailable (is wine installed in WSL?): {e}"
+                _WINE_POOL_ERROR = f"Wine agent pool unavailable ({wine_target.describe()}): {e}"
         if need_wine and _WINE_POOL_ERROR:
             raise RuntimeError(_WINE_POOL_ERROR)
 

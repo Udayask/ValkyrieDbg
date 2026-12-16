@@ -64,10 +64,11 @@ inline std::string QuoteWin32Arg(const std::string& arg) {
 } // namespace dap_detail
 
 template <AdapterTraits Traits>
-DapServerT<Traits>::DapServerT(const std::string& logPath) : DapServerT(DapServerOptions{logPath, "", false}) {}
+DapServerT<Traits>::DapServerT(const std::string& logPath) : DapServerT(DapServerOptions{logPath, "", false, kDefaultStepTimeoutSec}) {}
 
 template <AdapterTraits Traits>
-DapServerT<Traits>::DapServerT(const DapServerOptions& opts) {
+DapServerT<Traits>::DapServerT(const DapServerOptions& opts)
+    : m_stepTimeBudget(std::chrono::milliseconds(static_cast<int64_t>(opts.stepTimeoutSec) * 1000)) {
     if (!opts.logPath.empty()) {
         m_diag.OpenFile(opts.logPath, opts.verboseLog);
     } else if (!opts.logDir.empty()) {
@@ -270,6 +271,7 @@ int DapServerT<Traits>::Run() {
         hdr["diaOk"] = diaOk;
         if (!diaOk) hdr["diaErr"] = diaErr;
         hdr["verbose"] = m_diag.IsVerbose();
+        hdr["stepTimeoutSec"] = static_cast<int64_t>(m_stepTimeBudget.count() / 1000);
         hdr["logPath"] = m_diag.LogPath();
         m_diag.Write("session", diaOk ? "info" : "err", "session_start", hdr);
     }
@@ -482,6 +484,26 @@ void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cm
     if (!m_client->Hello(protoVer, arch, existingPid, alreadyPaused)) {
         m_diag.Error("session", "agent_hello_failed");
         SendResponse(seq, cmd, false, Json::MakeObject(), "Agent Hello handshake failed");
+        return;
+    }
+
+    // B30: refuse a mismatched agent. Every later frame layout depends on kProtocolVersion, so a
+    // v2 agent talking to a v3 adapter would silently misparse registers/events instead of failing.
+    if (protoVer != kProtocolVersion) {
+        std::string msg = "dbg_agent speaks protocol v" + std::to_string(protoVer) + " but dbg_adapter expects v" +
+                          std::to_string(kProtocolVersion) +
+                          "; deploy dbg_agent.exe and dbg_adapter.exe from the same build";
+        Json d = Json::MakeObject();
+        d["agentProtoVer"] = protoVer;
+        d["adapterProtoVer"] = kProtocolVersion;
+        d["host"] = host;
+        d["port"] = port;
+        m_diag.Error("session", "protocol_version_mismatch", d);
+        m_client->Disconnect();
+        if (autoStart) {
+            m_client->StopLocalAgent();
+        }
+        SendResponse(seq, cmd, false, Json::MakeObject(), msg);
         return;
     }
 
@@ -1062,6 +1084,7 @@ void DapServerT<Traits>::HandleNext(int64_t seq, const Json& args) {
         m_stepStartFuncVA = loc.funcStartVA;
         m_tempStepBpAddr = 0;
         m_stepCount = 0;
+        m_stepStartTime = std::chrono::steady_clock::now();
     }
 
     ClearStoppedCaches();
@@ -1096,6 +1119,7 @@ void DapServerT<Traits>::HandleStepIn(int64_t seq, const Json& args) {
         m_stepStartFuncVA = loc.funcStartVA;
         m_tempStepBpAddr = 0;
         m_stepCount = 0;
+        m_stepStartTime = std::chrono::steady_clock::now();
     }
 
     ClearStoppedCaches();
@@ -1139,6 +1163,7 @@ void DapServerT<Traits>::HandleStepOut(int64_t seq, const Json& args) {
         m_stepStartSp = Arch::GetSp(regs);
         m_tempStepBpAddr = retAddr;
         m_stepCount = 0;
+        m_stepStartTime = std::chrono::steady_clock::now();
     }
 
     ClearStoppedCaches();
@@ -1327,6 +1352,7 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
                 d["pdataCount"] = static_cast<int64_t>(rep.pdataCount);
                 if (!rep.resolvedPdbPath.empty()) d["pdbPath"] = rep.resolvedPdbPath;
                 if (rep.diaHresult != 0) d["diaHresult"] = dap_detail::Hex32(rep.diaHresult);
+                if (rep.rejectedPdbs != 0) d["pdbRejected"] = rep.rejectedPdbs;
                 if (rep.guidChecked) {
                     d["guidMatched"] = rep.guidMatched;
                     d["ageMatched"] = rep.ageMatched;
@@ -1354,8 +1380,10 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
             }
             if (mod.isTarget) {
                 std::string suffix = pdbLoaded ? " (PDB loaded)" : " (PDB NOT FOUND)";
-                if (pdbLoaded && rep.guidChecked && (!rep.guidMatched || !rep.ageMatched)) {
-                    suffix = " (WARNING: PDB GUID/Age mismatch — rebuild or check symbolPaths!)";
+                if (!pdbLoaded && rep.guidChecked && (!rep.guidMatched || !rep.ageMatched)) {
+                    // B31: the mismatching PDB is NOT used (it would give wrong lines/locals)
+                    suffix = " (PDB REJECTED: GUID/Age mismatch with " + rep.resolvedPdbPath +
+                             "; running without symbols. Rebuild, or point symbolPaths at the matching PDB)";
                 }
                 Json outBody = Json::MakeObject();
                 outBody["category"] = "console";
@@ -1377,6 +1405,13 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
 
             // Reset breakpoints bound inside the unloaded DLL so reloading re-binds them cleanly!
             std::lock_guard<std::mutex> lk(m_stateMtx);
+            // The agent purged the one-shot stopOnEntry BP with the module; forget it too so the next
+            // target image (e.g. the real child after a transient mapping in the launcher) gets armed.
+            if (m_entryBpAddr != 0 && m_entryBpPid == pid &&
+                (imgSize == 0 || (m_entryBpAddr >= base && m_entryBpAddr < base + imgSize))) {
+                m_entryBpAddr = 0;
+                m_entryBpPid = 0;
+            }
             for (auto& [k, list] : m_sourceBps) {
                 for (auto& bp : list) {
                     bp.boundSites.erase(
@@ -1598,9 +1633,11 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
     uint64_t startFuncVA = 0;
     uint64_t tempBp = 0;
     int stepCount = 0;
+    std::chrono::steady_clock::time_point stepStartTime{};
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         curStep = m_stepMode;
+        stepStartTime = m_stepStartTime;
         stepPid = m_stepPid;
         stepTid = m_stepThreadId;
         startFile = m_stepStartFile;
@@ -1638,6 +1675,18 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
             m_tempStepBpAddr = 0;
         }
 
+        // B33: a line may legitimately need far more than 256 agent round trips (long one-line loops).
+        // Keep re-issuing while the thread is still on the start line, bounded by wall-clock time so a
+        // line that never finishes (e.g. `while (!flag) {}`) still hands control back to the user.
+        bool budgetExhausted = false;
+        auto withinLineBudget = [&] {
+            bool ok = stepCount < kMaxLineStepReissues &&
+                      (m_stepTimeBudget.count() == 0 ||
+                       std::chrono::steady_clock::now() - stepStartTime < m_stepTimeBudget);
+            if (!ok) budgetExhausted = true;
+            return ok;
+        };
+
         if (gotRegs) {
             SourceLocation loc = m_symbols.ResolveAddress(stepPid, Arch::GetIp(regs));
 
@@ -1670,7 +1719,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
 
                     bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
                     bool leftFunc = (Arch::GetSp(regs) > startRsp);
-                    if (!lineChanged && !leftFunc && stepCount < 256) {
+                    if (!lineChanged && !leftFunc && withinLineBudget()) {
                         ClearStoppedCaches();
                         StartLineStep(stepPid, stepTid, Arch::GetIp(regs), /*stepOver=*/true);
                         return;
@@ -1681,7 +1730,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
             } else if (curStep == StepMode::StepIn) {
                 bool hasStartLine = !startFile.empty() && startLine != 0;
                 bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
-                if (hasStartLine && !lineChanged && stepCount < 256) {
+                if (hasStartLine && !lineChanged && withinLineBudget()) {
                     ClearStoppedCaches();
                     StartLineStep(stepPid, stepTid, Arch::GetIp(regs), /*stepOver=*/false);
                     return;
@@ -1694,6 +1743,24 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
             m_stepMode = StepMode::None;
         }
 
+        if (budgetExhausted) {
+            double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - stepStartTime).count();
+            Json d = Json::MakeObject();
+            d["pid"] = stepPid;
+            d["tid"] = stop.threadId;
+            d["line"] = startLine;
+            d["reissues"] = stepCount;
+            d["elapsed_s"] = std::round(secs * 10.0) / 10.0;
+            m_diag.Warn("step", "line_step_budget_exhausted", d);
+            Json outBody = Json::MakeObject();
+            outBody["category"] = "console";
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "[wine-dbg] Step stopped inside line %u: still executing after %.1f s. Step again to continue.\n",
+                          startLine, secs);
+            outBody["output"] = std::string(buf);
+            SendEvent("output", outBody);
+        }
         Json body = Json::MakeObject();
         body["reason"] = "step";
         body["threadId"] = stop.threadId;

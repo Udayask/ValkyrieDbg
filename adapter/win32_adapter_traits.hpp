@@ -58,7 +58,7 @@ public:
             nullptr,
             nullptr,
             FALSE,
-            CREATE_NO_WINDOW,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
             nullptr,
             nullptr,
             &si,
@@ -69,6 +69,24 @@ public:
             return false;
         }
 
+        // B29: tie the auto-started agent's lifetime to this adapter. If the adapter is killed
+        // (VS crash, test harness terminate()), the kernel closes the job handle and kills the agent,
+        // instead of leaving an orphaned dbg_agent.exe holding its port and its EXE locked.
+        // SILENT_BREAKAWAY_OK keeps the debuggees the agent launches OUT of the job, so a detached
+        // target keeps running after the adapter exits. Best effort: on failure we just run unjobbed.
+        m_localAgentJob = ::CreateJobObjectA(nullptr, nullptr);
+        if (m_localAgentJob) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
+            lim.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+            if (!::SetInformationJobObject(m_localAgentJob, JobObjectExtendedLimitInformation, &lim, sizeof(lim)) ||
+                !::AssignProcessToJobObject(m_localAgentJob, pi.hProcess)) {
+                ::CloseHandle(m_localAgentJob);
+                m_localAgentJob = nullptr;
+            }
+        }
+
+        ::ResumeThread(pi.hThread);
         ::CloseHandle(pi.hThread);
         m_localAgentProcess = pi.hProcess;
         return true;
@@ -79,6 +97,10 @@ public:
             ::TerminateProcess(m_localAgentProcess, 0);
             ::CloseHandle(m_localAgentProcess);
             m_localAgentProcess = nullptr;
+        }
+        if (m_localAgentJob) {
+            ::CloseHandle(m_localAgentJob);
+            m_localAgentJob = nullptr;
         }
     }
 
@@ -128,6 +150,7 @@ public:
 private:
     TcpClient m_tcp;
     HANDLE m_localAgentProcess = nullptr;
+    HANDLE m_localAgentJob = nullptr;  // B29: KILL_ON_JOB_CLOSE job owning the auto-started agent
 };
 
 // -----------------------------------------------------------------------------

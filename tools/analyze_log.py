@@ -170,7 +170,7 @@ def print_report(summary: Dict[str, Any], records: List[Dict[str, Any]], tail_n:
     for p in summary["pdbs"]:
         status = "OK" if p.get("pdbLoaded") else "MISSING PDB"
         if p.get("msg") == "pdb_guid_mismatch":
-            status = "GUID/AGE MISMATCH!"
+            status = "PDB REJECTED (GUID/AGE)" if not p.get("pdbLoaded") else "GUID/AGE MISMATCH!"
         print(f"  [{status:18s}] pid={p.get('pid')} {p.get('dll')} @ {p.get('base')}  pdata={p.get('pdataCount', 0)}")
         if p.get("pdbPath"):
             print(f"      pdb: {p['pdbPath']}")

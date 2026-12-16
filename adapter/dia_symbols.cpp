@@ -195,15 +195,23 @@ bool SymbolManager::CreateDiaDataSource(IDiaDataSource** outSource) {
     return SUCCEEDED(hr) && *outSource != nullptr;
 }
 
-std::string SymbolManager::FindPdbFile(const ModuleInfo& mod, std::vector<std::string>* outSearched) const {
+std::vector<std::string> SymbolManager::FindPdbCandidates(const ModuleInfo& mod, std::vector<std::string>* outSearched) const {
     namespace fs = std::filesystem;
+    std::vector<std::string> found;
+    auto consider = [&](const std::string& path) {
+        if (outSearched) outSearched->push_back(path);
+        std::error_code ec;
+        if (!fs::exists(path, ec)) return;
+        std::string key = NormalizePathLower(path);
+        for (const auto& f : found) {
+            if (NormalizePathLower(f) == key) return;
+        }
+        found.push_back(path);
+    };
 
     // 1. Direct path embedded in PE CodeView record (works seamlessly on local Windows / matching paths)
     if (!mod.pdbPath.empty()) {
-        if (outSearched) outSearched->push_back(mod.pdbPath);
-        if (fs::exists(mod.pdbPath)) {
-            return mod.pdbPath;
-        }
+        consider(mod.pdbPath);
     }
 
     // Extract PDB filename from CodeView path or derive from DLL name
@@ -213,18 +221,14 @@ std::string SymbolManager::FindPdbFile(const ModuleInfo& mod, std::vector<std::s
     } else if (!mod.dllName.empty()) {
         pdbFileName = fs::path(mod.dllName).replace_extension(".pdb").filename().string();
     }
-    if (pdbFileName.empty()) return {};
+    if (pdbFileName.empty()) return found;
 
-    // 2. Search configured symbol directories (essential for Wine Linux / Android ARM64EC where remote path differs)
+    // 2. Search configured symbol directories (essential for Wine Linux / Android ARM64EC where remote path differs).
+    //    All existing candidates are returned: a stale copy earlier in the list must not hide a matching one later.
     for (const auto& dir : m_symbolPaths) {
-        fs::path candidate = fs::path(dir) / pdbFileName;
-        if (outSearched) outSearched->push_back(candidate.string());
-        if (fs::exists(candidate)) {
-            return candidate.string();
-        }
+        consider((fs::path(dir) / pdbFileName).string());
     }
-
-    return {};
+    return found;
 }
 
 void SymbolManager::LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem) {
@@ -273,69 +277,85 @@ bool SymbolManager::OnModuleLoad(const ModuleInfo& modInfo, const ReadMemFn& rea
     // Only load PDBs for target DLLs (or if explicitly found in symbolPaths) to keep startup instant
     bool loadedPdb = false;
     if (modInfo.isTarget) {
-        std::string pdbFile = FindPdbFile(modInfo, &report.searchedPaths);
-        report.resolvedPdbPath = pdbFile;
-        if (!pdbFile.empty()) {
-            IDiaDataSource* src = nullptr;
-            if (CreateDiaDataSource(&src)) {
-                std::wstring wPdb = Utf8ToWide(pdbFile);
-                HRESULT hr = src->loadDataFromPdb(wPdb.c_str());
-                report.diaHresult = static_cast<uint32_t>(hr);
-                if (SUCCEEDED(hr)) {
-                    IDiaSession* sess = nullptr;
-                    HRESULT hrSess = src->openSession(&sess);
-                    report.diaHresult = static_cast<uint32_t>(hrSess);
-                    if (SUCCEEDED(hrSess) && sess) {
-                        sess->put_loadAddress(modInfo.baseAddress);
-                        IDiaSymbol* global = nullptr;
-                        if (SUCCEEDED(sess->get_globalScope(&global)) && global) {
-                            mod->diaSource = src;
-                            mod->diaSession = sess;
-                            mod->globalScope = global;
-                            loadedPdb = true;
-                            report.loaded = true;
+        bool hasPeGuid = false;
+        for (uint8_t gb : modInfo.pdbGuid) {
+            if (gb != 0) { hasPeGuid = true; break; }
+        }
+        GUID expectedG{};
+        std::memcpy(&expectedG, modInfo.pdbGuid, sizeof(GUID));
+        auto fmtGuid = [](const GUID& g) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf),
+                          "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                          static_cast<unsigned long>(g.Data1), g.Data2, g.Data3,
+                          g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
+                          g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+            return std::string(buf);
+        };
 
-                            // Verify CodeView RSDS GUID & Age against the loaded PDB
-                            bool hasPeGuid = false;
-                            for (uint8_t b : modInfo.pdbGuid) {
-                                if (b != 0) { hasPeGuid = true; break; }
-                            }
-                            if (hasPeGuid) {
-                                GUID actualG{};
-                                DWORD actualAge = 0;
-                                if (SUCCEEDED(global->get_guid(&actualG))) {
-                                    global->get_age(&actualAge);
-                                    GUID expectedG{};
-                                    std::memcpy(&expectedG, modInfo.pdbGuid, sizeof(GUID));
-                                    auto fmtGuid = [](const GUID& g) {
-                                        char buf[64];
-                                        std::snprintf(buf, sizeof(buf),
-                                                      "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                                                      static_cast<unsigned long>(g.Data1), g.Data2, g.Data3,
-                                                      g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
-                                                      g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
-                                        return std::string(buf);
-                                    };
-                                    report.guidChecked = true;
-                                    report.expectedGuid = fmtGuid(expectedG);
-                                    report.actualGuid = fmtGuid(actualG);
-                                    report.expectedAge = modInfo.pdbAge;
-                                    report.actualAge = actualAge;
-                                    report.guidMatched = (std::memcmp(&expectedG, &actualG, sizeof(GUID)) == 0);
-                                    report.ageMatched = (actualAge == modInfo.pdbAge);
-                                }
-                            }
-                        } else {
-                            sess->Release();
-                            src->Release();
-                        }
-                    } else {
-                        src->Release();
-                    }
-                } else {
-                    src->Release();
+        // B31: a PDB whose GUID/Age does not match the module's CodeView record describes a different
+        // build, so its line table and variable locations would be silently wrong. Never use it: try the
+        // next candidate, and if none match, run symbol-less (the mismatch is still reported).
+        for (const std::string& pdbFile : FindPdbCandidates(modInfo, &report.searchedPaths)) {
+            IDiaDataSource* src = nullptr;
+            if (!CreateDiaDataSource(&src)) break;
+            std::wstring wPdb = Utf8ToWide(pdbFile);
+            HRESULT hr = src->loadDataFromPdb(wPdb.c_str());
+            report.diaHresult = static_cast<uint32_t>(hr);
+            IDiaSession* sess = nullptr;
+            IDiaSymbol* global = nullptr;
+            if (SUCCEEDED(hr)) {
+                HRESULT hrSess = src->openSession(&sess);
+                report.diaHresult = static_cast<uint32_t>(hrSess);
+                if (SUCCEEDED(hrSess) && sess) {
+                    sess->put_loadAddress(modInfo.baseAddress);
+                    sess->get_globalScope(&global);
                 }
             }
+            if (!global) {
+                if (sess) sess->Release();
+                src->Release();
+                continue;
+            }
+
+            bool matched = true;
+            if (hasPeGuid) {
+                GUID actualG{};
+                DWORD actualAge = 0;
+                if (SUCCEEDED(global->get_guid(&actualG))) {
+                    global->get_age(&actualAge);
+                    bool guidOk = (std::memcmp(&expectedG, &actualG, sizeof(GUID)) == 0);
+                    bool ageOk = (actualAge == modInfo.pdbAge);
+                    matched = guidOk && ageOk;
+                    // Report the accepted PDB, or (if none is accepted) the first mismatching one.
+                    if (matched || !report.guidChecked) {
+                        report.guidChecked = true;
+                        report.expectedGuid = fmtGuid(expectedG);
+                        report.actualGuid = fmtGuid(actualG);
+                        report.expectedAge = modInfo.pdbAge;
+                        report.actualAge = actualAge;
+                        report.guidMatched = guidOk;
+                        report.ageMatched = ageOk;
+                        report.resolvedPdbPath = pdbFile;
+                    }
+                }
+            }
+            if (!matched) {
+                ++report.rejectedPdbs;
+                global->Release();
+                sess->Release();
+                src->Release();
+                continue;
+            }
+
+            mod->diaSource = src;
+            mod->diaSession = sess;
+            mod->globalScope = global;
+            loadedPdb = true;
+            report.loaded = true;
+            report.resolvedPdbPath = pdbFile;
+            report.diaHresult = 0;
+            break;
         }
         LoadModulePdata(*mod, readMem);
         report.pdataCount = mod->pdata.size();
@@ -680,7 +700,46 @@ bool SymbolManager::GetLineRangeForAddress(uint32_t pid, uint64_t va, uint64_t& 
     outStartVA = startVA;
     outEndVA = startVA + (len > 0 ? len : 1);
     outLine = lineNum;
-    return !outFile.empty() && outLine > 0;
+    if (outFile.empty() || outLine == 0) return false;
+
+    // B33: /Od often splits one source line into several adjacent line records (e.g. a one-line `for`
+    // loop: init / condition / body / increment). Merge contiguous records of the same file+line into one
+    // StepRange so the agent steps the whole line itself instead of returning to the adapter at every
+    // record boundary (once per loop iteration).
+    auto sameLineRecordAt = [&](uint64_t probeVA, uint64_t& recStart, uint64_t& recEnd) {
+        ComPtr<IDiaEnumLineNumbers> e;
+        if (FAILED(mod->diaSession->findLinesByVA(probeVA, 1, e.Put())) || !e) return false;
+        ComPtr<IDiaLineNumber> l;
+        ULONG got = 0;
+        if (FAILED(e->Next(1, l.Put(), &got)) || got != 1) return false;
+        ULONGLONG s = 0;
+        DWORD n = 0, num = 0;
+        l->get_virtualAddress(&s);
+        l->get_length(&n);
+        l->get_lineNumber(&num);
+        if (num != lineNum || n == 0) return false;
+        ComPtr<IDiaSourceFile> sf;
+        std::string f;
+        if (SUCCEEDED(l->get_sourceFile(sf.Put())) && sf) {
+            BSTR b = nullptr;
+            if (SUCCEEDED(sf->get_fileName(&b)) && b) f = BstrToUtf8(b);
+        }
+        if (f != outFile) return false;
+        recStart = s;
+        recEnd = s + n;
+        return true;
+    };
+    for (int guard = 0; guard < 64; ++guard) {  // forward
+        uint64_t s = 0, e = 0;
+        if (!sameLineRecordAt(outEndVA, s, e) || s != outEndVA || e <= outEndVA) break;
+        outEndVA = e;
+    }
+    for (int guard = 0; guard < 64 && outStartVA > 0; ++guard) {  // backward
+        uint64_t s = 0, e = 0;
+        if (!sameLineRecordAt(outStartVA - 1, s, e) || e != outStartVA || s >= outStartVA) break;
+        outStartVA = s;
+    }
+    return true;
 }
 
 bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem) {
@@ -847,6 +906,31 @@ bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemF
                             if (uint64_t* rp = GetX64RegByUnwindIndex(ioRegs, info)) {
                                 *rp = val;
                             }
+                        }
+                    }
+                    break;
+                }
+                // B32: restore the caller's non-volatile XMM6..XMM15. Without this, a caller frame shows
+                // the callee's XMM values, so enregistered float/double locals up the stack read wrong.
+                // (Only the low 64 bits travel in X64Regs, which covers scalar float/double.)
+                case 8: { // UWOP_SAVE_XMM128: XMM<info> at [base + next_slot * 16]
+                    if (i + 1 < countOfCodes && info < 16) {
+                        uint16_t off = 0;
+                        std::memcpy(&off, uBuf.data() + 4 + (i + 1) * 2, 2);
+                        uint64_t val = 0;
+                        if (ReadU64(readMem, saveBaseRsp + static_cast<uint64_t>(off) * 16, val)) {
+                            ioRegs.xmmLow[info] = val;
+                        }
+                    }
+                    break;
+                }
+                case 9: { // UWOP_SAVE_XMM128_FAR: XMM<info> at [base + 32-bit unscaled offset]
+                    if (i + 2 < countOfCodes && info < 16) {
+                        uint32_t off = 0;
+                        std::memcpy(&off, uBuf.data() + 4 + (i + 1) * 2, 4);
+                        uint64_t val = 0;
+                        if (ReadU64(readMem, saveBaseRsp + off, val)) {
+                            ioRegs.xmmLow[info] = val;
                         }
                     }
                     break;

@@ -66,6 +66,7 @@ bool InspectRemotePeModule(HANDLE hProcess, uint64_t baseAddress, HANDLE hFileFa
         return false;
     }
     outInfo.timeDateStamp = fileHdr.TimeDateStamp;
+    outInfo.isExeImage = (fileHdr.Characteristics & IMAGE_FILE_DLL) == 0;
 
     uint64_t optAddr = ntAddr + sizeof(uint32_t) + sizeof(IMAGE_FILE_HEADER);
     uint16_t optMagic = 0;

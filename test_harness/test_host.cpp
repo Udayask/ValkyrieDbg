@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
     bool loadNoExpDll = false;
     int waitMs = 0;
     std::string echoArg;
+    std::string pidFile;  // optional: write our Win32 PID here (used when stdout is unreachable, e.g. Winlator)
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--infinite") == 0) {
@@ -93,6 +94,8 @@ int main(int argc, char** argv) {
             loadNoExpDll = true;
         } else if (std::strcmp(argv[i], "--wait-ms") == 0 && i + 1 < argc) {
             waitMs = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--pid-file") == 0 && i + 1 < argc) {
+            pidFile = argv[++i];
         } else if (std::strcmp(argv[i], "--echo-arg") == 0 && i + 1 < argc) {
             echoArg = argv[++i];
         } else if (std::strcmp(argv[i], "--edge") == 0 && i + 1 < argc) {
@@ -130,6 +133,12 @@ int main(int argc, char** argv) {
     std::printf("[host] starting (pid=%lu, loops=%d, workers=%d)\n",
                 static_cast<unsigned long>(GetCurrentProcessId()), loops, workerCount);
     std::fflush(stdout);
+    if (!pidFile.empty()) {
+        if (FILE* pf = std::fopen(pidFile.c_str(), "w")) {
+            std::fprintf(pf, "%lu\n", static_cast<unsigned long>(GetCurrentProcessId()));
+            std::fclose(pf);
+        }
+    }
 
     TriggerBenignThreadNameException("MainRenderThread");
 
