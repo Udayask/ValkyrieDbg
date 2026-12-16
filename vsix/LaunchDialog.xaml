@@ -356,11 +356,10 @@
       <!-- Footer Action Bar -->
       <Border Grid.Row="3" Padding="20,12,20,16" Background="#090D14"
               BorderBrush="#1A2434" BorderThickness="0,1,0,0" CornerRadius="0,0,12,12">
-        <DockPanel>
-          <TextBlock x:Name="FooterHint" DockPanel.Dock="Left" VerticalAlignment="Center"
-                     Foreground="#6D809A" FontSize="11"
-                     Text="Bundled /O2 dbg_adapter.exe + msdia140.dll  •  Ctrl+Shift+Alt+V"/>
-          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
+        <!-- Buttons are docked first so they always keep their width; the hint fills (and wraps in) the rest. -->
+        <DockPanel LastChildFill="True">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right"
+                      VerticalAlignment="Center" Margin="12,0,0,0">
             <Button Content="📦 Export Diagnostics" Style="{StaticResource GhostButton}" Margin="0,0,10,0"
                     ToolTip="Bundle recent JSONL flight-recorder logs and launch config into a .zip for bug reports"
                     Click="ExportDiagnostics_Click"/>
@@ -369,6 +368,9 @@
             <Button Content="🚀  LAUNCH VALKYRIEDBG" Style="{StaticResource PrimaryLaunchButton}"
                     Click="LaunchButton_Click"/>
           </StackPanel>
+          <TextBlock x:Name="FooterHint" VerticalAlignment="Center" TextWrapping="Wrap"
+                     Foreground="#6D809A" FontSize="11"
+                     Text="Bundled /O2 dbg_adapter.exe + msdia140.dll  •  Ctrl+Shift+Alt+V"/>
         </DockPanel>
       </Border>
     </Grid>

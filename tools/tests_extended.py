@@ -2027,6 +2027,35 @@ def tc163_b33_f10_over_very_long_single_lines():
         _cleanup(dap, wp)
 
 
+def tc174_b35_close_invalid_handle_under_debugger(wine=False):
+    """B35: NtClose raises 0xC0000008 only when a debugger is attached. The agent must continue the first chance
+    as handled: before, it went back as not handled, came back second-chance and killed the target."""
+    bp = find_line(FAKE_D3D12_CPP, "EDGE_AFTER_INVALID_CLOSE")
+    if wine:
+        dap, wp = _start(_port(), WINE_DBG_WIN + r"\test_host.exe", ["--edge", "24"], wine=True)
+    else:
+        dap, wp = _start(_port(), TEST_HOST_EXE, ["--edge", "24"])
+    try:
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped", timeout=20.0)
+        assert ev["body"]["reason"] == "breakpoint", f"B35: expected the BP after CloseHandle, got {ev['body']}"
+        tid = ev["body"]["threadId"]
+        f = _frames(dap, tid)
+        assert f[0]["line"] == bp, f[0]
+        locs = _locals(dap, f[0]["id"])
+        if "closedOk" in locs:
+            assert locs["closedOk"]["value"].startswith("0"), f"CloseHandle(bogus) should fail: {locs['closedOk']}"
+        dap.request("continue", {"threadId": tid})
+        dap.wait_event("terminated", timeout=20.0)
+        stops = [e for e in dap.events if e.get("event") == "stopped"]
+        assert not stops, f"B35: unexpected stop after continue: {stops}"
+        outs = [e["body"].get("output", "") for e in dap.events if e.get("event") == "output"]
+        assert any("STATUS_INVALID_HANDLE" in o for o in outs), "B35: no Debug Output line for the invalid-handle close"
+    finally:
+        _cleanup(dap, wp)
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -2139,4 +2168,7 @@ EXTENDED_TESTS = [
     ("171. [Wine 9.0] /O2 tail-call unwind (78)", lambda: tc78_opt_o2_tail_call_unwind_safety(wine=True)),
     ("172. [Wine 9.0] /O2 BP inside inlined template (79)", lambda: tc79_opt_o2_inlined_template_bp(wine=True)),
     ("173. [Wine 9.0] [B34] /O2 caller-frame d8-d15 / XMM6+ locals (162)", lambda: tc162_b32_opt_caller_frame_xmm_nonvolatile_locals(wine=True)),
+    ("174. [B35] CloseHandle(invalid) under the debugger continues (0xC0000008)", tc174_b35_close_invalid_handle_under_debugger),
+    ("175. [Wine 9.0] [B35] CloseHandle(invalid) under the debugger continues (0xC0000008)",
+     lambda: tc174_b35_close_invalid_handle_under_debugger(wine=True)),
 ]

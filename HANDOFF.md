@@ -10,7 +10,7 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.7) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.8) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
 - **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 161/161 core (~20 s), 1,802/1,802 matrix (~2.5 m), 13/13 native C++20 unit tests (~80 ms)**
   - Tiers: `unit` (13 in-memory C++20 tests), `smoke` (31), `core` (161), `wine` (22), `soak` (8), `matrix` (1,802), `full` (1,963).
@@ -92,11 +92,11 @@ vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 
   LaunchDialog.xaml/.cs     # Flashy dark-glass Skunkworks WPF launch dialog
   Resources/                # SkunkworksLogo.png (256), SkunkworksLogo128.png (128), SkunkworksIcon16.png (16)
 test_harness/
-  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, --edge 1..22: bitfields, wchar_t*, typedefs, shadowed blocks, base-class, static, ptr[i], NaN/Inf, UTF-16 surrogates, AVX/UWOP_SET_FPREG, qsort, UD2, DllMain detach)
+  fake_d3d12.hpp/.cpp       # Fake d3d12.dll (COM interfaces, --edge 1..24: bitfields, wchar_t*, typedefs, shadowed blocks, base-class, static, ptr[i], NaN/Inf, UTF-16 surrogates, AVX/UWOP_SET_FPREG, qsort, UD2, DllMain detach)
   fake_d3d12_opt.cpp        # /O2 /Ob2 optimized target (XMM double/float params, 8-bit GPRs, __forceinline templates)
   fake_dxgi.hpp/.cpp        # Secondary DLL + duplicate filename (d3d12_sub/ & dxgi_sub/shared_util.cpp) + shared_inline.hpp
   fake_noexp.cpp            # Zero-export DLL for PE name fallback verification
-  test_host.cpp             # Dynamic LoadLibrary, --opt, --noexp, --reload-dll, --edge 1..22, --echo-arg, --wait-ms, 2-8 worker threads, --crash, --hang, --infinite
+  test_host.cpp             # Dynamic LoadLibrary, --opt, --noexp, --reload-dll, --edge 1..24, --echo-arg, --wait-ms, 2-8 worker threads, --crash, --hang, --infinite
   test_launcher.cpp         # Spawns test_host.exe (--grandchild 3-level tree, --dual concurrent children)
 tools/
   run_all_tests.py          # Tiered parallel test runner (--tier smoke|core|wine|soak|matrix|full --jobs N)
@@ -143,6 +143,10 @@ tools/
 22. **Unwinder restores XMM6..XMM15 (`B32`, `UnwindOneFrame`):** `UWOP_SAVE_XMM128` (op 8, offset x16) and `UWOP_SAVE_XMM128_FAR` (op 9, unscaled 32-bit) restore `xmmLow[n]` from the same frame base as `UWOP_SAVE_NONVOL`, so `/O2` float/double locals in caller frames are correct (case 162).
 23. **Long single lines step to completion (`B33`):** the agent runs `rep` string ops behind an internal BP at the next instruction (`X64Arch::RepeatedStringOpLength`, optional arch hook) instead of trapping per iteration, single-steps up to `kRangeStepBudget` (4096) instructions per `StepRange`, and the adapter merges adjacent same-line records into one range and keeps re-issuing while still on the line under a wall-clock budget (`dbg_adapter.exe --step-timeout <seconds>`, default 10, 0 = unlimited; VSIX `StepTimeoutSeconds`) instead of a fixed 256 count. When the budget runs out it stops with a console message. Windows TF stepping costs ~50 us/instruction, so a loop line of ~200K instructions is the practical limit. `Continue(threadId)` deliberately ignores `threadId` (DAP continue resumes all threads; the BP step-over applies to the event thread).
 24. **Caller-frame locals are looked up at the call site (`B34`, `UnwoundFrame::scopeVA`):** `GetFrameLocals` uses `rip - 1` (x64) or `pc - 4` (native ARM64) for caller frames, the same address the line lookup uses, instead of the return address. MSVC's ARM64 `S_DEFRANGE_REGISTER` ranges end right after the `BL` (e.g. `keepX` in D9 over `[0x59A8, 0x59BC)` with the return address at `0x59BC`), so the caller's callee-saved FP/GPR locals looked dead. Regression: case 173 (ARM64EC `/O2` on the phone).
+25. **Debugger-only exceptions are continued as handled (`B35`, `DebugSessionT`):** with a debugger attached, `NtClose` on an invalid handle raises first-chance `0xC0000008` (`STATUS_INVALID_HANDLE`; also `0xC0000235` for a protected handle). Passing it back NotHandled made it second-chance in ntdll and VS showed an empty "Exception Unhandled". The agent now returns DBG_CONTINUE and reports the first 20 per process as an `agent`/`debugger_only_exception` diag, which the adapter prints as an "Exception thrown at ... continued as handled" console line. Regression: cases 174/175 (`--edge 24`, `CloseHandle(0x00BADC0C)` twice).
+26. **`exitCode` is a signed Int32 (`B36`, `EvtProcessExit`):** VS DebugAdapterHost parses `exited.exitCode` as Int32, so NTSTATUS exit codes such as `0xC0000135` (`STATUS_DLL_NOT_FOUND`) failed with "Could not convert to integer". They are now sent as `int32_t` (e.g. -1073741515); the flight recorder keeps the unsigned value.
+27. **Native step-over return BP vs SP-moving callees (`B37`):** on ARM64EC, `/GS` functions start with `bl __security_push_cookie`, which returns with SP 16 lower. The agent's "return BP hit with SP below the call SP = recursion" test then let the real return run free, so F10 never finished. For native calls the agent also records FP at the call (`rangeCallFp`, callee-saved) and only treats a deeper-SP hit as recursion when FP differs.
+28. **Steps go through MSVC hidden lines (`B38`, `dap_detail::IsHiddenLine`):** compiler-generated code carries the reserved line numbers `0xF00F00` / `0xFEEFEE`. F10/F11 stopped there (`ShimLog.cpp:15732480`); the adapter now treats them as no line change and keeps stepping to the next real line, as VS does.
 
 ---
 

@@ -651,6 +651,20 @@ public:
             return acc + s_bigBuf[12345]; // EDGE_AFTER_LONG_LOOP
         }
 
+        // Mode 24 (B35): CloseHandle on an invalid handle. Under a debugger NtClose raises 0xC0000008
+        // (STATUS_INVALID_HANDLE) first-chance; the debugger must continue it as handled so CloseHandle just
+        // fails, as it does undebugged. Result 100 = both closes failed with ERROR_INVALID_HANDLE.
+        if (mode == 24) {
+            HANDLE bogus = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x00BADC0Cu));
+            SetLastError(0);
+            BOOL closedOk = CloseHandle(bogus); // EDGE_INVALID_CLOSE_LINE
+            DWORD err = GetLastError();
+            BOOL closedAgain = CloseHandle(bogus);
+            uint32_t result = (closedOk ? 1u : 0u) + (closedAgain ? 2u : 0u); // EDGE_AFTER_INVALID_CLOSE
+            result += (err == ERROR_INVALID_HANDLE) ? 100u : 0u;
+            return result;
+        }
+
         return 0;
     }
 

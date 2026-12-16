@@ -41,7 +41,7 @@ msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /p:Platform=
 The Python suite uses `dbg_adapter.exe` / `dbg_agent.exe` / `unit_tests.exe` from `build\bin\Release` and `test_host.exe` / `test_launcher.exe` / fake DLLs from `build\bin\Debug` (and `/O2` targets from `build\bin\RelWithDebInfo`). **Build all three configs before running it.**
 
 ```bat
-build\bin\Release\unit_tests.exe                         :: 25 in-memory C++20 unit tests (~1.3 s), no CLI args
+build\bin\Release\unit_tests.exe                         :: 28 in-memory C++20 unit tests (~1.3 s), no CLI args
 python tools\run_all_tests.py --tier smoke --jobs 8      :: tiers: unit | smoke | core (default) | wine | wine-ec | soak | matrix | full
 python tools\run_all_tests.py "113." --jobs 1            :: single case: positional case-insensitive substring filter on the case name
 python tools\run_all_tests.py "DLL reload" --fail-fast
@@ -49,7 +49,7 @@ python tools\run_all_tests.py --list-counts
 ```
 
 - Unit-test gotcha: `DapServerT` runs on its own thread in `AdapterFixture` and sends a DAP response *before* issuing the agent call (e.g. `HandleNext` → `SendResponse` → `StartLineStep`). After `f.Request(...)`, use the mock's `WaitFor*Count` helpers (`tests/mock_adapter_components.hpp`) before asserting on `singleStepCalls` / `continueCalls` / `setBpCalls`. Don't read those vectors directly.
-- Where cases live: unit tests are in the `cases[]` table in `tests/unit_tests.cpp` `main()`. Python cases 01–70 are in `tools/run_all_tests.py` (`ALL_TESTS`), 71–173 are in `tools/tests_extended.py` (`EXTENDED_TESTS`), and the declarative combinatorial matrix is in `tools/tests_matrix.py`. Smoke/soak membership is the `SMOKE_NUMS` / `SOAK_NUMS` sets in `run_all_tests.py`.
+- Where cases live: unit tests are in the `cases[]` table in `tests/unit_tests.cpp` `main()`. Python cases 01–70 are in `tools/run_all_tests.py` (`ALL_TESTS`), 71–175 are in `tools/tests_extended.py` (`EXTENDED_TESTS`), and the declarative combinatorial matrix is in `tools/tests_matrix.py`. Smoke/soak membership is the `SMOKE_NUMS` / `SOAK_NUMS` sets in `run_all_tests.py`.
 - Wine tiers run `wine` (not `wine64`) via `wsl` in WSL2 Ubuntu. WSL (`/mnt/c/...`) and Wine (`Z:\mnt\c\...`) paths are derived from the checkout location via `to_wsl_path` / `to_wine_z_path` in `tools/e2e_test.py`, so any drive-letter checkout works. The VSIX's dev defaults and local-binary fallback come from the optional `VALKYRIEDBG_ROOT` env var (`LaunchConfig.DevBuildPath`).
 - `dbg_adapter.exe` options: `--log <file>` / `--log-dir <dir>`, `--verbose-log`, `--step-timeout <seconds>` (also `/steptimeout:<n>`; how long one F10/F11 may keep stepping a single source line before stopping mid-line, default 10, 0 = no limit; the VSIX passes `StepTimeoutSeconds`).
 - Flight-recorder triage: `python tools\analyze_log.py <logs dir | session_*.jsonl | ValkyrieDbg_Diagnostics_*.zip> [--tail N] [--json]`.
@@ -86,7 +86,7 @@ The Wine-backed cases (`--tier wine`, and `[wine|` matrix cases) can target the 
 - The agent owns everything that has to be fast or happen inside the target: breakpoint patching and memory masking, agent-side `StepRange` (F10 without per-instruction round trips), first-chance exception filtering, multi-process `DEBUG_PROCESS` following, PE/CodeView inspection (`pe_inspector.cpp`), and the Detach drain.
 - The adapter owns symbols and DAP semantics: DIA PDB loading (`dia_symbols.cpp`), x64 `.pdata`/`.xdata` unwinding, locals and expression eval, source↔address BP binding, the per-stop 4 KB memory page cache, and the StepOut/Pause logic.
 - Diagnostics: `adapter/diag_log.hpp` is the always-on JSONL flight recorder (`%LocalAppData%\ValkyrieDbg\logs\session_*.jsonl`, last 10 kept). It interleaves agent `EvtDiagLog` events. `adapter/json.hpp` is the in-house JSON library.
-- `test_harness/` contains the debug targets: `test_host.exe` (flags such as `--edge 1..22`, `--opt`, `--noexp`, `--reload-dll`, `--crash`), `test_launcher.exe` (`--grandchild`, `--dual`), and fake DLLs (`fake_d3d12`, `/O2` `fake_d3d12_opt`, `fake_dxgi`, zero-export `fake_noexp`). Add new debugger scenarios here and drive them from a Python case.
+- `test_harness/` contains the debug targets: `test_host.exe` (flags such as `--edge 1..24`, `--opt`, `--noexp`, `--reload-dll`, `--crash`), `test_launcher.exe` (`--grandchild`, `--dual`), and fake DLLs (`fake_d3d12`, `/O2` `fake_d3d12_opt`, `fake_dxgi`, zero-export `fake_noexp`). Add new debugger scenarios here and drive them from a Python case.
 
 ## Critical invariants (do not regress — full rationale in HANDOFF.md §4)
 

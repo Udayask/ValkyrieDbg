@@ -127,6 +127,8 @@ private:
         uint64_t rangePrevSp = 0;
         uint64_t rangeStartSp = 0;
         uint64_t rangeCallSp = 0;
+        uint64_t rangeCallFp = 0;        // B37: FP at a native BL stepped over (recursion vs SP-moving callee)
+        bool rangeCallNative = false;    // the call stepped over was a native ARM64 BL/BLR
         uint64_t rangeTempBpAddr = 0;
         int rangeStepCount = 0;
         // Software single-step (native ARM64EC code, where the x64 Trap Flag cannot be used): temporary BRKs on
@@ -137,6 +139,7 @@ private:
         std::array<bool, 4> softStepOwned{};
         uint64_t softStepCallRet = 0;  // stepped instruction was BL/BLR: its return address (ARM64 pushes none)
         uint64_t lastStepCallRet = 0;  // softStepCallRet of the step that just completed (StepRange step-over)
+        uint32_t debuggerOnlyExcCount = 0;  // B35: first-chance 0xC0000008/0xC0000235 seen (reported up to a cap)
         std::vector<uint32_t> suspendedThreads;
 
         std::unordered_map<uint32_t, ThreadRecord> threads;

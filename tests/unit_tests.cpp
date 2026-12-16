@@ -660,6 +660,48 @@ void TestAgent_Arm64EcSoftwareSingleStep() {
     s = ParseStopped(st.payload);
     CHECK(s.reason == wdbg::StopReason::SingleStep && s.address == jit);
     CHECK(b.PeekRawByte(H, jit) == 0x1F && b.PeekRawByte(H, jit + 3) == 0xD5);  // restored
+
+    // 4) B37: F10 over a native BL whose callee returns with a LOWER SP (ARM64EC /GS __security_push_cookie
+    //    pushes the cookie). Same FP => the real return, not recursion: the step must end at the return address.
+    //    A hit with a deeper SP *and* a different FP is an inner recursive frame and must keep running.
+    const uint64_t callSp = 0x5000, callFp = 0x5100;
+    auto setSpFp = [&](uint64_t sp, uint64_t fp) {
+        auto q = b.PeekRegs(AgentFixture::kThreadH);
+        q.rsp = sp;
+        q.rbp = fp;
+        b.SetRegs(AgentFixture::kThreadH, q);
+    };
+    r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = A + 4;  // the BL
+    r.rsp = callSp;
+    r.rbp = callFp;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    c0 = continues();
+    CHECK(f.session.StepRange(AgentFixture::kTid, A + 4, A + 8, A, A + 0x20, /*stepOver=*/true, /*freezeOthers=*/true));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 0x104));
+    c0 = continues();
+    push(A + 0x104);  // entered the callee (BL: SP/FP unchanged)
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 8));  // return BP
+    const size_t stopsBefore = f.collector.Count(wdbg::MsgType::EvtStopped);
+    setSpFp(callSp - 0x40, 0x4FC0);  // inner recursive frame: deeper SP, its own FP -> keep running
+    c0 = continues();
+    push(A + 8);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == stopsBefore);
+    // the agent soft-stepped the RET at A+8 to re-arm the BP behind it (successor = lr = jit); let that land
+    CHECK(isBrk(jit));
+    c0 = continues();
+    setSpFp(callSp - 0x40, 0x4FC0);
+    push(jit);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 8));  // re-armed
+    setSpFp(callSp - 0x10, callFp);  // real return, 16 bytes lower (cookie), same FP
+    push(A + 8);
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, stopsBefore, st));
+    s = ParseStopped(st.payload);
+    CHECK(s.reason == wdbg::StopReason::SingleStep && s.address == A + 8);
 }
 
 // Native ARM64EC frames: packed and .xdata unwind data (body, partial prolog), leaf, EC_CONTEXT hop, CV_ARM64 ids.
@@ -1214,6 +1256,38 @@ void TestAgent_BenignExceptionSuppressionAndDllUnloadPurge() {
 
 // B28: Proton ARM64EC maps the child .exe into the *launcher* as an image during CreateProcess, which
 // arrives as LOAD_DLL_DEBUG_EVENT. It must not be treated as a target (no micro-pause / entry BP).
+// B35: NtClose raises STATUS_INVALID_HANDLE / STATUS_HANDLE_NOT_CLOSABLE only when a debugger is attached. The
+// first chance must be continued as HANDLED (silently, apart from a capped diag): continuing it as not handled
+// made a failed CloseHandle in the debuggee an unhandled second-chance exception that killed it.
+void TestAgent_DebuggerOnlyExceptionsContinuedHandledB35() {
+    AgentFixture f;
+    f.BootToEntry("fake_d3d12.dll");
+    auto& b = f.session.GetBackend();
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    const uint64_t ntdllAddr = 0x7FFFF0001000ULL;  // raised inside ntdll, not in a target DLL
+    size_t expected = b.GetContinueHistory().size();
+    for (int i = 0; i < 25; ++i) {
+        AgentFixture::DebugEvent exc{};
+        exc.kind = wdbg::OsDebugEventKind::Exception;
+        exc.pid = AgentFixture::kPid;
+        exc.tid = AgentFixture::kTid;
+        exc.exceptionCode = (i == 3) ? 0xC0000235u : 0xC0000008u;
+        exc.exceptionAddress = (i == 4) ? AgentFixture::kCodeAddr : ntdllAddr;  // also from a target DLL
+        exc.firstChance = true;
+        b.PushEvent(exc);
+        CHECK(b.WaitForContinueCount(++expected));
+        CHECK(b.GetContinueHistory().back().disp == wdbg::ContinueDisposition::Handled);
+    }
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == 1);  // only the entry stop
+    size_t reports = 0;
+    for (size_t i = 0;; ++i) {
+        CapturedEvent d{};
+        if (!f.collector.WaitFor(wdbg::MsgType::EvtDiagLog, i, d, 50)) break;
+        if (std::string(d.payload.begin(), d.payload.end()).find("debugger_only_exception") != std::string::npos) ++reports;
+    }
+    CHECK(reports == 20);  // capped
+}
+
 void TestAgent_ExeImageMappedAsDllIsNeverTargetB28() {
     AgentFixture f;
     f.BootToEntry("game_child.exe,fake_d3d12.dll");
@@ -1619,6 +1693,31 @@ void TestAdapter_AgentInfoConsoleLine() {
     line = agentLine(2);
     CHECK(line.find("x64 build on Windows (x64), pid 44") != std::string::npos);
     CHECK(line.find("faster") == std::string::npos);
+
+    // B35: debugger-only exception report -> console line
+    const std::string dbgOnly = wdbg::dap_detail::FormatDebuggerOnlyExceptionLine(*[] {
+        static wdbg::Json j;
+        wdbg::Json::Parse(R"({"pid":7,"tid":8,"code":"0xc0000008","addr":"0x4ffff2d400","count":20,"last":true})", j);
+        return &j;
+    }());
+    CHECK(dbgOnly.find("0xc0000008 STATUS_INVALID_HANDLE") != std::string::npos);
+    CHECK(dbgOnly.find("(pid 7, tid 8)") != std::string::npos);
+    CHECK(dbgOnly.find("not reported") != std::string::npos);
+}
+
+// B36: exit codes >= 0x80000000 (NTSTATUS/HRESULT) go out as signed Int32; VS's DebugAdapterHost rejects
+// 3221225781 (0xC0000135, STATUS_DLL_NOT_FOUND) with "Could not convert to integer".
+void TestAdapter_ExitCodeSentAsSignedInt32B36() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    f.InitializeAndLaunch();
+    wdbg::ByteWriter w;
+    w.WriteU32(0xC0000135u);
+    client.EmitAgentEvent(wdbg::MsgType::EvtProcessExit, w);
+    wdbg::Json ev;
+    CHECK(f.server.GetTransport().WaitForEvent("exited", ev));
+    CHECK(ev["body"]["exitCode"].AsInt() == -1073741515);
+    CHECK(f.server.GetTransport().WaitForEvent("terminated", ev));
 }
 
 void TestAdapter_StackScopesRegistersMemCacheAndDetach() {
@@ -1936,6 +2035,73 @@ void TestAdapter_LineStepTimeoutStopsMidLineB33() {
     CHECK(explained);
 }
 
+// B38: MSVC's hidden-line markers (0xF00F00 / 0xFEEFEE, compiler-generated code such as the ARM64EC
+// `bl __security_push_cookie` right after a prolog) are not a line change: F10/F11 keep stepping through
+// them and stop at the next real line instead of showing `file.cpp:15732480`.
+void TestAdapter_StepSkipsHiddenLinesB38() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const uint32_t pid = 100, tid = 5151;
+    const uint64_t func = 0x180002000ULL;
+    struct Rec { uint64_t start, end; uint32_t line; };
+    const Rec recs[] = {{func, func + 0x10, 1522},
+                        {func + 0x10, func + 0x18, 0xF00F00u},
+                        {func + 0x18, func + 0x20, 0xFEEFEEu},
+                        {func + 0x20, func + 0x30, 1523}};
+    for (const auto& rc : recs) {
+        wdbg::SourceLocation loc{};
+        loc.valid = true;
+        loc.sourceFile = "C:\\src\\ShimLog.cpp";
+        loc.functionName = "Thunk<0>";
+        loc.line = rc.line;
+        loc.funcStartVA = func;
+        loc.funcLength = 0x100;
+        for (uint64_t va = rc.start; va < rc.end; va += 4) {
+            loc.address = va;
+            sym.SetAddressLocation(pid, va, loc);
+            sym.SetLineRange(pid, va, {rc.start, rc.end, loc.sourceFile, loc.line});
+        }
+    }
+
+    wdbg::X64Regs r{};
+    r.rip = func;
+    r.rsp = 0x5000008000ULL;
+    wdbg::StoppedInfo bp{};
+    bp.reason = wdbg::StopReason::Breakpoint;
+    bp.pid = pid; bp.threadId = tid; bp.address = r.rip; bp.hasRegs = 1; bp.regs = r;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(bp));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    wdbg::Json nextArgs = wdbg::Json::MakeObject();
+    nextArgs["threadId"] = tid;
+    CHECK(f.Request("next", nextArgs)["success"].AsBool());
+
+    // The agent finishes each range at the next record; the adapter must re-issue at both hidden records.
+    const uint64_t landings[] = {func + 0x10, func + 0x18, func + 0x20};
+    for (size_t n = 0; n < 3; ++n) {
+        CHECK(client.WaitForStepRangeCount(n + 1));
+        CHECK(client.stepRangeCalls[n].rangeStart == recs[n].start);
+        wdbg::Json early;
+        CHECK(!f.server.GetTransport().WaitForEvent("stopped", early, 1, 1));
+        wdbg::StoppedInfo s{};
+        s.reason = wdbg::StopReason::SingleStep;
+        s.pid = pid; s.threadId = tid; s.address = landings[n];
+        s.hasRegs = 1; s.regs = r; s.regs.rip = s.address;
+        client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s));
+    }
+    wdbg::Json e1;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e1, 1));
+    CHECK(e1["body"]["reason"].AsString() == "step");
+    CHECK(client.stepRangeCalls.size() == 3);  // stopped at line 1523, not on either hidden record
+    CHECK(wdbg::dap_detail::IsHiddenLine(15732480u) && wdbg::dap_detail::IsHiddenLine(0xFEEFEEu) &&
+          !wdbg::dap_detail::IsHiddenLine(1523u));
+}
+
 } // namespace
 
 int main() {
@@ -1957,6 +2123,7 @@ int main() {
         {"Agent: Clean Detach unpatches, clears TF & drains stale 0xCC (B9)", TestAgent_CleanDetachUnpatchesClearsTfAndDrainsStaleBpB9},
         {"Agent: Fast-launcher child-spawn 150ms grace poll (B23)", TestAgent_FastLauncherChildGracePollB23},
         {"Agent: Benign first-chance suppression, DLL unload purge & AV break", TestAgent_BenignExceptionSuppressionAndDllUnloadPurge},
+        {"Agent: debugger-only 0xC0000008/0xC0000235 continued as handled (B35)", TestAgent_DebuggerOnlyExceptionsContinuedHandledB35},
         {"Agent: Queued sibling 0xCC during StepRange clears Trap Flag (B26)", TestAgent_QueuedSiblingBpDuringStepClearsTrapFlagB26},
         {"Arch: x64 REP string-op length decoder (B33)", TestArch_RepeatedStringOpLengthB33},
         {"Agent: StepRange runs REP string op behind a temp BP (B33)", TestAgent_RepStringOpRunsBehindTempBpB33},
@@ -1967,6 +2134,8 @@ int main() {
         {"Adapter: mismatched agent protocol version refused at Hello (B30)", TestAdapter_ProtocolVersionMismatchRefusedB30},
         {"Adapter: --step-timeout stops a still-running line step mid-line (B33)", TestAdapter_LineStepTimeoutStopsMidLineB33},
         {"Adapter: agent_info diag event -> Debug Output agent build/host line", TestAdapter_AgentInfoConsoleLine},
+        {"Adapter: exit code 0xC0000135 sent as signed Int32 (B36)", TestAdapter_ExitCodeSentAsSignedInt32B36},
+        {"Adapter: F10 steps through MSVC hidden lines 0xF00F00/0xFEEFEE (B38)", TestAdapter_StepSkipsHiddenLinesB38},
         {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
         {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
         {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},

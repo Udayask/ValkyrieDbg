@@ -18,6 +18,13 @@ inline std::string NormalizePathKey(std::string p) {
     return p;
 }
 
+// B38: MSVC marks compiler-generated code (e.g. the /GS cookie push after a prolog, EH state updates) with
+// the reserved line numbers 0xF00F00 and 0xFEEFEE. VS never stops on them; a step that lands there keeps
+// going until it reaches a real line.
+inline bool IsHiddenLine(uint32_t line) {
+    return line == 0xF00F00u || line == 0xFEEFEEu;
+}
+
 inline std::string Hex64(uint64_t v) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "0x%016llx", static_cast<unsigned long long>(v));
@@ -96,6 +103,28 @@ inline std::string FormatAgentInfoLine(const Json& info) {
     if (build == "x64" && native == "arm64") {
         line += ". The native ARM64EC agent is faster here: Native\\ARM64EC\\dbg_agent.exe in the extension folder "
                 "(build-arm64ec\\bin\\Release).";
+    }
+    return line + "\n";
+}
+
+// Console line for B35 `debugger_only_exception` (agent continued a first-chance 0xC0000008/0xC0000235 as handled).
+inline std::string FormatDebuggerOnlyExceptionLine(const Json& info) {
+    auto str = [&](const char* key) {
+        const Json* v = info.Find(key);
+        return (v && v->IsString()) ? v->AsString() : std::string();
+    };
+    auto num = [&](const char* key) {
+        const Json* v = info.Find(key);
+        return (v && v->IsNumber()) ? std::to_string(v->AsInt()) : std::string("?");
+    };
+    const std::string code = str("code");
+    const bool notClosable = (code == "0xc0000235" || code == "0xC0000235");
+    std::string line = "Exception thrown at " + str("addr") + " (pid " + num("pid") + ", tid " + num("tid") + "): " + code +
+                       (notClosable ? " STATUS_HANDLE_NOT_CLOSABLE: a protected handle was closed."
+                                    : " STATUS_INVALID_HANDLE: an invalid handle was specified (e.g. CloseHandle).") +
+                       " Raised only because a debugger is attached; continued as handled.";
+    if (const Json* last = info.Find("last"); last && last->IsBool() && last->AsBool()) {
+        line += " Further ones in this process are not reported.";
     }
     return line + "\n";
 }
@@ -1523,8 +1552,11 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
             d["exitCode"] = exitCode;
             m_diag.Info("session", "exit", d);
         }
+        // B36: VS's DebugAdapterHost parses exitCode as Int32, so NTSTATUS/HRESULT exit codes >= 0x80000000
+        // (0xC0000135 DLL not found, 0x80070057 E_INVALIDARG) sent unsigned make it show a conversion error
+        // instead of ending the session. Send the signed value, as GetExitCodeProcess callers usually print it.
         Json exitBody = Json::MakeObject();
-        exitBody["exitCode"] = exitCode;
+        exitBody["exitCode"] = static_cast<int64_t>(static_cast<int32_t>(exitCode));
         SendEvent("exited", exitBody);
         SendEvent("terminated");
         break;
@@ -1555,6 +1587,15 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
                     }
                 }
                 m_diag.Write(comp.empty() ? "agent" : comp.c_str(), lvlStr, msg, parsed);
+            }
+            if (msg == "debugger_only_exception" && (comp.empty() || comp == "agent")) {
+                Json info;
+                if (!details.empty() && Json::Parse(details, info) && info.IsObject()) {
+                    Json outBody = Json::MakeObject();
+                    outBody["category"] = "console";
+                    outBody["output"] = dap_detail::FormatDebuggerOnlyExceptionLine(info);
+                    SendEvent("output", outBody);
+                }
             }
             if (msg == "agent_info" && (comp.empty() || comp == "agent")) {
                 Json info;
@@ -1782,7 +1823,8 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
                         }
                     }
 
-                    bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
+                    bool lineChanged = loc.valid && !dap_detail::IsHiddenLine(loc.line) &&
+                                       (loc.line != startLine || loc.sourceFile != startFile);
                     bool leftFunc = (Arch::GetSp(regs) > startRsp);
                     if (!lineChanged && !leftFunc && withinLineBudget()) {
                         ClearStoppedCaches();
@@ -1794,7 +1836,8 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
                 m_stepMode = StepMode::None;
             } else if (curStep == StepMode::StepIn) {
                 bool hasStartLine = !startFile.empty() && startLine != 0;
-                bool lineChanged = loc.valid && (loc.line != startLine || loc.sourceFile != startFile);
+                bool lineChanged = loc.valid && !dap_detail::IsHiddenLine(loc.line) &&
+                                   (loc.line != startLine || loc.sourceFile != startFile);
                 if (hasStartLine && !lineChanged && withinLineBudget()) {
                     ClearStoppedCaches();
                     StartLineStep(stepPid, stepTid, Arch::GetIp(regs), /*stepOver=*/false);

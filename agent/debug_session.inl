@@ -540,9 +540,14 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                 // Handle agent-side StepRange temporary return breakpoint
                 if (proc->rangeStepping && proc->rangeTempBpAddr == excAddr) {
                     if (ev.tid == proc->userStepThreadId) {
-                        // In a recursive call, inner frames return to the exact same retAddr with a deeper SP
-                        if (gotCtx && proc->rangeCallSp != 0 && Arch::GetSp(regs) < proc->rangeCallSp &&
-                            !bpIt->second.userVisible) {
+                        // In a recursive call, inner frames return to the exact same retAddr with a deeper SP.
+                        // B37: native ARM64 callees may legitimately return with a lower SP (ARM64EC /GS
+                        // __security_push_cookie pushes the cookie), so there a deeper SP is recursion only if
+                        // FP differs too: FP is callee-saved, while an inner recursive frame has its own.
+                        const bool deeperSp = gotCtx && proc->rangeCallSp != 0 && Arch::GetSp(regs) < proc->rangeCallSp;
+                        const bool recursiveHit =
+                            deeperSp && (!proc->rangeCallNative || Arch::GetFp(regs) != proc->rangeCallFp);
+                        if (recursiveHit && !bpIt->second.userVisible) {
                             PatchBreakpointBytes(*proc, excAddr, bpIt->second.Original());
                             SuspendOtherThreads(*proc, ev.tid);
                             ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
@@ -557,6 +562,8 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         RemoveInternalBp(*proc, excAddr);
                         proc->rangeTempBpAddr = 0;
                         proc->rangeCallSp = 0;
+                        proc->rangeCallFp = 0;
+                        proc->rangeCallNative = false;
                         if (gotCtx) {
                             proc->rangePrevSp = Arch::GetSp(regs);
                         }
@@ -775,6 +782,8 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         if (validRet && InstallInternalBp(*proc, retAddr)) {
                             proc->rangeTempBpAddr = retAddr;
                             proc->rangeCallSp = proc->rangePrevSp;
+                            proc->rangeCallFp = Arch::GetFp(regs);  // BL leaves FP alone: still the caller's
+                            proc->rangeCallNative = (armCallRet != 0);
                             ResumeSuspendedThreads(*proc);
                             outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
@@ -837,6 +846,26 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
             }
 
             outContinueStatus = ContinueDisposition::NotHandled;
+            break;
+        }
+
+        // B35: exceptions that only exist because a debugger is attached. NtClose raises STATUS_INVALID_HANDLE
+        // (and STATUS_HANDLE_NOT_CLOSABLE) when the process is being debugged; undebugged, CloseHandle just fails.
+        // Continue them as HANDLED (DBG_CONTINUE, as VS/WinDbg do): passing them on as not handled turns a
+        // harmless failed CloseHandle into an unhandled second-chance exception that kills the target.
+        if (firstChance && (code == 0xC0000008u || code == 0xC0000235u)) {
+            constexpr uint32_t kMaxReports = 20;
+            const uint32_t n = ++proc->debuggerOnlyExcCount;
+            if (n <= kMaxReports) {
+                char diagBuf[256];
+                std::snprintf(diagBuf, sizeof(diagBuf),
+                              "{\"pid\":%u,\"tid\":%u,\"code\":\"0x%08lx\",\"addr\":\"0x%llx\",\"count\":%u,\"last\":%s}",
+                              ev.pid, ev.tid, static_cast<unsigned long>(code),
+                              static_cast<unsigned long long>(excAddr), n, n == kMaxReports ? "true" : "false");
+                EmitDiag(DiagLevel::Warn, "agent", "debugger_only_exception", diagBuf);
+            }
+            outContinueStatus = ContinueDisposition::Handled;
+            outShouldPause = false;
             break;
         }
 
@@ -1212,6 +1241,7 @@ bool DebugSessionT<Traits>::TrySkipRepeatedStringOp(ProcessRecord& proc, uint32_
         if (!InstallInternalBp(proc, next)) return false;
         proc.rangeTempBpAddr = next;
         proc.rangeCallSp = 0;  // not a call: the temp-BP hit path must not treat it as recursion
+        proc.rangeCallNative = false;
         auto tIt = proc.threads.find(tid);
         if (Arch::IsSingleStepEnabled(regs) && tIt != proc.threads.end() && HasThreadHandle(tIt->second.handle)) {
             Arch::SetSingleStep(regs, false);
@@ -1251,6 +1281,8 @@ void DebugSessionT<Traits>::ClearRangeStep(ProcessRecord& proc) {
     proc.rangePrevSp = 0;
     proc.rangeStartSp = 0;
     proc.rangeCallSp = 0;
+    proc.rangeCallFp = 0;
+    proc.rangeCallNative = false;
     proc.rangeStepCount = 0;
     proc.userStepThreadId = 0;
 }

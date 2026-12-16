@@ -208,8 +208,8 @@ namespace ValkyrieDbg
             AutoStartCheck.IsChecked = false;
             HostBox.Text = "127.0.0.1";
             PortBox.Text = "47110";
-            FooterHint.Text = "Android: run `adb forward tcp:47110 tcp:47110` + `wine dbg_agent.exe --port 47110` " +
-                              "(ARM64EC Wine: use the native agent from the extension's Native\\ARM64EC folder)";
+            FooterHint.Text = "Android: `adb forward tcp:47110 tcp:47110`, then in Winlator `dbg_agent.exe --port 47110` " +
+                              "(faster: Native\\ARM64EC\\dbg_agent.exe). Paths are as seen inside Winlator.";
             TriggerAgentPing();
         }
 
