@@ -77,7 +77,7 @@ Covers launch/launcher/3-level grandchild/dual-child/attach/clean `Detach` (`ter
 
 1. Start the Release agent inside Wine:
    ```bash
-   cd /mnt/c/Learning/wine-dll-debugger/build/bin/Release
+   cd /mnt/c/path/to/ValkyrieDbg/build/bin/Release   # your checkout, as seen from WSL
    WINEDEBUG=-all wine dbg_agent.exe --port 47110
    ```
    *(On Android, forward the port from Windows: `adb forward tcp:47110 tcp:47110`.)*

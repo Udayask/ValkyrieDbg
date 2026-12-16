@@ -2,6 +2,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import traceback
 import zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
-from e2e_test import DapClient, find_line
+from e2e_test import DapClient, find_line, to_wsl_path, to_wine_z_path
 import tests_extended
 import tests_matrix
 
@@ -27,8 +28,8 @@ TEST_HOST_CPP = os.path.join(ROOT, "test_harness", "test_host.cpp")
 FAKE_D3D12_CPP = os.path.join(ROOT, "test_harness", "fake_d3d12.cpp")
 VSIX_PATH = os.path.join(ROOT, "vsix", "bin", "Release", "ValkyrieDbg.vsix")
 
-WINE_REL_LINUX = "/mnt/c/Learning/wine-dll-debugger/build/bin/Release"
-WINE_DBG_WIN = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\Debug"
+WINE_REL_LINUX = to_wsl_path(REL_DIR)
+WINE_DBG_WIN = to_wine_z_path(DBG_DIR)
 
 NEXT_PORT = 47250
 _PORT_LOCK = threading.Lock()
@@ -66,7 +67,7 @@ def start_session(port, program, args=None, target_dlls="test_host.exe,fake_d3d1
     wine_proc = None
     if wine:
         wine_proc = subprocess.Popen(
-            ["wsl", "--", "bash", "-lc", f"cd {WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
+            ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

@@ -12,6 +12,7 @@ Covers all 21 audited bugs (B1-B21):
 
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -20,7 +21,7 @@ import tempfile
 import time
 import zipfile
 
-from e2e_test import DapClient, find_line
+from e2e_test import DapClient, find_line, to_wsl_path, to_wine_z_path
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
@@ -43,9 +44,10 @@ SHARED_INLINE_HPP = os.path.join(ROOT, "test_harness", "shared_inline.hpp")
 D3D12_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "d3d12_sub", "shared_util.cpp")
 DXGI_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "dxgi_sub", "shared_util.cpp")
 
-WINE_REL_LINUX = "/mnt/c/Learning/wine-dll-debugger/build/bin/Release"
-WINE_DBG_WIN = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\Debug"
-WINE_OPT_WIN = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\RelWithDebInfo"
+WINE_REL_LINUX = to_wsl_path(REL_DIR)
+WINE_DBG_LINUX = to_wsl_path(DBG_DIR)
+WINE_DBG_WIN = to_wine_z_path(DBG_DIR)
+WINE_OPT_WIN = to_wine_z_path(OPT_DIR)
 
 # Injected by run_all_tests.py so port allocation & helpers stay unified and thread-safe
 _CTX = {}
@@ -76,7 +78,7 @@ def _start_custom(port, program, args=None, cwd=DBG_DIR, symbol_paths=None,
     wine_proc = None
     if wine:
         wine_proc = subprocess.Popen(
-            ["wsl", "--", "bash", "-lc", f"cd {WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
+            ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -1526,7 +1528,7 @@ def tc145_analyze_log_detects_errors_and_mismatches():
 
 def _start_wine_agent(port):
     proc = subprocess.Popen(
-        ["wsl", "--", "bash", "-lc", f"cd {WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
+        ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     deadline = time.time() + 6.0
@@ -1751,7 +1753,7 @@ def tc156_wine_attach_to_running_pid_and_detach():
     port = _port()
     wp = _start_wine_agent(port)
     target = subprocess.Popen(
-        ["wsl", "--", "bash", "-lc", f"cd /mnt/c/Learning/wine-dll-debugger/build/bin/Debug && WINEDEBUG=-all wine test_host.exe --loops 80 --workers 2"],
+        ["wsl", "--", "bash", "-lc", f"cd {shlex.quote(WINE_DBG_LINUX)} && WINEDEBUG=-all wine test_host.exe --loops 80 --workers 2"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     win_pid = 0

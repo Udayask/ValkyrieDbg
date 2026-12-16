@@ -1,11 +1,25 @@
+import collections
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 
 
 class DapClient:
+    """Minimal DAP client for driving dbg_adapter.exe over stdio.
+
+    stdout/stderr are drained continuously on background threads, like a real IDE host.
+    Reading only on demand lets the adapter's ~4 KB stdout pipe fill up during a test's
+    time.sleep() (e.g. one `output` event per DLL in unfiltered mode). SendEvent() then
+    blocks the adapter's event thread, it never continues the agent's TargetDllLoaded
+    micro-pause, and the debuggee freezes inside NtMapViewOfSection.
+    """
+
+    _EOF = object()
+
     def __init__(self, adapter_exe, log_path=""):
         self.proc = subprocess.Popen(
             [adapter_exe, "--log", log_path],
@@ -15,6 +29,37 @@ class DapClient:
         )
         self.seq = 1
         self.events = []
+        self.stderr_tail = collections.deque(maxlen=200)
+        self._inbox = queue.Queue()
+        threading.Thread(target=self._pump_stdout, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
+
+    def _pump_stdout(self):
+        out = self.proc.stdout
+        try:
+            while True:
+                headers = {}
+                while True:
+                    line = out.readline()
+                    if not line:
+                        return
+                    line = line.decode("ascii").strip()
+                    if not line:
+                        if headers:
+                            break
+                        continue
+                    k, v = line.split(":", 1)
+                    headers[k.lower().strip()] = v.strip()
+                body = out.read(int(headers["content-length"]))
+                self._inbox.put(json.loads(body.decode("utf-8")))
+        except Exception:  # noqa: BLE001 - pipe closed / malformed frame: surface as EOF
+            pass
+        finally:
+            self._inbox.put(self._EOF)
+
+    def _pump_stderr(self):
+        for line in iter(self.proc.stderr.readline, b""):
+            self.stderr_tail.append(line.decode("utf-8", errors="replace").rstrip())
 
     def send(self, command, arguments=None):
         req_seq = self.seq
@@ -31,23 +76,16 @@ class DapClient:
         self.proc.stdin.flush()
         return req_seq
 
-    def read_message(self):
-        headers = {}
-        while True:
-            line = self.proc.stdout.readline()
-            if not line:
-                raise RuntimeError("EOF from dbg_adapter.exe")
-            line = line.decode("ascii").strip()
-            if not line:
-                if headers:
-                    break
-                continue
-            k, v = line.split(":", 1)
-            headers[k.lower().strip()] = v.strip()
-
-        length = int(headers["content-length"])
-        body = self.proc.stdout.read(length)
-        return json.loads(body.decode("utf-8"))
+    def read_message(self, timeout=None):
+        """Next DAP message from the adapter. Raises TimeoutError if `timeout` elapses."""
+        try:
+            msg = self._inbox.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError(f"No DAP message from dbg_adapter.exe within {timeout}s") from None
+        if msg is self._EOF:
+            self._inbox.put(self._EOF)  # keep reporting EOF to later callers
+            raise RuntimeError("EOF from dbg_adapter.exe")
+        return msg
 
     def request(self, command, arguments=None):
         req_seq = self.send(command, arguments)
@@ -68,7 +106,10 @@ class DapClient:
                 return self.events.pop(i)
         deadline = time.time() + timeout
         while time.time() < deadline:
-            msg = self.read_message()
+            try:
+                msg = self.read_message(timeout=max(0.0, deadline - time.time()))
+            except TimeoutError:
+                break
             if msg.get("type") == "event":
                 if msg.get("event") == event_name:
                     return msg
@@ -91,6 +132,20 @@ def find_line(file_path, needle):
             if needle in line:
                 return idx
     raise RuntimeError(f"Could not find '{needle}' in {file_path}")
+
+
+def to_wsl_path(win_path):
+    r"""C:\foo\bar -> /mnt/c/foo/bar (path as seen from a WSL2 bash shell)."""
+    p = os.path.abspath(win_path)
+    drive, rest = os.path.splitdrive(p)
+    if not drive or drive[1:] != ":":
+        raise ValueError(f"Expected a drive-letter path, got {win_path!r}")
+    return f"/mnt/{drive[0].lower()}" + rest.replace("\\", "/")
+
+
+def to_wine_z_path(win_path):
+    r"""C:\foo\bar -> Z:\mnt\c\foo\bar (path as seen by a Wine process running in WSL2)."""
+    return "Z:" + to_wsl_path(win_path).replace("/", "\\")
 
 
 def main():

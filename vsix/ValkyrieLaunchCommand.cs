@@ -82,13 +82,13 @@ namespace ValkyrieDbg
 
                 if (!File.Exists(adapterPath))
                 {
-                    string fallback = @"C:\Learning\wine-dll-debugger\build\bin\Release\dbg_adapter.exe";
-                    if (File.Exists(fallback)) adapterPath = fallback;
+                    string fallback = LaunchConfig.DevBuildPath("Release", "dbg_adapter.exe");
+                    if (!string.IsNullOrEmpty(fallback) && File.Exists(fallback)) adapterPath = fallback;
                 }
                 if (!File.Exists(agentPath))
                 {
-                    string fallback = @"C:\Learning\wine-dll-debugger\build\bin\Release\dbg_agent.exe";
-                    if (File.Exists(fallback)) agentPath = fallback;
+                    string fallback = LaunchConfig.DevBuildPath("Release", "dbg_agent.exe");
+                    if (!string.IsNullOrEmpty(fallback) && File.Exists(fallback)) agentPath = fallback;
                 }
 
                 if (!File.Exists(adapterPath))

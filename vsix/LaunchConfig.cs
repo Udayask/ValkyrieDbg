@@ -13,17 +13,31 @@ namespace ValkyrieDbg
     [DataContract]
     public sealed class LaunchConfig
     {
-        [DataMember] public string ExecutablePath { get; set; } = @"C:\Learning\wine-dll-debugger\build\bin\Debug\test_launcher.exe";
-        [DataMember] public string WorkingDirectory { get; set; } = @"C:\Learning\wine-dll-debugger\build\bin\Debug";
+        [DataMember] public string ExecutablePath { get; set; } = DevBuildPath("Debug", "test_launcher.exe");
+        [DataMember] public string WorkingDirectory { get; set; } = DevBuildPath("Debug");
         [DataMember] public string Arguments { get; set; } = "--loops 10 --workers 2";
         [DataMember] public string TargetDlls { get; set; } = "test_host.exe,fake_d3d12.dll,d3d12.dll";
-        [DataMember] public string SymbolPaths { get; set; } = @"C:\Learning\wine-dll-debugger\build\bin\Debug";
+        [DataMember] public string SymbolPaths { get; set; } = DevBuildPath("Debug");
         [DataMember] public string Host { get; set; } = "127.0.0.1";
         [DataMember] public int Port { get; set; } = 47110;
         [DataMember] public bool AutoStartAgent { get; set; } = true;
         [DataMember] public bool FollowChildren { get; set; } = true;
         [DataMember] public bool StopOnEntry { get; set; } = true;
         [DataMember] public bool EnableDapLog { get; set; } = false;
+
+        /// <summary>
+        /// Optional dev-checkout root (env var VALKYRIEDBG_ROOT, e.g. C:\src\ValkyrieDbg) used for
+        /// first-run defaults and as a fallback location for locally built native binaries.
+        /// </summary>
+        public static string DevRoot => (Environment.GetEnvironmentVariable("VALKYRIEDBG_ROOT") ?? string.Empty).Trim();
+
+        /// <summary>Returns DevRoot\build\bin\&lt;config&gt;[\file], or "" when VALKYRIEDBG_ROOT is unset.</summary>
+        public static string DevBuildPath(string config, string fileName = null)
+        {
+            if (string.IsNullOrEmpty(DevRoot)) return string.Empty;
+            string dir = Path.Combine(DevRoot, "build", "bin", config);
+            return string.IsNullOrEmpty(fileName) ? dir : Path.Combine(dir, fileName);
+        }
 
         public static string SettingsDir => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),

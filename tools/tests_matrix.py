@@ -12,6 +12,7 @@ while simultaneously stress-testing persistent agent session reuse across thousa
 
 import json
 import os
+import shlex
 import queue
 import socket
 import subprocess
@@ -27,6 +28,8 @@ _WIN_POOL = queue.Queue()
 _WINE_POOL = queue.Queue()
 _ALL_AGENTS = []
 _POOL_INITIALIZED = False
+_WINE_POOL_INITIALIZED = False
+_WINE_POOL_ERROR = ""
 
 _LINES = {
     "draw": find_line(ext.FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;"),
@@ -57,7 +60,7 @@ class _PooledAgent:
         if self.wine:
             self.proc = subprocess.Popen(
                 ["wsl", "--", "bash", "-lc",
-                 f"cd {ext.WINE_REL_LINUX} && WINEDEBUG=-all wine dbg_agent.exe --port {self.port}"],
+                 f"cd {shlex.quote(ext.WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {self.port}"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             timeout = 8.0
@@ -76,6 +79,7 @@ class _PooledAgent:
                     return
             except OSError:
                 time.sleep(0.05)
+        self.stop()  # don't leak the half-started agent (or its wsl/wine process)
         raise RuntimeError(f"Pooled {'wine' if self.wine else 'win'} agent failed to listen on port {self.port}")
 
     def ensure_alive(self):
@@ -107,24 +111,37 @@ class _PooledAgent:
                 pass
 
 
-def init_pools(alloc_port, win_workers=8, wine_workers=3):
-    global _POOL_INITIALIZED
+def init_pools(alloc_port, win_workers=8, wine_workers=3, need_wine=False):
+    """Start each agent pool at most once.
+
+    The Windows and Wine pools are independent: if WSL/Wine is unavailable, the failure is
+    remembered in _WINE_POOL_ERROR and every Wine case fails fast with it, while Windows cases
+    keep running. (Previously one Wine failure left the pools uninitialized, so *every* case,
+    Windows included, re-spawned 8 Windows agents and re-waited on Wine.)
+    """
+    global _POOL_INITIALIZED, _WINE_POOL_INITIALIZED, _WINE_POOL_ERROR
     with _POOL_LOCK:
-        if _POOL_INITIALIZED:
-            return
-        for _ in range(win_workers):
-            ag = _PooledAgent(alloc_port(), wine=False)
-            _ALL_AGENTS.append(ag)
-            _WIN_POOL.put(ag)
-        for _ in range(wine_workers):
-            ag = _PooledAgent(alloc_port(), wine=True)
-            _ALL_AGENTS.append(ag)
-            _WINE_POOL.put(ag)
-        _POOL_INITIALIZED = True
+        if not _POOL_INITIALIZED:
+            for _ in range(win_workers):
+                ag = _PooledAgent(alloc_port(), wine=False)
+                _ALL_AGENTS.append(ag)
+                _WIN_POOL.put(ag)
+            _POOL_INITIALIZED = True
+        if need_wine and not _WINE_POOL_INITIALIZED:
+            _WINE_POOL_INITIALIZED = True
+            try:
+                for _ in range(wine_workers):
+                    ag = _PooledAgent(alloc_port(), wine=True)
+                    _ALL_AGENTS.append(ag)
+                    _WINE_POOL.put(ag)
+            except Exception as e:  # noqa: BLE001
+                _WINE_POOL_ERROR = f"Wine agent pool unavailable (is wine installed in WSL?): {e}"
+        if need_wine and _WINE_POOL_ERROR:
+            raise RuntimeError(_WINE_POOL_ERROR)
 
 
 def shutdown_pools():
-    global _POOL_INITIALIZED
+    global _POOL_INITIALIZED, _WINE_POOL_INITIALIZED, _WINE_POOL_ERROR
     with _POOL_LOCK:
         for ag in _ALL_AGENTS:
             ag.stop()
@@ -134,6 +151,8 @@ def shutdown_pools():
         while not _WINE_POOL.empty():
             _WINE_POOL.get_nowait()
         _POOL_INITIALIZED = False
+        _WINE_POOL_INITIALIZED = False
+        _WINE_POOL_ERROR = ""
 
 
 def _filter_csv(filter_mode):
@@ -153,7 +172,7 @@ def _run_matrix_case(runtime, build_mode, topology, filter_mode, session_opt, wo
     is_opt = (build_mode == "opt")
 
     # Ensure agent pools are up
-    init_pools(ext._CTX["alloc_port"])
+    init_pools(ext._CTX["alloc_port"], need_wine=is_wine)
     pool = _WINE_POOL if is_wine else _WIN_POOL
     agent = pool.get()
     log_path = ""

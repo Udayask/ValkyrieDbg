@@ -1158,6 +1158,7 @@ void TestAdapter_SymbolLessNextStopsAfterOneStepB27() {
     wdbg::Json nextArgs = wdbg::Json::MakeObject();
     nextArgs["threadId"] = 7988;
     CHECK(f.Request("next", nextArgs)["success"].AsBool());
+    CHECK(client.WaitForSingleStepCount(1)); // response precedes SingleStep() on the server thread
     CHECK(client.singleStepCalls.size() == 1);
 
     // Agent completes 1 instruction step still inside symbol-less code -> adapter MUST stop immediately (NOT spin 256x)!

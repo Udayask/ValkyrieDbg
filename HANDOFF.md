@@ -1,7 +1,7 @@
 # ValkyrieDbg — Engineering Handoff
 
 **Repository:** `https://github.com/Udayask/ValkyrieDbg`  
-**Local path:** `C:\Learning\wine-dll-debugger`  
+**Local path:** any checkout (commands below run from the repo root; test scripts derive WSL/Wine paths from their own location)  
 **Goal:** Build a fast, Visual Studio-integrated C++ debugger for debugging MSVC-compiled PE DLLs (specifically a custom `d3d12.dll` runtime) running locally on Windows, inside **Wine on Linux/WSL2**, and eventually **Wine ARM64EC on Android** via `adb forward`.
 
 ---
@@ -29,25 +29,25 @@
 ### Build Native C++ Binaries
 ```bat
 "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-cmake -S C:\Learning\wine-dll-debugger -B C:\Learning\wine-dll-debugger\build -G "Ninja Multi-Config"
-cmake --build C:\Learning\wine-dll-debugger\build --config Debug
-cmake --build C:\Learning\wine-dll-debugger\build --config RelWithDebInfo
-cmake --build C:\Learning\wine-dll-debugger\build --config Release --target dbg_agent dbg_adapter
+cmake -S . -B build -G "Ninja Multi-Config"
+cmake --build build --config Debug
+cmake --build build --config RelWithDebInfo
+cmake --build build --config Release --target dbg_agent dbg_adapter
 ```
 Outputs go to `build\bin\Debug\`, `build\bin\RelWithDebInfo\`, and `build\bin\Release\` (`msdia140.dll` is copied automatically beside `dbg_adapter.exe`).
 
 ### Build the VSIX Extension (`ValkyrieDbg.vsix`)
 ```powershell
-& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" "C:\Learning\wine-dll-debugger\vsix\ValkyrieDbg.csproj" /t:Restore /p:Configuration=Release
-& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" "C:\Learning\wine-dll-debugger\vsix\ValkyrieDbg.csproj" /t:Rebuild /p:Configuration=Release /v:minimal
+& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" vsix\ValkyrieDbg.csproj /t:Restore /p:Configuration=Release
+& "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /v:minimal
 ```
 Output: `vsix\bin\Release\ValkyrieDbg.vsix`.  
 *(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
 
 ### Run Automated Verification (Windows + WSL2 Wine 9.0 + `/O2` + VSIX + Diagnostics)
 ```bat
-python C:\Learning\wine-dll-debugger\tools\run_all_tests.py --tier core --jobs 8   # 160 handcrafted cases (~24s)
-python C:\Learning\wine-dll-debugger\tools\run_all_tests.py --tier full --jobs 8   # 1,962 cases (~2.7m)
+python tools\run_all_tests.py --tier core --jobs 8   # 160 handcrafted cases (~24s)
+python tools\run_all_tests.py --tier full --jobs 8   # 1,962 cases (~2.7m)
 ```
 
 ---
@@ -112,25 +112,25 @@ tools/
    - Wine does not ship Microsoft Debug CRT DLLs (`ucrtbased.dll`, `VCRUNTIME140D.dll`); static CRT makes `dbg_agent.exe` and test binaries self-contained on Linux Wine and Android Wine.
    - `/Z7` avoids `mspdbsrv.exe` IPC errors while `/DEBUG:FULL` still emits full `.pdb` files.
 3. **Zero-registration DIA loading (`adapter/dia_symbols.cpp`):** `msdia140.dll` is loaded via `LoadLibraryW` + `DllGetClassObject` from `dbg_adapter.exe`'s directory so `regsvr32` / admin rights are never required.
-4. **Multi-process `(pid, baseAddress)` keying (`agent/debug_session.cpp`, `adapter/dia_symbols.cpp`):** Under Wine, both `test_launcher.exe` and spawned `test_host.exe` load at `0x140000000`. All modules, breakpoints, and memory reads are keyed by PID. When a launcher exits while child processes remain, `CleanupProcess` removes only the launcher and keeps the session alive.
-5. **`EXCEPTION_BREAKPOINT` handler order (`agent/debug_session.cpp`):**
+4. **Multi-process `(pid, baseAddress)` keying (`agent/debug_session.inl`, `adapter/dia_symbols.cpp`):** Under Wine, both `test_launcher.exe` and spawned `test_host.exe` load at `0x140000000`. All modules, breakpoints, and memory reads are keyed by PID. When a launcher exits while child processes remain, `CleanupProcess` removes only the launcher and keeps the session alive.
+5. **`EXCEPTION_BREAKPOINT` handler order (`agent/debug_session.inl`):**
    1. `proc->pauseRequested` → `StopReason::Pause`
    2. `proc->breakpoints.find(excAddr)` (active user/internal BP, with mid-rearm sibling guard)
    3. `!proc->sawInitialBreakpoint` → `Entry` / child `TargetDllLoaded` (MUST come *after* step 2 so during `DebugActiveProcess` attach, a worker thread hitting a bound DLL BP before `ntdll!DbgUiRemoteBreakin` isn't swallowed as `Entry`)
    4. `proc->recentlyRemovedBreakpoints` + restored byte check → silently rewind `RIP` and continue stale multi-thread breakpoint hits.
-6. **`StepRange` prolog & recursion safety (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Never detect a `CALL` solely via `ctx.Rsp < startRsp` (breaks on function prologs like `main()` executing `sub rsp, 0x180`). Verify `(outsideFunc || ctx.Rip == rangeFuncStart)`, `ctx.Rsp + 8 == prevRsp`, and `retAddr ∈ [funcStart, funcEnd)`. Save `rangeCallRsp = rangePrevRsp`; when `rangeTempBpAddr` hits with `ctx.Rsp < rangeCallRsp` (an inner recursive frame returning to the same `retAddr`), silently step past and re-arm until `ctx.Rsp >= rangeCallRsp`.
-7. **DLL unload/reload breakpoint lifecycle (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** On `UNLOAD_DLL_DEBUG_EVENT`, the agent purges breakpoints inside `[base, base + imageSize)` and includes `imageSize` in `EvtModuleUnload`; the adapter resets `verified = false` on matching source/function breakpoints so a subsequent `LoadLibrary` automatically re-binds them.
-8. **Benign first-chance exception suppression (`agent/debug_session.cpp`):** Always auto-continue first-chance `0x406D1388` (`SetThreadName`), `0xE06D7363` (MSVC C++ `throw` — uncaught exceptions still break on second-chance), and `0x40010006`/`0x4001000A` (`OutputDebugString`) even when `targetDlls=""` (unfiltered mode).
+6. **`StepRange` prolog & recursion safety (`agent/debug_session.inl`, `adapter/dap_server.inl`):** Never detect a `CALL` solely via `ctx.Rsp < startRsp` (breaks on function prologs like `main()` executing `sub rsp, 0x180`). Verify `(outsideFunc || ctx.Rip == rangeFuncStart)`, `ctx.Rsp + 8 == prevRsp`, and `retAddr ∈ [funcStart, funcEnd)`. Save `rangeCallRsp = rangePrevRsp`; when `rangeTempBpAddr` hits with `ctx.Rsp < rangeCallRsp` (an inner recursive frame returning to the same `retAddr`), silently step past and re-arm until `ctx.Rsp >= rangeCallRsp`.
+7. **DLL unload/reload breakpoint lifecycle (`agent/debug_session.inl`, `adapter/dap_server.inl`):** On `UNLOAD_DLL_DEBUG_EVENT`, the agent purges breakpoints inside `[base, base + imageSize)` and includes `imageSize` in `EvtModuleUnload`; the adapter resets `verified = false` on matching source/function breakpoints so a subsequent `LoadLibrary` automatically re-binds them.
+8. **Benign first-chance exception suppression (`agent/debug_session.inl`):** Always auto-continue first-chance `0x406D1388` (`SetThreadName`), `0xE06D7363` (MSVC C++ `throw` — uncaught exceptions still break on second-chance), and `0x40010006`/`0x4001000A` (`OutputDebugString`) even when `targetDlls=""` (unfiltered mode).
 9. **Comment/blank-line breakpoint snapping (`adapter/dia_symbols.cpp`):** DIA's `findLinesByLinenum` snaps backward; `ResolveSourceLine` probes forward up to +15 lines so breakpoints snap forward like native Visual Studio.
 10. **Visual Studio `DebugAdapterHost` & VSCT quirks:**
     - `launch.json` MUST include `"languageMappings"` with C++ GUID `3A12D0B7-C26C-11D0-B442-00A0244A1DD2`, otherwise VS never sends `setBreakpoints` for `.cpp` files.
     - `stopOnEntry` MUST emit DAP `"reason": "step"` (VS `DebugAdapterHost` auto-continues `"reason": "entry"`).
     - Visual Studio's **Debug** menu in VSCT is `guidVSDebugGroup` (`{C9DD4A58-47FB-11D2-83E7-00C04F9902C1}`) / `IDM_DEBUG_MENU` (`0x0401`), **not** `guidSHLMainMenu`.
-11. **Deadlock-aware `Pause` & micro-pause latch (`adapter/dap_server.cpp`, `agent/debug_session.cpp`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL. If `Pause()` arrives while the agent is in an internal micro-pause (`TargetDllLoaded` / `Entry`), `m_pendingBreakOnResume` latches it and fires `DebugBreakProcess` immediately on `Continue()`.
-12. **Clean `Detach()` drain (`agent/debug_session.cpp`, Protocol v3):** Unpatching `0xCC` bytes and immediately calling `DebugActiveProcessStop` leaves queued sibling `0xCC` hits or in-flight `ntdll!DbgUiRemoteBreakin` threads unhandled, crashing the detached target with `0x80000003`. `Detach()` records removed BPs in `recentlyRemovedBreakpoints`, resumes threads, continues the debug event, drains queued debug events for up to 150 ms (rewinding stale `0xCC` `RIP`s), then calls `DebugSetProcessKillOnExit(FALSE)` + `DebugActiveProcessStop(pid)`.
-13. **Fast-launcher child-spawn grace poll (`agent/debug_session.cpp`):** When a fast launcher calls `CreateProcess` and exits before `WaitForDebugEvent` delivers the child's `CREATE_PROCESS_DEBUG_EVENT`, `EXIT_PROCESS_DEBUG_EVENT` empties `m_processes` prematurely. When `m_followChildren && !m_terminating`, the debug loop polls for up to 150 ms for a queued child `CREATE_PROCESS_DEBUG_EVENT` before emitting `EvtProcessExit`.
+11. **Deadlock-aware `Pause` & micro-pause latch (`adapter/dap_server.inl`, `agent/debug_session.inl`):** `DebugBreakProcess` creates a temporary `ntdll!DbgBreakPoint` thread. On `Pause`, `dap_server.cpp` scans non-break threads first for top-frame target code, then unwinds up to 8 frames to focus any thread blocked inside a Win32/Vulkan syscall called from a target DLL. If `Pause()` arrives while the agent is in an internal micro-pause (`TargetDllLoaded` / `Entry`), `m_pendingBreakOnResume` latches it and fires `DebugBreakProcess` immediately on `Continue()`.
+12. **Clean `Detach()` drain (`agent/debug_session.inl`, Protocol v3):** Unpatching `0xCC` bytes and immediately calling `DebugActiveProcessStop` leaves queued sibling `0xCC` hits or in-flight `ntdll!DbgUiRemoteBreakin` threads unhandled, crashing the detached target with `0x80000003`. `Detach()` records removed BPs in `recentlyRemovedBreakpoints`, resumes threads, continues the debug event, drains queued debug events for up to 150 ms (rewinding stale `0xCC` `RIP`s), then calls `DebugSetProcessKillOnExit(FALSE)` + `DebugActiveProcessStop(pid)`.
+13. **Fast-launcher child-spawn grace poll (`agent/debug_session.inl`):** When a fast launcher calls `CreateProcess` and exits before `WaitForDebugEvent` delivers the child's `CREATE_PROCESS_DEBUG_EVENT`, `EXIT_PROCESS_DEBUG_EVENT` empties `m_processes` prematurely. When `m_followChildren && !m_terminating`, the debug loop polls for up to 150 ms for a queued child `CREATE_PROCESS_DEBUG_EVENT` before emitting `EvtProcessExit`.
 14. **`/O2` live-range locals, inlinees & snap bounds (`adapter/dia_symbols.cpp`):** Use `findChildrenExByVA(..., frame.rip)` instead of `findChildren(SymTagData)` so `/O2` variables in `XMM0..15` (`CV_AMD64_XMM0L` / `XMM0_0`) and 8/16-bit GPRs read live register values instead of unwritten shadow stack slots. Always enforce `actualLine >= line && actualLine <= line + 15` on BOTH `findLinesByLinenum` AND `findInlineeLinesByLinenum` so `/O2` breakpoints never jump >100 lines into unrelated functions.
-15. **Ref-counted user vs internal breakpoints (`agent/debug_session.cpp`, `adapter/dap_server.cpp`):** Internal BPs (`stopOnEntry`, `StepOut` temp BPs) pass `isInternal = true` on removal so clearing them never deletes a co-located user breakpoint.
+15. **Ref-counted user vs internal breakpoints (`agent/debug_session.inl`, `adapter/dap_server.inl`):** Internal BPs (`stopOnEntry`, `StepOut` temp BPs) pass `isInternal = true` on removal so clearing them never deletes a co-located user breakpoint.
 16. **Pooled agent pipe hygiene (`tools/tests_matrix.py`, `tools/run_all_tests.py`):** Never attach `stderr=subprocess.PIPE` to a persistent `dbg_agent.exe` without a reader thread—Windows' 4 KB anonymous pipe fills up after ~5 sessions and deadlocks the debug loop (`DEVNULL` is required). Under WSL2, poll TCP readiness before launching and terminate Wine agents with `wsl -- pkill -f "dbg_agent.exe --port <port>"` since killing `wsl.exe` leaves the Linux Wine process running.
 17. **Orphaned Trap Flag & symbol-less stepping hygiene (`B26`, `B27`):** Whenever `ClearRangeStep()` or a queued sibling `0xCC` breakpoint cancels an active step, always clear `Arch::SetSingleStep(regs, false)` (`EFlags.TF`) so the thread never fires an unhandled `EXCEPTION_SINGLE_STEP` after `Continue()`. When `next`/`stepIn` starts inside a symbol-less module (`startFile.empty()`), stop cleanly after 1 instruction step rather than spinning 256 frozen single-steps inside OS exception dispatchers.
 
@@ -145,7 +145,7 @@ Suggested implementation order:
    - Carry arch-tagged register blobs in `GetRegs` and `EvtStopped`.
 2. **ARM64EC PE Code-Map Inspection (`agent/pe_inspector.cpp`):**
    - Read `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG` → `CHPEMetadataPointer` → `IMAGE_ARM64EC_METADATA` (`CodeMap`, `CodeMapCount`) to classify any RVA in a loaded module as **x64 emulated code** vs **ARM64EC native code** (crucial because an ARM64EC process runs x64 game code calling into native ARM64EC `d3d12.dll` code!).
-3. **ARM64EC Breakpoints & Stepping (`agent/debug_session.cpp`):**
+3. **ARM64EC Breakpoints & Stepping (`agent/debug_session.inl`):**
    - Use `0xCC` (1 byte) for x64 code ranges and `0xD43E0000` (`BRK #0xF000`, 4 bytes, little-endian) for ARM64EC native code ranges; save/restore 4 bytes accordingly and mask all 4 bytes in `ReadMemory`.
    - Use `ARM64EC_NT_CONTEXT` / `CONTEXT_ARM64` when compiled for ARM64EC (`#if defined(_M_ARM64EC) || defined(_M_ARM64)`).
    - Hardware single-step on ARM64 uses `CPSR` bit 21 (`SS` / `0x00200000`) — verify behavior under Android Wine; if Wine ARM64 doesn't forward `CPSR.SS`, implement a lightweight ARM64 next-PC decoder (`B`, `BL`, `BR`, `BLR`, `RET`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `B.cond`) with one-shot `BRK #0xF000` software stepping.

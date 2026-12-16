@@ -1,10 +1,11 @@
 import os
+import shlex
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(__file__))
-from e2e_test import DapClient, find_line
+from e2e_test import DapClient, find_line, to_wsl_path, to_wine_z_path
 
 
 def main():
@@ -16,8 +17,8 @@ def main():
     log_path = os.path.join(root, "build", "e2e_wine_dap.log")
 
     port = 47125
-    wine_bin_dir_linux = "/mnt/c/Learning/wine-dll-debugger/build/bin/Debug"
-    wine_bin_dir_win = r"Z:\mnt\c\Learning\wine-dll-debugger\build\bin\Debug"
+    wine_bin_dir_linux = to_wsl_path(bin_dir)
+    wine_bin_dir_win = to_wine_z_path(bin_dir)
     wine_launcher_exe = wine_bin_dir_win + r"\test_launcher.exe"
 
     exe_bp_line = find_line(test_host_cpp, "uint64_t resHandle = device->CreateCommittedResource(&texDesc);")
@@ -31,7 +32,7 @@ def main():
             "--",
             "bash",
             "-lc",
-            f"cd {wine_bin_dir_linux} && WINEDEBUG=-all wine dbg_agent.exe --port {port}",
+            f"cd {shlex.quote(wine_bin_dir_linux)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

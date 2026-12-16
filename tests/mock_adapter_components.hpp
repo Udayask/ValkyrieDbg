@@ -100,6 +100,15 @@ public:
         });
     }
 
+    // DapServerT sends the DAP response *before* issuing SingleStep/StepRange (so `stopped`
+    // can never overtake the response), so tests must wait rather than read the vectors directly.
+    bool WaitForSingleStepCount(size_t n, int timeoutMs = 1500) {
+        std::unique_lock<std::mutex> lk(m_mtx);
+        return m_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+            return singleStepCalls.size() >= n;
+        });
+    }
+
     bool WaitForSetBpCount(size_t n, int timeoutMs = 1500) {
         std::unique_lock<std::mutex> lk(m_mtx);
         return m_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
