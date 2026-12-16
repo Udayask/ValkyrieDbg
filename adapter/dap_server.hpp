@@ -200,6 +200,7 @@ private:
     std::string m_stepStartFile;
     uint32_t m_stepStartLine = 0;
     uint64_t m_stepStartSp = 0;
+    uint64_t m_stepOutCallerSp = 0;  // native ARM64 StepOut: SP of the caller frame once the callee has returned
     uint64_t m_stepStartFuncVA = 0;
     uint64_t m_tempStepBpAddr = 0;
     int m_stepCount = 0;

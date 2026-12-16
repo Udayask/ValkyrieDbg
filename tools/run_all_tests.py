@@ -1301,6 +1301,14 @@ def tc65_vsix_bundle_integrity():
         assert "ValkyrieDbg" in manifest and "[17.0,19.0)" in manifest
         assert zf.read("Native/dbg_adapter.exe") == open(ADAPTER_EXE, "rb").read()
         assert zf.read("Native/dbg_agent.exe") == open(AGENT_EXE, "rb").read()
+        # Native ARM64EC agent (tools\build_arm64ec.bat). The VSIX build only warns when it's missing, so check
+        # it whenever the ARM64EC build exists here.
+        ec_agent = os.path.join(ROOT, "build-arm64ec", "bin", "Release", "dbg_agent.exe")
+        if os.path.isfile(ec_agent):
+            assert "Native/ARM64EC/dbg_agent.exe" in zf.namelist(), "VSIX is missing Native/ARM64EC/dbg_agent.exe"
+            ec = zf.read("Native/ARM64EC/dbg_agent.exe")
+            assert ec == open(ec_agent, "rb").read(), "Native/ARM64EC/dbg_agent.exe differs from build-arm64ec"
+            assert ec != zf.read("Native/dbg_agent.exe")
 
 
 # ==============================================================================
@@ -1668,17 +1676,59 @@ ANDROID_KNOWN_FAILURES = {
     "149.": "same as 59: breakpoint inside DllMain is swallowed by the loader's SEH (no first-chance event)",
     "62.": "FEX does not fault on integer divide-by-zero (the access-violation half works, second-chance only)",
     "157.": "FEX raises no debug event for stack overflow / ud2 (the uncaught C++ throw half works)",
-    "152.": "ntdll is native ARM64 code in an ARM64EC process; the x64 .pdata unwinder stops at the first ntdll frame (Stage 3: ARM64 unwinding)",
     "63.": "DebugBreakProcess while a thread spins in emulated x64 code terminates the target (exit 0, no debug event); pausing a thread that sits in a syscall works",
     "64.": "flaky (~50%): freezing siblings for the step-over-BP deadlocks when a sibling is mid-dispatch of its own int3 (2nd-chance): "
            "NtSuspendThread blocks the agent, or the stepper blocks in ntdll on a lock the frozen sibling holds",
 }
 
 
+# FEX behaviors of *emulated x64 debuggee code*. With VALK_WINE_HARNESS=arm64ec the debuggee DLLs are ARM64EC and
+# run natively, so these cases are expected to pass (the remaining ones involve the x64 test_host/launcher/noexp).
+EMULATED_DEBUGGEE_ONLY = {"59.", "62.", "63.", "157."}
+
+
 def known_failure_reason(name):
     if not wine_target.IS_ANDROID:
         return None
-    return ANDROID_KNOWN_FAILURES.get(name.split()[0])
+    key = name.split()[0]
+    if wine_target.WINE_HARNESS == "arm64ec" and key in EMULATED_DEBUGGEE_ONLY:
+        return None
+    return ANDROID_KNOWN_FAILURES.get(key)
+
+
+# --tier wine-ec: the wine tier on the phone in every agent/harness combination that matters for ARM64EC
+# (wine_target reads its env at import time, so each combination is a child run of this script).
+WINE_EC_COMBOS = [("x64", "x64"), ("arm64ec", "x64"), ("arm64ec", "arm64ec")]  # (VALK_ANDROID_AGENT, VALK_WINE_HARNESS)
+
+
+def run_wine_ec(args):
+    results = []
+    t0 = time.perf_counter()
+    for agent, harness in WINE_EC_COMBOS:
+        env = dict(os.environ, VALK_WINE_TARGET="android", VALK_ANDROID_AGENT=agent, VALK_WINE_HARNESS=harness,
+                   PYTHONUNBUFFERED="1")
+        cmd = [sys.executable, os.path.abspath(__file__), "--tier", "wine", "--jobs", str(args.jobs)]
+        if args.fail_fast:
+            cmd.append("--fail-fast")
+        if args.filter:
+            cmd.append(args.filter)
+        print(f"\n##### wine-ec: agent={agent} harness={harness} #####", flush=True)
+        summary = ""
+        with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                              encoding="utf-8", errors="replace") as p:
+            for line in p.stdout:
+                print(line, end="", flush=True)
+                if line.startswith("=== SUMMARY"):
+                    summary = line.strip()
+            rc = p.wait()
+        results.append((agent, harness, rc, summary))
+        if rc != 0 and args.fail_fast:
+            break
+    print(f"\n=== WINE-EC SUMMARY ({time.perf_counter() - t0:.0f}s) ===")
+    for agent, harness, rc, summary in results:
+        print(f"  agent={agent:8s} harness={harness:8s} {'OK  ' if rc == 0 else 'FAIL'} {summary}")
+    if any(rc != 0 for *_, rc, _ in results) or len(results) != len(WINE_EC_COMBOS):
+        sys.exit(1)
 
 
 def _run_one(name, fn):
@@ -1701,8 +1751,10 @@ def _run_one(name, fn):
 def main():
     parser = argparse.ArgumentParser(description="ValkyrieDbg Automated Test Suite (Smoke / Core 160 / Wine / Soak / Full ~2000+ Matrix)")
     parser.add_argument("filter", nargs="?", default="", help="Optional case-insensitive substring filter")
-    parser.add_argument("--tier", choices=["unit", "smoke", "core", "wine", "soak", "matrix", "full"], default="core",
-                        help="Test tier to execute (default: core = 161 handcrafted + unit tests)")
+    parser.add_argument("--tier", choices=["unit", "smoke", "core", "wine", "wine-ec", "soak", "matrix", "full"],
+                        default="core",
+                        help="Test tier to execute (default: core = 161 handcrafted + unit tests; wine-ec = the wine "
+                             "tier on Android for agent/harness x64/x64, arm64ec/x64, arm64ec/arm64ec)")
     parser.add_argument("--jobs", type=int, default=8, help="Parallel worker threads (default: 8)")
     parser.add_argument("--list-counts", action="store_true", help="Print test counts per tier and exit")
     parser.add_argument("--fail-fast", action="store_true", help="Stop submitting/reporting after first failure")
@@ -1711,6 +1763,12 @@ def main():
     if args.list_counts:
         for t in ("unit", "smoke", "core", "wine", "soak", "matrix", "full"):
             print(f"  tier={t:8s}: {len(select_tests(t, args.filter)):5d} cases")
+        print(f"  tier={'wine-ec':8s}: {len(WINE_EC_COMBOS) * len(select_tests('wine', args.filter)):5d} cases "
+              f"({len(WINE_EC_COMBOS)} x wine, Android)")
+        return
+
+    if args.tier == "wine-ec":
+        run_wine_ec(args)
         return
 
     selected = select_tests(args.tier, args.filter)

@@ -475,9 +475,33 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
         auto* proc = ResolveProcess(ev.pid);
         if (!proc) break;
 
-        const uint32_t code = ev.exceptionCode;
+        uint32_t code = ev.exceptionCode;
         const uint64_t excAddr = ev.exceptionAddress;
         const bool firstChance = ev.firstChance;
+
+        // Software single-step BRK (native ARM64EC code): the stepping thread arriving at one of the planted
+        // successors IS the single-step trap, so convert it and let the single-step logic below handle it.
+        bool softOwned = false;
+        if (code == kExcCodeBreakpoint && proc->softStepTid != 0 && IsSoftStepAddr(*proc, excAddr, &softOwned)) {
+            auto tIt = proc->threads.find(ev.tid);
+            Registers regs{};
+            bool gotCtx = (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle) &&
+                           m_backend.GetThreadRegs(tIt->second.handle, regs, false));
+            if (gotCtx) {
+                Arch::SetIp(regs, excAddr);
+                m_backend.SetThreadRegs(tIt->second.handle, regs);
+            }
+            if (ev.tid == proc->softStepTid) {
+                proc->lastStepCallRet = proc->softStepCallRet;
+                CancelSoftStep(*proc);
+                code = kExcCodeSingleStep;
+            } else if (softOwned) {
+                // A sibling ran into a transient step BRK: re-execute the original instruction once it is gone.
+                outContinueStatus = ContinueDisposition::Handled;
+                outShouldPause = false;
+                break;
+            }
+        }
 
         if (code == kExcCodeBreakpoint) {
             if (proc->pauseRequested) {
@@ -519,10 +543,9 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         // In a recursive call, inner frames return to the exact same retAddr with a deeper SP
                         if (gotCtx && proc->rangeCallSp != 0 && Arch::GetSp(regs) < proc->rangeCallSp &&
                             !bpIt->second.userVisible) {
-                            PatchBreakpointBytes(*proc, excAddr, bpIt->second.originalBytes);
+                            PatchBreakpointBytes(*proc, excAddr, bpIt->second.Original());
                             SuspendOtherThreads(*proc, ev.tid);
-                            Arch::SetSingleStep(regs, true);
-                            m_backend.SetThreadRegs(tIt->second.handle, regs);
+                            ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
                             proc->rearmBpAddr = excAddr;
                             proc->rearmThreadId = ev.tid;
                             proc->rearmResumeAfter = true;
@@ -543,8 +566,7 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                             if (proc->rangeFreezeOthers) {
                                 SuspendOtherThreads(*proc, ev.tid);
                             }
-                            Arch::SetSingleStep(regs, true);
-                            m_backend.SetThreadRegs(tIt->second.handle, regs);
+                            ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
                             outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
                             break;
@@ -563,11 +585,10 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         break;
                     } else if (!bpIt->second.userVisible) {
                         // Another thread hit our internal StepRange return BP: step it past silently
-                        PatchBreakpointBytes(*proc, excAddr, bpIt->second.originalBytes);
+                        PatchBreakpointBytes(*proc, excAddr, bpIt->second.Original());
                         SuspendOtherThreads(*proc, ev.tid);
                         if (gotCtx) {
-                            Arch::SetSingleStep(regs, true);
-                            m_backend.SetThreadRegs(tIt->second.handle, regs);
+                            ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
                         }
                         proc->rearmBpAddr = excAddr;
                         proc->rearmThreadId = ev.tid;
@@ -579,6 +600,7 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                 }
 
                 ClearRangeStep(*proc);
+                CancelSoftStep(*proc);
                 if (gotCtx && Arch::IsSingleStepEnabled(regs)) {
                     Arch::SetSingleStep(regs, false);
                     m_backend.SetThreadRegs(tIt->second.handle, regs);
@@ -627,11 +649,23 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
             }
 
             // Stale multi-thread breakpoint: another thread hit the BP opcode before removal completed
-            std::array<std::byte, Arch::kBreakpointSize> curBytes{};
-            auto bpOp = Arch::BreakpointBytes();
+            BreakpointRecord probe{};
+            probe.native = IsNativeCodeAt(*proc, excAddr);
+            // Outside every image either opcode may have been planted (soft-step successors use BRK there).
+            const bool eitherOpcode = !probe.native && IsNativeCodeAt(*proc, excAddr, /*outsideModules=*/true);
+            auto bpOp = OpcodeFor(probe);
+            std::array<std::byte, kMaxBpSize> curStore{};
+            std::span<std::byte> curBytes(curStore.data(), bpOp.size());
             bool isStillBpOpcode = false;
             if (proc->recentlyRemovedBreakpoints.count(excAddr) && ReadCodeBytes(*proc, excAddr, curBytes)) {
                 isStillBpOpcode = std::equal(curBytes.begin(), curBytes.end(), bpOp.begin());
+                if (!isStillBpOpcode && eitherOpcode) {
+                    probe.native = true;
+                    auto nativeOp = OpcodeFor(probe);
+                    std::span<std::byte> nativeBytes(curStore.data(), nativeOp.size());
+                    isStillBpOpcode = ReadCodeBytes(*proc, excAddr, nativeBytes) &&
+                                      std::equal(nativeBytes.begin(), nativeBytes.end(), nativeOp.begin());
+                }
                 if (!isStillBpOpcode) {
                     auto tIt = proc->threads.find(ev.tid);
                     if (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle)) {
@@ -647,7 +681,21 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                 }
             }
 
-            // Explicit DebugBreak() in target code
+            // Explicit DebugBreak() in target code. ARM64 BRK does not advance PC (x64 int3 does): step past it
+            // so that continuing does not re-execute it forever.
+            if constexpr (requires { Arch::NativeBreakpointBytes(); }) {
+                std::array<std::byte, Arch::kNativeBreakpointSize> cur{};
+                auto tIt = proc->threads.find(ev.tid);
+                if (IsNativeCodeAt(*proc, excAddr) && ReadCodeBytes(*proc, excAddr, std::span<std::byte>(cur)) &&
+                    std::equal(cur.begin(), cur.end(), Arch::NativeBreakpointBytes().begin()) &&
+                    tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle)) {
+                    Registers regs{};
+                    if (m_backend.GetThreadRegs(tIt->second.handle, regs, false) && Arch::GetIp(regs) == excAddr) {
+                        Arch::SetIp(regs, excAddr + Arch::kNativeBreakpointSize);
+                        m_backend.SetThreadRegs(tIt->second.handle, regs);
+                    }
+                }
+            }
             StoppedInfo stop{};
             stop.reason = StopReason::Breakpoint;
             stop.pid = ev.pid;
@@ -664,7 +712,7 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
             if (proc->rearmBpAddr != 0 && ev.tid == proc->rearmThreadId) {
                 auto bpIt = proc->breakpoints.find(proc->rearmBpAddr);
                 if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-                    PatchBreakpointBytes(*proc, proc->rearmBpAddr, Arch::BreakpointBytes());
+                    PatchBreakpointBytes(*proc, proc->rearmBpAddr, OpcodeFor(bpIt->second));
                 }
                 bool resumeAfter = proc->rearmResumeAfter;
                 proc->rearmBpAddr = 0;
@@ -710,13 +758,17 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                     bool isRecursiveEntry =
                         (proc->rangeFuncEnd > proc->rangeFuncStart && ip == proc->rangeFuncStart);
 
-                    // Detect CALL (or direct recursive call): SP dropped by 8 and [SP] holds return addr in func
-                    if (proc->rangeStepOver && (outsideFunc || isRecursiveEntry) && sp + 8 == proc->rangePrevSp) {
-                        uint64_t retAddr = 0;
-                        size_t rd = 0;
+                    // Detect CALL (or direct recursive call). x64: SP dropped by 8 and [SP] holds the return
+                    // address in func. ARM64 (software step): the decoder saw BL/BLR and knows the return address.
+                    const uint64_t armCallRet = proc->lastStepCallRet;
+                    proc->lastStepCallRet = 0;
+                    if (proc->rangeStepOver && (outsideFunc || isRecursiveEntry) &&
+                        (armCallRet != 0 || sp + 8 == proc->rangePrevSp)) {
+                        uint64_t retAddr = armCallRet;
+                        size_t rd = sizeof(retAddr);
                         std::span<std::byte> retSpan(reinterpret_cast<std::byte*>(&retAddr), sizeof(retAddr));
                         bool validRet =
-                            m_backend.ReadMemory(proc->hProcess, sp, retSpan, rd) &&
+                            (armCallRet != 0 || m_backend.ReadMemory(proc->hProcess, sp, retSpan, rd)) &&
                             rd == sizeof(retAddr) && retAddr != 0 &&
                             (proc->rangeFuncEnd <= proc->rangeFuncStart ||
                              (retAddr >= proc->rangeFuncStart && retAddr < proc->rangeFuncEnd));
@@ -735,13 +787,12 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                     if (!outsideLine && proc->rangeStepCount < kRangeStepBudget) {
                         // B33: a REP string instruction traps once per ITERATION under TF (a 1 MB memset
                         // is a million traps). Run it to completion behind an internal BP instead.
-                        if (TrySkipRepeatedStringOp(*proc, ev.tid, ip, regs)) {
+                        if (!IsNativeCodeAt(*proc, ip) && TrySkipRepeatedStringOp(*proc, ev.tid, ip, regs)) {
                             outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
                             break;
                         }
-                        Arch::SetSingleStep(regs, true);
-                        m_backend.SetThreadRegs(tIt->second.handle, regs);
+                        ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
                         outContinueStatus = ContinueDisposition::Handled;
                         outShouldPause = false;
                         break;
@@ -957,41 +1008,175 @@ bool DebugSessionT<Traits>::PatchBreakpointBytes(ProcessRecord& proc, uint64_t a
 }
 
 template <AgentTraits Traits>
-bool DebugSessionT<Traits>::ReadCodeBytes(ProcessRecord& proc, uint64_t addr,
-                                          std::array<std::byte, Arch::kBreakpointSize>& outBytes) {
+bool DebugSessionT<Traits>::ReadCodeBytes(ProcessRecord& proc, uint64_t addr, std::span<std::byte> outBytes) {
     if (!HasHandle(proc.hProcess)) {
         return false;
     }
     size_t rd = 0;
-    return m_backend.ReadMemory(proc.hProcess, addr, std::span<std::byte>(outBytes), rd) &&
-           rd == Arch::kBreakpointSize;
+    return m_backend.ReadMemory(proc.hProcess, addr, outBytes, rd) && rd == outBytes.size();
+}
+
+// True when `addr` lies in native ARM64EC/ARM64 code of a hybrid image (and this arch can patch it).
+// `outsideModules` is the answer for an address no loaded image covers (e.g. JIT code reached by a soft step).
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::IsNativeCodeAt(const ProcessRecord& proc, uint64_t addr, bool outsideModules) const {
+    if constexpr (requires { Arch::NativeBreakpointBytes(); }) {
+        for (const auto& [base, mod] : proc.modules) {
+            if (addr >= base && addr - base < mod.imageSize) {
+                return !mod.codeRanges.empty() &&
+                       IsNativeArm64Code(CodeKindAtRva(mod.codeRanges, static_cast<uint32_t>(addr - base)));
+            }
+        }
+        return outsideModules;
+    }
+    (void)proc;
+    (void)addr;
+    (void)outsideModules;
+    return false;
 }
 
 template <AgentTraits Traits>
-bool DebugSessionT<Traits>::InstallInternalBp(ProcessRecord& proc, uint64_t addr) {
+std::span<const std::byte> DebugSessionT<Traits>::OpcodeFor(const BreakpointRecord& rec) {
+    if constexpr (requires { Arch::NativeBreakpointBytes(); }) {
+        if (rec.native) return Arch::NativeBreakpointBytes();
+    }
+    return Arch::BreakpointBytes();
+}
+
+// Picks the opcode for `addr` (x64 0xCC, or ARM64 BRK inside native hybrid code) and saves the bytes it covers.
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::PrepareBreakpointRecord(ProcessRecord& proc, uint64_t addr, BreakpointRecord& rec,
+                                                    bool nativeOutsideModules) {
+    rec.address = addr;
+    rec.native = IsNativeCodeAt(proc, addr, nativeOutsideModules);
+    rec.size = static_cast<uint8_t>(OpcodeFor(rec).size());
+    return ReadCodeBytes(proc, addr, std::span<std::byte>(rec.originalBytes.data(), rec.size));
+}
+
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::InstallInternalBp(ProcessRecord& proc, uint64_t addr, bool nativeOutsideModules) {
     auto it = proc.breakpoints.find(addr);
     if (it != proc.breakpoints.end()) {
         it->second.isInternal = true;
         if (!it->second.active) {
-            PatchBreakpointBytes(proc, addr, Arch::BreakpointBytes());
+            PatchBreakpointBytes(proc, addr, OpcodeFor(it->second));
             it->second.active = true;
         }
         return true;
     }
-    std::array<std::byte, Arch::kBreakpointSize> orig{};
-    if (!ReadCodeBytes(proc, addr, orig) || !PatchBreakpointBytes(proc, addr, Arch::BreakpointBytes())) {
+    BreakpointRecord rec{};
+    if (!PrepareBreakpointRecord(proc, addr, rec, nativeOutsideModules) ||
+        !PatchBreakpointBytes(proc, addr, OpcodeFor(rec))) {
         return false;
     }
-    BreakpointRecord rec{};
     rec.id = m_nextBpId++;
-    rec.address = addr;
-    rec.originalBytes = orig;
     rec.isInternal = true;
     rec.userVisible = false;
     rec.active = true;
     proc.breakpoints[addr] = rec;
     proc.recentlyRemovedBreakpoints.erase(addr);
     return true;
+}
+
+// Code bytes as the program sees them: active BP opcodes replaced by the bytes they cover.
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::ReadOriginalCode(ProcessRecord& proc, uint64_t addr, std::span<std::byte> out,
+                                             size_t& outRead) {
+    outRead = 0;
+    if (!HasHandle(proc.hProcess) || !m_backend.ReadMemory(proc.hProcess, addr, out, outRead) || outRead == 0) {
+        return false;
+    }
+    const uint64_t end = addr + outRead;
+    for (const auto& [bpAddr, bp] : proc.breakpoints) {
+        if (!bp.active) continue;
+        for (size_t i = 0; i < bp.size; ++i) {
+            if (bpAddr + i >= addr && bpAddr + i < end) out[static_cast<size_t>(bpAddr + i - addr)] = bp.originalBytes[i];
+        }
+    }
+    return true;
+}
+
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::IsSoftStepAddr(const ProcessRecord& proc, uint64_t addr, bool* outOwned) const {
+    for (uint32_t i = 0; i < proc.softStepCount; ++i) {
+        if (proc.softStepAddrs[i] == addr) {
+            if (outOwned) *outOwned = proc.softStepOwned[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+template <AgentTraits Traits>
+void DebugSessionT<Traits>::CancelSoftStep(ProcessRecord& proc) {
+    for (uint32_t i = 0; i < proc.softStepCount; ++i) {
+        if (proc.softStepOwned[i]) RemoveInternalBp(proc, proc.softStepAddrs[i]);
+    }
+    proc.softStepTid = 0;
+    proc.softStepCount = 0;
+    proc.softStepAddrs = {};
+    proc.softStepOwned = {};
+    proc.softStepCallRet = 0;
+}
+
+// Arms a single instruction step of `tid`. x64 code: Trap Flag. Native ARM64EC/ARM64 code: the Trap Flag would
+// kill the thread under Wine/FEX, so decode the instruction and plant temporary BRKs on all its successors; the
+// first one the thread reaches is converted into a single-step event (HandleDebugEvent).
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::ArmSingleStep(ProcessRecord& proc, uint32_t tid, ThreadHandle hThread, Registers& regs) {
+    proc.lastStepCallRet = 0;
+    if constexpr (requires(const Registers& r, uint64_t& v) {
+                      Arch::NativeBreakpointBytes();
+                      { Arch::Arm64EcGpr(r, 0u, v) } -> std::convertible_to<bool>;
+                  }) {
+        const uint64_t ip = Arch::GetIp(regs);
+        if (IsNativeCodeAt(proc, ip)) {
+            CancelSoftStep(proc);
+            Registers full = regs;
+            m_backend.GetThreadRegs(hThread, full, true);
+            std::array<uint32_t, 17> code{};
+            size_t rd = 0;
+            std::span<std::byte> raw(reinterpret_cast<std::byte*>(code.data()), sizeof(code));
+            uint64_t highest = Arch::GetSp(full);
+            for (const auto& [base, mod] : proc.modules) highest = std::max<uint64_t>(highest, base + mod.imageSize);
+            const uint64_t vaMask = arm64::VaMaskFor(highest);  // strips PAC signatures from BRAA/RETAA targets
+            arm64::Successors next{};
+            bool decoded = ReadOriginalCode(proc, ip, raw, rd) && rd >= 4 &&
+                           arm64::DecodeSuccessors(ip, std::span<const uint32_t>(code.data(), rd / 4),
+                                                   [&](unsigned n, uint64_t& v) { return Arch::Arm64EcGpr(full, n, v); },
+                                                   next, vaMask);
+            if (!decoded) {
+                // Target register not visible through the ARM64EC context (x13/x14/x18/x23/x24/x28 in classic
+                // ARM64 code): fall back to the return address so that control still comes back.
+                uint64_t lr = 0;
+                next = arm64::Successors{};
+                if (Arch::Arm64EcGpr(full, 30, lr) && lr != 0) next.Add(lr & vaMask);
+                char diagBuf[160];
+                std::snprintf(diagBuf, sizeof(diagBuf), "{\"tid\":%u,\"pc\":\"0x%llx\",\"insn\":\"0x%08x\"}", tid,
+                              static_cast<unsigned long long>(ip), static_cast<unsigned>(code[0]));
+                EmitDiag(DiagLevel::Warn, "agent", "soft_step_undecodable", diagBuf);
+            }
+            for (uint32_t i = 0; i < next.count; ++i) {
+                const uint64_t a = next.addr[i];
+                const bool existing = proc.breakpoints.count(a) != 0;
+                // A successor outside every image is reached from native code (JIT/trampoline): BRK, not 0xCC.
+                if (!existing && !InstallInternalBp(proc, a, /*nativeOutsideModules=*/true)) continue;
+                proc.softStepAddrs[proc.softStepCount] = a;
+                proc.softStepOwned[proc.softStepCount] = !existing;
+                ++proc.softStepCount;
+            }
+            proc.softStepTid = tid;
+            proc.softStepCallRet = next.isCall ? next.returnAddr : 0;
+            if (Arch::IsSingleStepEnabled(regs)) {
+                Arch::SetSingleStep(regs, false);
+                m_backend.SetThreadRegs(hThread, regs);
+            }
+            return proc.softStepCount != 0;
+        }
+    }
+    (void)tid;
+    Arch::SetSingleStep(regs, true);
+    return m_backend.SetThreadRegs(hThread, regs);
 }
 
 template <AgentTraits Traits>
@@ -1001,7 +1186,7 @@ void DebugSessionT<Traits>::RemoveInternalBp(ProcessRecord& proc, uint64_t addr)
     it->second.isInternal = false;
     if (!it->second.userVisible) {
         if (it->second.active) {
-            PatchBreakpointBytes(proc, addr, it->second.originalBytes);
+            PatchBreakpointBytes(proc, addr, it->second.Original());
         }
         proc.recentlyRemovedBreakpoints.insert(addr);
         proc.breakpoints.erase(it);
@@ -1041,6 +1226,8 @@ bool DebugSessionT<Traits>::TrySkipRepeatedStringOp(ProcessRecord& proc, uint32_
 
 template <AgentTraits Traits>
 void DebugSessionT<Traits>::ClearRangeStep(ProcessRecord& proc) {
+    CancelSoftStep(proc);
+    proc.lastStepCallRet = 0;
     if (proc.rangeTempBpAddr != 0) {
         RemoveInternalBp(proc, proc.rangeTempBpAddr);
         proc.rangeTempBpAddr = 0;
@@ -1272,16 +1459,18 @@ bool DebugSessionT<Traits>::Continue(uint32_t /*threadId*/) {
                     uint64_t ip = Arch::GetIp(regs);
                     auto bpIt = proc->breakpoints.find(ip);
                     if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-                        PatchBreakpointBytes(*proc, ip, bpIt->second.originalBytes);
+                        PatchBreakpointBytes(*proc, ip, bpIt->second.Original());
                         SuspendOtherThreads(*proc, tid);
-                        Arch::SetSingleStep(regs, true);
-                        m_backend.SetThreadRegs(tIt->second.handle, regs);
+                        ArmSingleStep(*proc, tid, tIt->second.handle, regs);
                         proc->rearmBpAddr = ip;
                         proc->rearmThreadId = tid;
                         proc->rearmResumeAfter = true;
-                    } else if (Arch::IsSingleStepEnabled(regs) && proc->userStepThreadId == 0 && proc->rearmBpAddr == 0) {
-                        Arch::SetSingleStep(regs, false);
-                        m_backend.SetThreadRegs(tIt->second.handle, regs);
+                    } else if (proc->userStepThreadId == 0 && proc->rearmBpAddr == 0) {
+                        CancelSoftStep(*proc);
+                        if (Arch::IsSingleStepEnabled(regs)) {
+                            Arch::SetSingleStep(regs, false);
+                            m_backend.SetThreadRegs(tIt->second.handle, regs);
+                        }
                     }
                 }
             }
@@ -1332,7 +1521,7 @@ bool DebugSessionT<Traits>::SingleStep(uint32_t threadId, bool freezeOthers) {
         uint64_t ip = Arch::GetIp(regs);
         auto bpIt = proc->breakpoints.find(ip);
         if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-            PatchBreakpointBytes(*proc, ip, bpIt->second.originalBytes);
+            PatchBreakpointBytes(*proc, ip, bpIt->second.Original());
             if (!freezeOthers) {
                 SuspendOtherThreads(*proc, tid);
             }
@@ -1343,8 +1532,7 @@ bool DebugSessionT<Traits>::SingleStep(uint32_t threadId, bool freezeOthers) {
             proc->userStepThreadId = tid;
         }
 
-        Arch::SetSingleStep(regs, true);
-        m_backend.SetThreadRegs(tIt->second.handle, regs);
+        ArmSingleStep(*proc, tid, tIt->second.handle, regs);
         m_resumeRequested = true;
         ok = true;
     });
@@ -1405,7 +1593,7 @@ bool DebugSessionT<Traits>::StepRange(uint32_t threadId, uint64_t rangeStart, ui
         uint64_t ip = Arch::GetIp(regs);
         auto bpIt = proc->breakpoints.find(ip);
         if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
-            PatchBreakpointBytes(*proc, ip, bpIt->second.originalBytes);
+            PatchBreakpointBytes(*proc, ip, bpIt->second.Original());
             if (!freezeOthers) {
                 SuspendOtherThreads(*proc, tid);
             }
@@ -1414,8 +1602,7 @@ bool DebugSessionT<Traits>::StepRange(uint32_t threadId, uint64_t rangeStart, ui
             proc->rearmResumeAfter = false;
         }
 
-        Arch::SetSingleStep(regs, true);
-        m_backend.SetThreadRegs(tIt->second.handle, regs);
+        ArmSingleStep(*proc, tid, tIt->second.handle, regs);
         m_resumeRequested = true;
         ok = true;
     });
@@ -1505,7 +1692,7 @@ bool DebugSessionT<Traits>::Detach() {
             ClearRangeStep(*proc);
             for (const auto& [bpAddr, bp] : proc->breakpoints) {
                 if (bp.active) {
-                    PatchBreakpointBytes(*proc, bpAddr, bp.originalBytes);
+                    PatchBreakpointBytes(*proc, bpAddr, bp.Original());
                     proc->recentlyRemovedBreakpoints.insert(bpAddr);
                 }
             }
@@ -1574,7 +1761,7 @@ bool DebugSessionT<Traits>::SetBreakpoint(uint32_t pid, uint64_t address, bool i
                 it->second.isInternal = true;
             }
             if (!it->second.active) {
-                PatchBreakpointBytes(*proc, address, Arch::BreakpointBytes());
+                PatchBreakpointBytes(*proc, address, OpcodeFor(it->second));
                 it->second.active = true;
             }
             outBpId = it->second.id;
@@ -1582,18 +1769,14 @@ bool DebugSessionT<Traits>::SetBreakpoint(uint32_t pid, uint64_t address, bool i
             return;
         }
 
-        std::array<std::byte, Arch::kBreakpointSize> orig{};
-        if (!ReadCodeBytes(*proc, address, orig)) {
-            return;
-        }
-        if (!PatchBreakpointBytes(*proc, address, Arch::BreakpointBytes())) {
-            return;
-        }
-
         BreakpointRecord rec{};
+        if (!PrepareBreakpointRecord(*proc, address, rec)) {
+            return;
+        }
+        if (!PatchBreakpointBytes(*proc, address, OpcodeFor(rec))) {
+            return;
+        }
         rec.id = m_nextBpId++;
-        rec.address = address;
-        rec.originalBytes = orig;
         rec.isInternal = isInternal;
         rec.userVisible = !isInternal;
         rec.active = true;
@@ -1633,7 +1816,7 @@ bool DebugSessionT<Traits>::RemoveBreakpoint(uint32_t pid, uint64_t address, boo
             }
         }
         if (it->second.active) {
-            PatchBreakpointBytes(*proc, address, it->second.originalBytes);
+            PatchBreakpointBytes(*proc, address, it->second.Original());
         }
         proc->recentlyRemovedBreakpoints.insert(address);
         proc->breakpoints.erase(it);
@@ -1664,7 +1847,7 @@ bool DebugSessionT<Traits>::ReadMemory(uint32_t pid, uint64_t address, uint32_t 
         const uint64_t readEnd = address + outData.size();
         for (const auto& [bpAddr, bp] : proc->breakpoints) {
             if (!bp.active) continue;
-            for (size_t i = 0; i < Arch::kBreakpointSize; ++i) {
+            for (size_t i = 0; i < bp.size; ++i) {
                 uint64_t byteAddr = bpAddr + i;
                 if (byteAddr >= address && byteAddr < readEnd) {
                     outData[static_cast<size_t>(byteAddr - address)] =

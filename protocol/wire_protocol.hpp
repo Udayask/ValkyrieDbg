@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pe_hybrid.hpp"
+
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -8,7 +10,7 @@
 namespace wdbg {
 
 constexpr uint32_t kWireMagic = 0x57444247u; // "WDBG"
-constexpr uint32_t kProtocolVersion = 3;
+constexpr uint32_t kProtocolVersion = 4;  // v4: X64Regs x87/MM block (ARM64EC lr,x6..x17), ModuleInfo code map
 constexpr const char* kValkyrieVersion = "1.0.7";
 
 enum class DiagLevel : uint8_t {
@@ -127,6 +129,11 @@ struct X64Regs {
     uint32_t eflags;
     uint32_t reserved;
     uint64_t xmmLow[16];
+    // v4: legacy x87/MMX register file (CONTEXT.FltSave.FloatRegisters[i].Low / .High & 0xFFFF). In an ARM64EC
+    // process these slots carry native registers (ARM64EC_NT_CONTEXT): x87Low = lr, x6, x7, x9, x10, x11, x12, x15;
+    // x87High[0..3] = 16-bit pieces of x16, x87High[4..7] = pieces of x17. See X64Arch::Arm64EcGpr.
+    uint64_t x87Low[8];
+    uint16_t x87High[8];
 };
 #pragma pack(pop)
 
@@ -143,6 +150,9 @@ struct ModuleInfo {
     // Agent-local, NOT serialized: the PE lacks IMAGE_FILE_DLL. Some Wine builds (Proton ARM64EC)
     // map a child's .exe into the *parent* during CreateProcess; that LOAD_DLL event never runs code.
     bool isExeImage = false;
+    // v4: ARM64EC/ARM64X code map (empty for plain x64 images; one Arm64 range for a pure ARM64 image).
+    // The agent picks BRK vs 0xCC per address from it; the adapter picks the unwinder and register view.
+    std::vector<CodeRange> codeRanges;
 };
 
 struct ThreadInfo {
@@ -194,6 +204,12 @@ public:
         WriteU8(m.isTarget);
         WriteString(m.dllName);
         WriteString(m.pdbPath);
+        WriteU32(static_cast<uint32_t>(m.codeRanges.size()));
+        for (const auto& r : m.codeRanges) {
+            WriteU32(r.rva);
+            WriteU32(r.length);
+            WriteU8(static_cast<uint8_t>(r.kind));
+        }
     }
 
     const std::vector<uint8_t>& Data() const { return m_buf; }
@@ -238,7 +254,20 @@ public:
                ReadBytes(m.pdbGuid, sizeof(m.pdbGuid)) &&
                ReadU8(m.isTarget) &&
                ReadString(m.dllName) &&
-               ReadString(m.pdbPath);
+               ReadString(m.pdbPath) &&
+               ReadCodeRanges(m.codeRanges);
+    }
+
+    bool ReadCodeRanges(std::vector<CodeRange>& out) {
+        uint32_t n = 0;
+        if (!ReadU32(n) || n > pe_hybrid_detail::kMaxCodeRanges || static_cast<size_t>(n) * 9 > Remaining()) return false;
+        out.resize(n);
+        for (auto& r : out) {
+            uint8_t kind = 0;
+            if (!ReadU32(r.rva) || !ReadU32(r.length) || !ReadU8(kind) || kind > 2) return false;
+            r.kind = static_cast<CodeKind>(kind);
+        }
+        return true;
     }
 
     size_t Remaining() const { return m_size - m_pos; }

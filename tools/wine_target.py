@@ -19,6 +19,9 @@ the started process (an extra agent, or an attach target) runs free inside Winla
 
 Optional Android settings:
     VALK_ANDROID_BOOTSTRAP_PORT  bootstrap agent port (default 47110)
+    VALK_WINE_HARNESS            x64 (default) | arm64ec: debuggee DLLs built for ARM64EC (C:\\valkyrie\\DebugEC)
+    VALK_BOOTSTRAP_ADAPTER       dbg_adapter.exe to talk to the bootstrap with (default: this build's). Only
+                                 needed while the bootstrap still runs an agent of an older protocol version.
     VALK_ANDROID_PKG             Winlator package (default: auto-detect via com.winlator.* activities)
     VALK_ANDROID_DRIVE_C         container drive_c path (default: <app data>/files/imagefs/home/xuser/.wine/drive_c)
     ANDROID_SERIAL               standard adb device selector
@@ -58,13 +61,44 @@ WINE_REL_LINUX = to_wsl_path(REL_DIR)
 WINE_DBG_LINUX = to_wsl_path(DBG_DIR)
 
 BOOTSTRAP_PORT = int(os.environ.get("VALK_ANDROID_BOOTSTRAP_PORT", "47110"))
-_DEPLOY_FILES = {
-    "Release": ["dbg_agent.exe"],
-    "Debug": ["test_host.exe", "test_launcher.exe", "fake_d3d12.dll", "fake_dxgi.dll",
-              "fake_noexp.dll", "fake_d3d12_opt.dll"],
-    "RelWithDebInfo": ["test_host.exe", "test_launcher.exe", "fake_d3d12.dll", "fake_dxgi.dll",
-                       "fake_noexp.dll", "fake_d3d12_opt.dll"],
-}
+BOOTSTRAP_ADAPTER = os.environ.get("VALK_BOOTSTRAP_ADAPTER") or ADAPTER_EXE
+
+# Which dbg_agent build the tests spawn on the phone: the x64 build (runs emulated under FEX) or the
+# native ARM64EC build from build-arm64ec\ (see CLAUDE.md). The bootstrap agent can be either.
+ANDROID_AGENT = os.environ.get("VALK_ANDROID_AGENT", "x64").strip().lower()
+if ANDROID_AGENT not in ("x64", "arm64ec"):
+    raise ValueError(f"VALK_ANDROID_AGENT must be 'x64' or 'arm64ec', got {ANDROID_AGENT!r}")
+ARM64EC_REL_DIR = os.path.join(ROOT, "build-arm64ec", "bin", "Release")
+ARM64EC_DBG_DIR = os.path.join(ROOT, "build-arm64ec", "bin", "Debug")
+ARM64EC_OPT_DIR = os.path.join(ROOT, "build-arm64ec", "bin", "RelWithDebInfo")
+WINE_DBG_EC_WIN = r"C:\valkyrie\DebugEC"  # Android only: x64 test_host + ARM64EC fake_d3d12/fake_dxgi
+WINE_AGENT_DIR_WIN = r"C:\valkyrie\ARM64EC" if (IS_ANDROID and ANDROID_AGENT == "arm64ec") else WINE_REL_WIN
+
+# Which debuggee DLLs the Wine cases load on the phone: the x64 build (default) or the ARM64EC build of
+# fake_d3d12/fake_dxgi (native code inside an x64 host process). The PDBs are found through the CodeView path.
+WINE_HARNESS = os.environ.get("VALK_WINE_HARNESS", "x64").strip().lower()
+if WINE_HARNESS not in ("x64", "arm64ec"):
+    raise ValueError(f"VALK_WINE_HARNESS must be 'x64' or 'arm64ec', got {WINE_HARNESS!r}")
+if IS_ANDROID and WINE_HARNESS == "arm64ec":
+    WINE_DBG_WIN = WINE_DBG_EC_WIN
+    WINE_OPT_WIN = r"C:\valkyrie\RelWithDebInfoEC"
+
+# (local dir, device sub-dir, files, required)
+_DEPLOY_FILES = [
+    (REL_DIR, "Release", ["dbg_agent.exe"], True),
+    (DBG_DIR, "Debug", ["test_host.exe", "test_launcher.exe", "fake_d3d12.dll", "fake_dxgi.dll",
+                        "fake_noexp.dll", "fake_d3d12_opt.dll"], True),
+    (OPT_DIR, "RelWithDebInfo", ["test_host.exe", "test_launcher.exe", "fake_d3d12.dll", "fake_dxgi.dll",
+                                 "fake_noexp.dll", "fake_d3d12_opt.dll"], True),
+    (ARM64EC_REL_DIR, "ARM64EC", ["dbg_agent.exe"], False),
+    # x64 host EXEs + ARM64EC-compiled target DLLs: native ARM64EC code inside an emulated x64 process
+    (ARM64EC_DBG_DIR, "DebugEC", [os.path.join(DBG_DIR, "test_host.exe"), os.path.join(DBG_DIR, "test_launcher.exe"),
+                                  "fake_d3d12.dll", "fake_dxgi.dll", os.path.join(DBG_DIR, "fake_noexp.dll")], False),
+    (ARM64EC_OPT_DIR, "RelWithDebInfoEC", [os.path.join(OPT_DIR, "test_host.exe"), os.path.join(OPT_DIR, "test_launcher.exe"),
+                                           "fake_d3d12_opt.dll", os.path.join(ARM64EC_DBG_DIR, "fake_d3d12.dll"),
+                                           os.path.join(ARM64EC_DBG_DIR, "fake_dxgi.dll"),
+                                           os.path.join(OPT_DIR, "fake_noexp.dll")], False),
+]
 
 
 # ------------------------------------------------------------------------------------------------
@@ -151,19 +185,26 @@ def deploy_android(force=False):
             return
         stage = "/data/local/tmp/valkyrie_stage"
         adb_shell(f"rm -rf {stage} && mkdir -p {stage}")
-        for cfg, files in _DEPLOY_FILES.items():
+        cfgs = []
+        for local_dir, cfg, files, required in _DEPLOY_FILES:
+            srcs = [os.path.join(local_dir, f) for f in files]
+            missing = [x for x in srcs if not os.path.exists(x)]
+            if missing:
+                if required:
+                    raise RuntimeError(f"Missing build output {missing[0]} (build Debug, Release and RelWithDebInfo first)")
+                if cfg == "ARM64EC" and ANDROID_AGENT == "arm64ec":
+                    raise RuntimeError(f"VALK_ANDROID_AGENT=arm64ec but {missing[0]} is missing (build build-arm64ec)")
+                continue
             adb_shell(f"mkdir -p {stage}/{cfg}")
-            for f in files:
-                src = os.path.join(ROOT, "build", "bin", cfg, f)
-                if not os.path.exists(src):
-                    raise RuntimeError(f"Missing build output {src} (build Debug, Release and RelWithDebInfo first)")
-                adb("push", src, f"{stage}/{cfg}/{f}", timeout=120)
+            for src in srcs:
+                adb("push", src, f"{stage}/{cfg}/{os.path.basename(src)}", timeout=120)
+            cfgs.append(cfg)
         dc = android_drive_c()
         # Copy into the app's private prefix and give it the app's uid and full SELinux label
         # (restorecon would drop the MCS categories and Wine could no longer open the files).
         adb_shell(
             f"set -e; D={dc}/valkyrie; U=$(stat -c %u {dc}); L=$(ls -Zd {dc} | awk '{{print $1}}'); "
-            f"for c in Release Debug RelWithDebInfo; do rm -rf $D/$c; mkdir -p $D/$c; cp {stage}/$c/* $D/$c/; done; "
+            f"for c in {' '.join(cfgs)}; do rm -rf $D/$c; mkdir -p $D/$c; cp {stage}/$c/* $D/$c/; done; "
             f"chown -R $U:$U $D; chmod -R u+rwX,go-rwx $D; chcon -R $L $D; rm -rf {stage}",
             timeout=120)
         _DEPLOYED = True
@@ -186,7 +227,7 @@ def android_spawn(program, args):
     deploy_android()
     with _BOOT_LOCK:  # the bootstrap agent serves one debug session at a time
         _require_bootstrap()
-        dap = DapClient(ADAPTER_EXE, "")
+        dap = DapClient(BOOTSTRAP_ADAPTER, "")
         try:
             dap.request("initialize", {"adapterID": "wine-dll-dbg"})
             dap.request("launch", {
@@ -257,7 +298,7 @@ class _AndroidAgent(_Handle):
         self.port = port
         self._stopped = False
         adb("forward", f"tcp:{port}", f"tcp:{port}")
-        android_spawn(WINE_REL_WIN + r"\dbg_agent.exe", ["--port", str(port)])
+        android_spawn(WINE_AGENT_DIR_WIN + r"\dbg_agent.exe", ["--port", str(port)])
         deadline = time.time() + ready_timeout
         while time.time() < deadline:
             if device_listening(port):
@@ -351,7 +392,7 @@ def start_attach_target(tag, args, timeout=15.0):
 
 def describe():
     if IS_ANDROID:
-        return f"android (Winlator pkg={android_package()}, bootstrap port {BOOTSTRAP_PORT})"
+        return f"android (Winlator pkg={android_package()}, {ANDROID_AGENT} agent, {WINE_HARNESS} harness, bootstrap port {BOOTSTRAP_PORT})"
     return "wsl (WSL2 wine)"
 
 

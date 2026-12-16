@@ -2,6 +2,7 @@
 
 #define PSAPI_VERSION 2
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <psapi.h>
 #include <vector>
@@ -173,7 +174,21 @@ bool InspectRemotePeModule(HANDLE hProcess, uint64_t baseAddress, HANDLE hFileFa
         }
     }
 
-    // 4. Final fallback for zero-export DLLs on Wine if both GetFinalPathNameByHandleA & GetMappedFileNameA failed:
+    // 4. ARM64EC / ARM64X code map: which ranges are native ARM64 code (BRK breakpoints, ARM64 unwind)
+    {
+        static_assert(offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer) ==
+                      pe_hybrid_detail::kChpeMetadataPointerOffset);
+        HybridImageInfo hybrid{};
+        auto readRemote = [hProcess](uint64_t addr, uint32_t size, uint8_t* dst) {
+            SIZE_T got = 0;
+            return ReadProcessMemory(hProcess, reinterpret_cast<LPCVOID>(addr), dst, size, &got) != 0 && got == size;
+        };
+        if (ParseHybridImage(readRemote, baseAddress, outInfo.imageSize, hybrid)) {
+            outInfo.codeRanges = std::move(hybrid.codeRanges);
+        }
+    }
+
+    // 5. Final fallback for zero-export DLLs on Wine if both GetFinalPathNameByHandleA & GetMappedFileNameA failed:
     // derive `<stem>.dll` from CodeView PDB filename!
     if (outInfo.dllName.empty() && !outInfo.pdbPath.empty()) {
         std::string pdbFile = ExtractFileName(outInfo.pdbPath);

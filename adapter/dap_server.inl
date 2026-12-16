@@ -918,6 +918,9 @@ void DapServerT<Traits>::HandleScopes(int64_t seq, const Json& args) {
 
         Json regs = Json::MakeObject();
         regs["name"] = Arch::ScopeName();
+        if constexpr (requires { Arch::ForEachArm64EcDisplayRegister(it->second.frame.regs, [](const RegisterDisplayEntry&) {}); }) {
+            if (it->second.frame.arm64) regs["name"] = "Registers (ARM64EC)";
+        }
         regs["variablesReference"] = it->second.regsScopeRef;
         regs["expensive"] = false;
         scopesArr.PushBack(std::move(regs));
@@ -971,7 +974,7 @@ void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
         }
         for (const auto& v : locals) appendVar(v);
     } else if (isRegs) {
-        Arch::ForEachDisplayRegister(cf.frame.regs, [&](const RegisterDisplayEntry& entry) {
+        auto emitReg = [&](const RegisterDisplayEntry& entry) {
             Json jv = Json::MakeObject();
             jv["name"] = entry.name;
             jv["value"] = (entry.hexBytes == 4)
@@ -980,7 +983,15 @@ void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
             jv["type"] = entry.typeName;
             jv["variablesReference"] = 0;
             varsArr.PushBack(std::move(jv));
-        });
+        };
+        bool shown = false;
+        if constexpr (requires { Arch::ForEachArm64EcDisplayRegister(cf.frame.regs, emitReg); }) {
+            if (cf.frame.arm64) {
+                Arch::ForEachArm64EcDisplayRegister(cf.frame.regs, emitReg);
+                shown = true;
+            }
+        }
+        if (!shown) Arch::ForEachDisplayRegister(cf.frame.regs, emitReg);
     } else if (ref >= 1000) {
         uint32_t activePid = m_symbols.GetExpandableHandlePid(ref);
         if (activePid == 0) {
@@ -1161,6 +1172,9 @@ void DapServerT<Traits>::HandleStepOut(int64_t seq, const Json& args) {
         m_stepPid = pid;
         m_stepThreadId = tid;
         m_stepStartSp = Arch::GetSp(regs);
+        // ARM64 BL pushes nothing: at a callee's first instruction SP already equals the caller's SP, so the
+        // x64 rule "real return has SP above the start SP" cannot work. Compare with the unwound caller SP.
+        m_stepOutCallerSp = frames[0].arm64 ? frames[1].rsp : 0;
         m_tempStepBpAddr = retAddr;
         m_stepCount = 0;
         m_stepStartTime = std::chrono::steady_clock::now();
@@ -1630,6 +1644,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
     std::string startFile;
     uint32_t startLine = 0;
     uint64_t startRsp = 0;
+    uint64_t stepOutCallerSp = 0;
     uint64_t startFuncVA = 0;
     uint64_t tempBp = 0;
     int stepCount = 0;
@@ -1643,6 +1658,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
         startFile = m_stepStartFile;
         startLine = m_stepStartLine;
         startRsp = m_stepStartSp;
+        stepOutCallerSp = m_stepOutCallerSp;
         startFuncVA = m_stepStartFuncVA;
         tempBp = m_tempStepBpAddr;
         stepCount = ++m_stepCount;
@@ -1663,7 +1679,8 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
         // In recursive StepOut, inner frames return to the exact same retAddr with Arch::GetSp(regs) <= startRsp.
         // Keep tempBp armed and let Continue single-step past + re-arm until we unwind above startRsp!
         if (stop.reason == StopReason::InternalBreakpoint && curStep == StepMode::StepOut &&
-            tempBp != 0 && gotRegs && Arch::GetSp(regs) <= startRsp) {
+            tempBp != 0 && gotRegs &&
+            (stepOutCallerSp != 0 ? Arch::GetSp(regs) < stepOutCallerSp : Arch::GetSp(regs) <= startRsp)) {
             ClearStoppedCaches();
             m_client->Continue(stop.threadId);
             return;

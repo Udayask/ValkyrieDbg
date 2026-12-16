@@ -1,5 +1,6 @@
 # CMake & C++ build outputs
 build/
+build-arm64ec/
 out/
 CMakeUserPresets.json
 

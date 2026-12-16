@@ -47,6 +47,9 @@ DXGI_SHARED_UTIL_CPP = os.path.join(ROOT, "test_harness", "dxgi_sub", "shared_ut
 # Wine-side paths depend on VALK_WINE_TARGET (wsl | android), see tools/wine_target.py
 WINE_DBG_WIN = wine_target.WINE_DBG_WIN
 WINE_OPT_WIN = wine_target.WINE_OPT_WIN
+# PDBs of the /O2 DLL the Wine cases load: the ARM64EC build under VALK_WINE_HARNESS=arm64ec
+WINE_OPT_SYM_DIR = wine_target.ARM64EC_OPT_DIR if (wine_target.IS_ANDROID and wine_target.WINE_HARNESS == "arm64ec") \
+    else OPT_DIR
 
 # Injected by run_all_tests.py so port allocation & helpers stay unified and thread-safe
 _CTX = {}
@@ -100,12 +103,22 @@ def _start_custom(port, program, args=None, cwd=DBG_DIR, symbol_paths=None,
 
 # ==============================================================================
 # CATEGORY 9: RELWITHDEBINFO (/O2 /Ob2 /Z7) OPTIMIZED DEBUGGING (71 - 79)
+# Each case also runs under Wine (164 - 173); on the phone with VALK_WINE_HARNESS=arm64ec that is the
+# ARM64EC /O2 build (enregistered x0-x7/d0-d7 params, d8-d15 callee saves, packed/.xdata unwind).
 # ==============================================================================
 
-def tc71_opt_o2_launch_and_bp():
+
+def _opt_start(wine=False):
+    if wine:
+        return _start_custom(_port(), WINE_OPT_WIN + r"\test_host.exe", ["--opt"], cwd=WINE_OPT_WIN,
+                             symbol_paths=[WINE_OPT_SYM_DIR], target_dlls="test_host.exe,fake_d3d12_opt.dll",
+                             wine=True)
+    return _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
+                         target_dlls="test_host.exe,fake_d3d12_opt.dll")
+
+def tc71_opt_o2_launch_and_bp(wine=False):
     entry_line = find_line(FAKE_OPT_CPP, "OPT_ENTRY_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": entry_line}]})
         dap.request("configurationDone")
@@ -117,10 +130,9 @@ def tc71_opt_o2_launch_and_bp():
         _cleanup(dap, wp)
 
 
-def tc72_opt_o2_enregistered_gpr_params():
+def tc72_opt_o2_enregistered_gpr_params(wine=False):
     bp_line = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
         dap.request("configurationDone")
@@ -137,10 +149,9 @@ def tc72_opt_o2_enregistered_gpr_params():
         _cleanup(dap, wp)
 
 
-def tc73_opt_o2_enregistered_xmm_and_8bit_params():
+def tc73_opt_o2_enregistered_xmm_and_8bit_params(wine=False):
     bp_line = find_line(FAKE_OPT_CPP, "OPT_XMM_PARAMS_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
         dap.request("configurationDone")
@@ -159,10 +170,9 @@ def tc73_opt_o2_enregistered_xmm_and_8bit_params():
         _cleanup(dap, wp)
 
 
-def tc74_opt_o2_nonvol_caller_frame_unwind():
+def tc74_opt_o2_nonvol_caller_frame_unwind(wine=False):
     bp_line = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
         dap.request("configurationDone")
@@ -180,10 +190,9 @@ def tc74_opt_o2_nonvol_caller_frame_unwind():
         _cleanup(dap, wp)
 
 
-def tc75_opt_o2_fpo_3frame_unwind():
+def tc75_opt_o2_fpo_3frame_unwind(wine=False):
     bp_line = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
         dap.request("configurationDone")
@@ -195,10 +204,9 @@ def tc75_opt_o2_fpo_3frame_unwind():
         _cleanup(dap, wp)
 
 
-def tc76_opt_o2_f10_step_over():
+def tc76_opt_o2_f10_step_over(wine=False):
     mid_call = find_line(FAKE_OPT_CPP, "OPT_MID_CALL_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": mid_call}]})
         dap.request("configurationDone")
@@ -213,10 +221,9 @@ def tc76_opt_o2_f10_step_over():
         _cleanup(dap, wp)
 
 
-def tc77_opt_o2_f11_step_in_and_step_out():
+def tc77_opt_o2_f11_step_in_and_step_out(wine=False):
     mid_call = find_line(FAKE_OPT_CPP, "OPT_MID_CALL_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": mid_call}]})
         dap.request("configurationDone")
@@ -232,10 +239,9 @@ def tc77_opt_o2_f11_step_in_and_step_out():
         _cleanup(dap, wp)
 
 
-def tc78_opt_o2_tail_call_unwind_safety():
+def tc78_opt_o2_tail_call_unwind_safety(wine=False):
     tail_bp = find_line(FAKE_OPT_CPP, "OPT_TAIL_TARGET_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": tail_bp}]})
         dap.request("configurationDone")
@@ -249,10 +255,9 @@ def tc78_opt_o2_tail_call_unwind_safety():
         _cleanup(dap, wp)
 
 
-def tc79_opt_o2_inlined_template_bp():
+def tc79_opt_o2_inlined_template_bp(wine=False):
     inl_bp = find_line(FAKE_OPT_CPP, "OPT_INLINE_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": inl_bp}]})
         dap.request("configurationDone")
@@ -1591,7 +1596,7 @@ def tc147_wine_opt_o2_enregistered_xmm_and_fpo():
     bp_xmm = find_line(FAKE_OPT_CPP, "OPT_XMM_PARAMS_BP")
     bp_in = find_line(FAKE_OPT_CPP, "OPT_INNER_FRAME_BP")
     dap, wp = _start_custom(_port(), WINE_OPT_WIN + r"\test_host.exe", ["--opt"],
-                            cwd=WINE_OPT_WIN, symbol_paths=[OPT_DIR],
+                            cwd=WINE_OPT_WIN, symbol_paths=[WINE_OPT_SYM_DIR],
                             target_dlls="test_host.exe,fake_d3d12_opt.dll", wine=True)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_xmm}, {"line": bp_in}]})
@@ -1962,12 +1967,12 @@ def tc161_b29_autostarted_agent_dies_with_killed_adapter():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def tc162_b32_opt_caller_frame_xmm_nonvolatile_locals():
+def tc162_b32_opt_caller_frame_xmm_nonvolatile_locals(wine=False):
     """B32: the unwinder must restore XMM6..XMM15 (UWOP_SAVE_XMM128) so /O2 float/double locals held in
-    non-volatile XMM registers read correctly in CALLER frames."""
+    non-volatile XMM registers read correctly in CALLER frames. ARM64EC build (wine=True on the phone with
+    VALK_WINE_HARNESS=arm64ec): keepX/keepY live in d9/d8, which OptXmmCallee saves (stp d8,d9) and reuses."""
     bp_line = find_line(FAKE_OPT_CPP, "OPT_XMM_CALLEE_BP")
-    dap, wp = _start_custom(_port(), OPT_HOST_EXE, ["--opt"], cwd=OPT_DIR, symbol_paths=[OPT_DIR],
-                            target_dlls="test_host.exe,fake_d3d12_opt.dll")
+    dap, wp = _opt_start(wine)
     try:
         dap.request("setBreakpoints", {"source": {"path": FAKE_OPT_CPP}, "breakpoints": [{"line": bp_line}]})
         dap.request("configurationDone")
@@ -1977,7 +1982,7 @@ def tc162_b32_opt_caller_frame_xmm_nonvolatile_locals():
         caller = next((fr for fr in frames if "OptXmmCaller" in fr["name"]), None)
         assert caller, f"OptXmmCaller frame missing: {[f['name'] for f in frames]}"
         locs = _locals(dap, caller["id"])
-        # seed=7 -> keepX = 29.75, keepY = 7.75 (held in XMM6/XMM7 across the call; the callee reuses both)
+        # seed=7 -> keepX = 29.75, keepY = 7.75 (held in XMM6/XMM7 or d9/d8 across the call; the callee reuses both)
         assert "keepX" in locs and "keepY" in locs, f"caller locals: {locs}"
         assert "29.75" in locs["keepX"]["value"], f"B32: caller keepX shows callee's XMM value: {locs['keepX']}"
         assert "7.75" in locs["keepY"]["value"], f"B32: caller keepY shows callee's XMM value: {locs['keepY']}"
@@ -2123,4 +2128,15 @@ EXTENDED_TESTS = [
     ("161. [B29] Killed adapter does not orphan its auto-started agent", tc161_b29_autostarted_agent_dies_with_killed_adapter),
     ("162. [B32] /O2 caller-frame XMM6+ locals after unwind", tc162_b32_opt_caller_frame_xmm_nonvolatile_locals),
     ("163. [B33] F10 over very long single lines (rep stos, loop)", tc163_b33_f10_over_very_long_single_lines),
+    # Category 16: the /O2 cases under Wine (ARM64EC /O2 code on the phone with VALK_WINE_HARNESS=arm64ec)
+    ("164. [Wine 9.0] /O2 launch + breakpoint (71)", lambda: tc71_opt_o2_launch_and_bp(wine=True)),
+    ("165. [Wine 9.0] /O2 enregistered GPR params (72)", lambda: tc72_opt_o2_enregistered_gpr_params(wine=True)),
+    ("166. [Wine 9.0] /O2 enregistered FP & 8-bit params (73)", lambda: tc73_opt_o2_enregistered_xmm_and_8bit_params(wine=True)),
+    ("167. [Wine 9.0] /O2 non-volatile reg caller unwind (74)", lambda: tc74_opt_o2_nonvol_caller_frame_unwind(wine=True)),
+    ("168. [Wine 9.0] /O2 3-frame unwind to main() (75)", lambda: tc75_opt_o2_fpo_3frame_unwind(wine=True)),
+    ("169. [Wine 9.0] /O2 F10 step over (76)", lambda: tc76_opt_o2_f10_step_over(wine=True)),
+    ("170. [Wine 9.0] /O2 F11 + Shift+F11 (77)", lambda: tc77_opt_o2_f11_step_in_and_step_out(wine=True)),
+    ("171. [Wine 9.0] /O2 tail-call unwind (78)", lambda: tc78_opt_o2_tail_call_unwind_safety(wine=True)),
+    ("172. [Wine 9.0] /O2 BP inside inlined template (79)", lambda: tc79_opt_o2_inlined_template_bp(wine=True)),
+    ("173. [Wine 9.0] [B34] /O2 caller-frame d8-d15 / XMM6+ locals (162)", lambda: tc162_b32_opt_caller_frame_xmm_nonvolatile_locals(wine=True)),
 ]

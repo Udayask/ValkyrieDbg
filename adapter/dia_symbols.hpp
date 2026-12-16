@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arm64_unwind.hpp"
 #include "symbol_types.hpp"
 #include "wire_protocol.hpp"
 
@@ -71,6 +72,8 @@ private:
         IDiaSession* diaSession = nullptr;
         IDiaSymbol* globalScope = nullptr;
         std::vector<RuntimeFuncEntry> pdata;
+        std::vector<CodeRange> codeRanges;               // ARM64EC/ARM64X code map (empty: all x64)
+        std::vector<arm64::RuntimeFunction> arm64Pdata;  // native .pdata (ExtraRFETable / pure ARM64 image)
         std::unordered_map<uint32_t, std::vector<uint8_t>> unwindInfoCache;
         std::unordered_map<uint64_t, SourceLocation> addrLocCache;
         bool pdataLoaded = false;
@@ -94,6 +97,8 @@ private:
     void LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem);
     LoadedModule* FindModuleForVA(uint32_t pid, uint64_t va);
     bool UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem);
+    bool UnwindArm64Frame(LoadedModule& mod, X64Regs& ioRegs, const ReadMemFn& readMem);
+    bool IsNativeArm64At(uint32_t pid, uint64_t va, const ReadMemFn& readMem);
 
     uint32_t RegisterExpandable(uint32_t pid, uint64_t moduleBase, uint32_t typeSymId, uint64_t addr,
                                 bool isPtrDeref, bool fromPointer = false);
@@ -102,7 +107,7 @@ private:
                                   uint64_t addr, bool hasAddr, uint64_t regVal, bool isEnregistered,
                                   const ReadMemFn& readMem);
     std::string DescribeType(IDiaSymbol* typeSym);
-    bool ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal) const;
+    bool ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal, bool arm64 = false) const;
 
     HMODULE m_msdiaModule = nullptr;
     std::string m_loadedMsdiaPath;

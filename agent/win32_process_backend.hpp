@@ -228,6 +228,10 @@ public:
                 outRegs.xmmLow[13] = ctx.Xmm13.Low;
                 outRegs.xmmLow[14] = ctx.Xmm14.Low;
                 outRegs.xmmLow[15] = ctx.Xmm15.Low;
+                for (int i = 0; i < 8; ++i) {  // ARM64EC: lr, x6, x7, x9..x12, x15 and x16/x17 pieces
+                    outRegs.x87Low[i] = ctx.FltSave.FloatRegisters[i].Low;
+                    outRegs.x87High[i] = static_cast<uint16_t>(ctx.FltSave.FloatRegisters[i].High & 0xFFFF);
+                }
             }
             return true;
         }

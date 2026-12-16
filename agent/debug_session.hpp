@@ -1,6 +1,7 @@
 #pragma once
 
 #include "agent_traits.hpp"
+#include "arm64_decode.hpp"
 #include "wire_protocol.hpp"
 
 #include <array>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -80,10 +82,23 @@ private:
         uint64_t startAddress = 0;
     };
 
+    // Largest BP opcode this arch can patch (x64 0xCC = 1, ARM64 BRK in hybrid ARM64EC images = 4).
+    static constexpr size_t kMaxBpSize = [] {
+        if constexpr (requires { Arch::kNativeBreakpointSize; }) {
+            return Arch::kNativeBreakpointSize > Arch::kBreakpointSize ? Arch::kNativeBreakpointSize
+                                                                       : Arch::kBreakpointSize;
+        } else {
+            return Arch::kBreakpointSize;
+        }
+    }();
+
     struct BreakpointRecord {
         uint32_t id = 0;
         uint64_t address = 0;
-        std::array<std::byte, Arch::kBreakpointSize> originalBytes{};
+        std::array<std::byte, kMaxBpSize> originalBytes{};
+        uint8_t size = static_cast<uint8_t>(Arch::kBreakpointSize);  // bytes patched at `address`
+        bool native = false;  // ARM64EC/ARM64 code in a hybrid image: Arch::NativeBreakpointBytes()
+        std::span<const std::byte> Original() const { return {originalBytes.data(), size}; }
         bool isInternal = false;
         bool userVisible = false;
         bool active = false;
@@ -114,6 +129,14 @@ private:
         uint64_t rangeCallSp = 0;
         uint64_t rangeTempBpAddr = 0;
         int rangeStepCount = 0;
+        // Software single-step (native ARM64EC code, where the x64 Trap Flag cannot be used): temporary BRKs on
+        // every successor of the stepped instruction. `softStepOwned[i]` is false when a BP already sat there.
+        uint32_t softStepTid = 0;
+        uint32_t softStepCount = 0;
+        std::array<uint64_t, 4> softStepAddrs{};
+        std::array<bool, 4> softStepOwned{};
+        uint64_t softStepCallRet = 0;  // stepped instruction was BL/BLR: its return address (ARM64 pushes none)
+        uint64_t lastStepCallRet = 0;  // softStepCallRet of the step that just completed (StepRange step-over)
         std::vector<uint32_t> suspendedThreads;
 
         std::unordered_map<uint32_t, ThreadRecord> threads;
@@ -152,8 +175,16 @@ private:
     void SuspendOtherThreads(ProcessRecord& proc, uint32_t activeTid);
     void ResumeSuspendedThreads(ProcessRecord& proc);
     bool PatchBreakpointBytes(ProcessRecord& proc, uint64_t addr, std::span<const std::byte> bytes);
-    bool ReadCodeBytes(ProcessRecord& proc, uint64_t addr, std::array<std::byte, Arch::kBreakpointSize>& outBytes);
-    bool InstallInternalBp(ProcessRecord& proc, uint64_t addr);
+    bool ReadCodeBytes(ProcessRecord& proc, uint64_t addr, std::span<std::byte> outBytes);
+    bool IsNativeCodeAt(const ProcessRecord& proc, uint64_t addr, bool outsideModules = false) const;
+    static std::span<const std::byte> OpcodeFor(const BreakpointRecord& rec);
+    bool PrepareBreakpointRecord(ProcessRecord& proc, uint64_t addr, BreakpointRecord& rec,
+                                 bool nativeOutsideModules = false);
+    bool InstallInternalBp(ProcessRecord& proc, uint64_t addr, bool nativeOutsideModules = false);
+    bool ReadOriginalCode(ProcessRecord& proc, uint64_t addr, std::span<std::byte> out, size_t& outRead);
+    bool ArmSingleStep(ProcessRecord& proc, uint32_t tid, ThreadHandle hThread, Registers& regs);
+    bool IsSoftStepAddr(const ProcessRecord& proc, uint64_t addr, bool* outOwned = nullptr) const;
+    void CancelSoftStep(ProcessRecord& proc);
     void RemoveInternalBp(ProcessRecord& proc, uint64_t addr);
     void ClearRangeStep(ProcessRecord& proc);
     bool TrySkipRepeatedStringOp(ProcessRecord& proc, uint32_t tid, uint64_t ip, Registers& regs);

@@ -29,6 +29,12 @@ struct UnwoundFrame {
     uint64_t rbp = 0;
     X64Regs regs{};
     SourceLocation loc;
+    bool arm64 = false;  // frame executes native ARM64EC/ARM64 code (regs are the ARM64EC CONTEXT view)
+    // Address that selects the frame's scope and variable live ranges: rip for the top frame, the call
+    // instruction for caller frames (rip - 1 on x64, pc - 4 in native ARM64 code). 0 = use rip.
+    // B34: MSVC's ARM64 S_DEFRANGE_REGISTER ranges end right after the BL, so at the return address a caller's
+    // d8-d15 / x19-x28 locals looked dead (<unreadable>).
+    uint64_t scopeVA = 0;
 };
 
 struct VariableView {

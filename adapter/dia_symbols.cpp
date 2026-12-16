@@ -235,6 +235,41 @@ void SymbolManager::LoadModulePdata(LoadedModule& mod, const ReadMemFn& readMem)
     if (mod.pdataLoaded || !readMem) return;
     mod.pdataLoaded = true;
 
+    // ARM64EC / ARM64X / pure ARM64: native code map and the ARM64 .pdata that covers it.
+    {
+        auto rd = [&](uint64_t addr, uint32_t size, void* dst) {
+            std::vector<uint8_t> b;
+            if (!readMem(addr, size, b) || b.size() < size) return false;
+            std::memcpy(dst, b.data(), size);
+            return true;
+        };
+        HybridImageInfo hy{};
+        ParseHybridImage(rd, mod.info.baseAddress, mod.info.imageSize, hy);
+        mod.codeRanges = !hy.codeRanges.empty() ? hy.codeRanges : mod.info.codeRanges;
+        uint32_t rfeRva = hy.extraRfeRva, rfeSize = hy.extraRfeSize;
+        const bool pureArm64 = mod.codeRanges.size() == 1 && mod.codeRanges[0].rva == 0 &&
+                               mod.codeRanges[0].kind == CodeKind::Arm64;
+        if (pureArm64) {  // the regular exception directory holds 8-byte ARM64 entries
+            std::vector<uint8_t> h;
+            if (readMem(mod.info.baseAddress, 4096, h) && h.size() >= 0x40) {
+                uint32_t lfanew = 0;
+                std::memcpy(&lfanew, h.data() + 0x3C, 4);
+                const size_t dirOff = static_cast<size_t>(lfanew) + 24 + 112 + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8;
+                if (dirOff + 8 <= h.size()) {
+                    std::memcpy(&rfeRva, h.data() + dirOff, 4);
+                    std::memcpy(&rfeSize, h.data() + dirOff + 4, 4);
+                }
+            }
+        }
+        std::vector<uint8_t> rfe;
+        if (rfeRva && rfeSize >= sizeof(arm64::RuntimeFunction) && rfeSize <= 8u * 1024u * 1024u &&
+            readMem(mod.info.baseAddress + rfeRva, rfeSize, rfe)) {
+            mod.arm64Pdata.resize(rfe.size() / sizeof(arm64::RuntimeFunction));
+            std::memcpy(mod.arm64Pdata.data(), rfe.data(), mod.arm64Pdata.size() * sizeof(arm64::RuntimeFunction));
+        }
+        if (pureArm64) return;
+    }
+
     std::vector<uint8_t> hdrBuf;
     if (!readMem(mod.info.baseAddress, 4096, hdrBuf) || hdrBuf.size() < sizeof(IMAGE_DOS_HEADER)) {
         return;
@@ -742,6 +777,46 @@ bool SymbolManager::GetLineRangeForAddress(uint32_t pid, uint64_t va, uint64_t& 
     return true;
 }
 
+bool SymbolManager::IsNativeArm64At(uint32_t pid, uint64_t va, const ReadMemFn& readMem) {
+    LoadedModule* mod = FindModuleForVA(pid, va);
+    if (!mod) return false;
+    if (!mod->pdataLoaded) LoadModulePdata(*mod, readMem);
+    return IsNativeArm64Code(CodeKindAtRva(mod->codeRanges, static_cast<uint32_t>(va - mod->info.baseAddress)));
+}
+
+// Native ARM64EC frame: ARM64 unwind data, applied to the ARM64EC view of the x64 CONTEXT.
+bool SymbolManager::UnwindArm64Frame(LoadedModule& mod, X64Regs& ioRegs, const ReadMemFn& readMem) {
+    auto rd = [&](uint64_t addr, uint32_t size, void* dst) {
+        std::vector<uint8_t> b;
+        if (!readMem(addr, size, b) || b.size() < size) return false;
+        std::memcpy(dst, b.data(), size);
+        return true;
+    };
+    // PAC signatures (pacibsp-signed lr) start right above the user VA width, which we bound by the highest
+    // address mapped in this process.
+    uint64_t highest = ioRegs.rsp;
+    for (const auto& [key, m] : m_modules) {
+        if (key.pid == mod.info.pid && m) highest = std::max<uint64_t>(highest, m->info.baseAddress + m->info.imageSize);
+    }
+    arm64::UnwindRegs u = arm64::FromEcContext(ioRegs);
+    auto res = arm64::UnwindFrame(rd, mod.info.baseAddress,
+                                  std::span<const arm64::RuntimeFunction>(mod.arm64Pdata), u, arm64::VaMaskFor(highest));
+    switch (res.status) {
+    case arm64::UnwindStatus::Ok:
+    case arm64::UnwindStatus::Leaf:
+        arm64::ToEcContext(u, ioRegs);
+        return ioRegs.rip != 0;
+    case arm64::UnwindStatus::EcContext: {
+        X64Regs x{};
+        if (!arm64::ReadX64Context(rd, res.contextAddr, x)) return false;
+        ioRegs = x;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemFn& readMem) {
     LoadedModule* mod = FindModuleForVA(pid, ioRegs.rip);
     if (!mod) return false;
@@ -751,6 +826,9 @@ bool SymbolManager::UnwindOneFrame(uint32_t pid, X64Regs& ioRegs, const ReadMemF
     }
 
     uint32_t rva = static_cast<uint32_t>(ioRegs.rip - mod->info.baseAddress);
+    if (IsNativeArm64Code(CodeKindAtRva(mod->codeRanges, rva))) {
+        return UnwindArm64Frame(*mod, ioRegs, readMem);
+    }
 
     // Binary search .pdata for RUNTIME_FUNCTION covering rva
     const RuntimeFuncEntry* rf = nullptr;
@@ -985,6 +1063,9 @@ std::vector<UnwoundFrame> SymbolManager::UnwindStack(uint32_t pid, const X64Regs
         f.regs = cur;
         // For caller frames (i > 0), RIP points to the instruction AFTER `call`, so look up `rip - 1`
         uint64_t lookupVA = (i == 0) ? cur.rip : (cur.rip > 0 ? cur.rip - 1 : 0);
+        f.arm64 = IsNativeArm64At(pid, lookupVA, readMem);
+        if (i > 0 && f.arm64 && cur.rip >= 4) lookupVA = cur.rip - 4;  // the BL itself (4-byte instructions)
+        f.scopeVA = lookupVA;
         f.loc = ResolveAddress(pid, lookupVA);
         frames.push_back(std::move(f));
 
@@ -1017,7 +1098,8 @@ uint32_t SymbolManager::RegisterExpandable(uint32_t pid, uint64_t moduleBase, ui
     return h;
 }
 
-bool SymbolManager::ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal) const {
+bool SymbolManager::ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal, bool arm64) const {
+    if (arm64) return arm64::CvArm64RegValue(cvRegId, regs, outVal);  // CV_ARM64_* ids overlap CV_AMD64_* ones
     switch (cvRegId) {
     case CV_AMD64_RAX: case CV_AMD64_EAX: case CV_AMD64_AX: case CV_AMD64_AL: outVal = regs.rax; return true;
     case CV_AMD64_RBX: case CV_AMD64_EBX: case CV_AMD64_BX: case CV_AMD64_BL: outVal = regs.rbx; return true;
@@ -1339,11 +1421,12 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
 
 std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& frame, const ReadMemFn& readMem) {
     std::vector<VariableView> vars;
-    LoadedModule* mod = FindModuleForVA(frame.pid, frame.rip);
+    const uint64_t scopeVA = frame.scopeVA ? frame.scopeVA : frame.rip;
+    LoadedModule* mod = FindModuleForVA(frame.pid, scopeVA);
     if (!mod || !mod->diaSession) return vars;
 
     ComPtr<IDiaSymbol> funcSym;
-    if (FAILED(mod->diaSession->findSymbolByVA(frame.rip, SymTagFunction, funcSym.Put())) || !funcSym) {
+    if (FAILED(mod->diaSession->findSymbolByVA(scopeVA, SymTagFunction, funcSym.Put())) || !funcSym) {
         return vars;
     }
 
@@ -1352,7 +1435,7 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
     auto collectDataInScope = [&](IDiaSymbol* scope) {
         // Use findChildrenExByVA so /O2 live-range register locations (e.g. XMM0/R8D) take precedence over dead/unwritten slots!
         ComPtr<IDiaEnumSymbols> children;
-        if (FAILED(scope->findChildrenExByVA(SymTagData, nullptr, nsNone, frame.rip, children.Put())) || !children) {
+        if (FAILED(scope->findChildrenExByVA(SymTagData, nullptr, nsNone, scopeVA, children.Put())) || !children) {
             if (FAILED(scope->findChildren(SymTagData, nullptr, nsNone, children.Put())) || !children) return;
         }
 
@@ -1385,14 +1468,14 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
                 sym->get_registerId(&regId);
                 sym->get_offset(&offset);
                 uint64_t baseReg = 0;
-                if (ResolveRegValue(regId, frame.regs, baseReg)) {
+                if (ResolveRegValue(regId, frame.regs, baseReg, frame.arm64)) {
                     varAddr = static_cast<uint64_t>(static_cast<int64_t>(baseReg) + offset);
                     hasAddr = true;
                 }
             } else if (locType == LocIsEnregistered) {
                 DWORD regId = 0;
                 sym->get_registerId(&regId);
-                if (ResolveRegValue(regId, frame.regs, regVal)) {
+                if (ResolveRegValue(regId, frame.regs, regVal, frame.arm64)) {
                     isEnreg = true;
                 }
             } else if (locType == LocIsStatic) {
@@ -1419,7 +1502,7 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
             ULONGLONG bStart = 0, bLen = 0;
             blk->get_virtualAddress(&bStart);
             blk->get_length(&bLen);
-            if (frame.rip >= bStart && frame.rip < bStart + bLen) {
+            if (scopeVA >= bStart && scopeVA < bStart + bLen) {
                 walkBlocks(blk.Get());
                 collectDataInScope(blk.Get());
             }

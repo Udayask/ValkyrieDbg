@@ -1,3 +1,4 @@
+#include "arm64_unwind.hpp"
 #include "dap_server.hpp"
 #include "debug_session.hpp"
 #include "mock_adapter_components.hpp"
@@ -369,6 +370,448 @@ void TestAgent_FourByteArm64BreakpointMasking() {
     CHECK(b.PeekRawByte(20, 0x101003) == 0xDD);
 
     sess.Stop();
+}
+
+// Synthetic ARM64X image: DOS/NT headers -> load config -> CHPE metadata -> unsorted code map.
+static std::vector<uint8_t> MakeHybridImage(uint64_t preferredBase) {
+    std::vector<uint8_t> img(0x1000, 0);
+    auto put32 = [&](size_t off, uint32_t v) { std::memcpy(img.data() + off, &v, 4); };
+    auto put64 = [&](size_t off, uint64_t v) { std::memcpy(img.data() + off, &v, 8); };
+    img[0] = 'M';
+    img[1] = 'Z';
+    put32(0x3C, 0x80);
+    put32(0x80, 0x00004550u);              // "PE\0\0"
+    const size_t opt = 0x80 + 4 + 20;
+    img[opt] = 0x0B;                        // PE32+ magic 0x20B
+    img[opt + 1] = 0x02;
+    put64(opt + 24, preferredBase);
+    put32(opt + 108, 16);                   // NumberOfRvaAndSizes
+    put32(opt + 112 + 10 * 8, 0x400);       // load config RVA
+    put32(opt + 116 + 10 * 8, 0x140);
+    put32(0x400, 0x140);                    // load config Size
+    put64(0x400 + 0xC8, preferredBase + 0x600); // CHPEMetadataPointer (VA at preferred base)
+    put32(0x600, 2);                        // version
+    put32(0x604, 0x700);                    // code map RVA
+    put32(0x608, 3);                        // code map count
+    put32(0x640, 0x800);                    // ExtraRFETable
+    put32(0x644, 0x18);
+    put32(0x700, 0x3000 | 2); put32(0x704, 0x1000); // x64
+    put32(0x708, 0x1000 | 1); put32(0x70C, 0x2000); // ARM64EC
+    put32(0x710, 0x5000 | 0); put32(0x714, 0x100);  // ARM64
+    return img;
+}
+
+void TestPeHybrid_ParseChpeCodeMap() {
+    const uint64_t preferred = 0x180000000ULL;
+    const uint64_t mapped = 0x7FF810000000ULL;  // image relocated: CHPE VA must fall back to the preferred base
+    auto img = MakeHybridImage(preferred);
+    auto read = [&](uint64_t addr, uint32_t size, void* dst) {
+        if (addr < mapped || addr - mapped + size > img.size()) return false;
+        std::memcpy(dst, img.data() + (addr - mapped), size);
+        return true;
+    };
+    wdbg::HybridImageInfo info{};
+    CHECK(wdbg::ParseHybridImage(read, mapped, 0x10000, info));
+    CHECK(info.isHybrid);
+    CHECK(info.codeRanges.size() == 3);
+    CHECK(info.codeRanges[0].rva == 0x1000 && info.codeRanges[0].kind == wdbg::CodeKind::Arm64EC);
+    CHECK(info.codeRanges[1].rva == 0x3000 && info.codeRanges[1].kind == wdbg::CodeKind::X64);
+    CHECK(info.extraRfeRva == 0x800 && info.extraRfeSize == 0x18);
+    CHECK(wdbg::CodeKindAtRva(info.codeRanges, 0x1500) == wdbg::CodeKind::Arm64EC);
+    CHECK(wdbg::CodeKindAtRva(info.codeRanges, 0x2FFF) == wdbg::CodeKind::Arm64EC);
+    CHECK(wdbg::CodeKindAtRva(info.codeRanges, 0x3000) == wdbg::CodeKind::X64);
+    CHECK(wdbg::CodeKindAtRva(info.codeRanges, 0x5050) == wdbg::CodeKind::Arm64);
+    CHECK(wdbg::CodeKindAtRva(info.codeRanges, 0x4800) == wdbg::CodeKind::X64);  // gap
+    CHECK(wdbg::CodeKindAtRva(info.codeRanges, 0x0800) == wdbg::CodeKind::X64);
+
+    // Plain x64 image (no load config) is not hybrid.
+    std::memset(img.data() + 0x80 + 24 + 112 + 80, 0, 8);
+    CHECK(!wdbg::ParseHybridImage(read, mapped, 0x10000, info));
+    CHECK(!info.isHybrid && info.codeRanges.empty());
+}
+
+void TestAgent_HybridImageBreakpointOpcodePerAddress() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+
+    const uint64_t ecBase = 0x7FF900000000ULL;
+    wdbg::ModuleInfo ec{};
+    ec.pid = AgentFixture::kPid;
+    ec.baseAddress = ecBase;
+    ec.imageSize = 0x10000;
+    ec.dllName = "hybrid_ec.dll";
+    ec.codeRanges = {{0x1000, 0x2000, wdbg::CodeKind::Arm64EC}, {0x3000, 0x1000, wdbg::CodeKind::X64}};
+    b.RegisterModule(AgentFixture::kProcH, ec);
+    b.WriteRawMemory(AgentFixture::kProcH, ecBase + 0x1100, {0xFD, 0x7B, 0xBF, 0xA9, 0x11, 0x22});  // stp fp,lr,[sp,#-16]!
+    b.WriteRawMemory(AgentFixture::kProcH, ecBase + 0x3100, {0x48, 0x83, 0xEC, 0x28});
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    AgentFixture::DebugEvent ev{};
+    ev.kind = wdbg::OsDebugEventKind::DllLoaded;
+    ev.pid = AgentFixture::kPid;
+    ev.tid = AgentFixture::kTid;
+    ev.imageBase = ecBase;
+    b.PushEvent(ev);
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+
+    // Native ARM64EC code -> 4-byte BRK #0xF000; a 0xCC there would silently corrupt the instruction.
+    uint32_t bpNative = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, ecBase + 0x1100, false, bpNative));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1100) == 0x00);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1101) == 0x00);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1102) == 0x3E);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1103) == 0xD4);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1104) == 0x11);
+
+    // x64 range of the same image (and plain x64 modules) -> 0xCC.
+    uint32_t bpX64 = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, ecBase + 0x3100, false, bpX64));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x3100) == 0xCC);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x3101) == 0x83);
+    uint32_t bpPlain = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, false, bpPlain));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, AgentFixture::kCodeAddr) == 0xCC);
+
+    std::vector<uint8_t> mem;
+    CHECK(f.session.ReadMemory(AgentFixture::kPid, ecBase + 0x1100, 6, mem));
+    CHECK(mem == (std::vector<uint8_t>{0xFD, 0x7B, 0xBF, 0xA9, 0x11, 0x22}));
+
+    CHECK(f.session.RemoveBreakpoint(AgentFixture::kPid, ecBase + 0x1100, false));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1100) == 0xFD);
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x1103) == 0xA9);
+    CHECK(f.session.RemoveBreakpoint(AgentFixture::kPid, ecBase + 0x3100, false));
+    CHECK(b.PeekRawByte(AgentFixture::kProcH, ecBase + 0x3100) == 0x48);
+}
+
+void TestArm64_DecodeSuccessors() {
+    using wdbg::arm64::Successors;
+    auto noRegs = [](unsigned, uint64_t&) { return false; };
+    const uint64_t pc = 0x10000;
+    auto one = [&](uint32_t insn, auto&& rd, Successors& s) {
+        uint32_t c[1] = {insn};
+        return wdbg::arm64::DecodeSuccessors(pc, std::span<const uint32_t>(c, 1), rd, s);
+    };
+    Successors s{};
+    CHECK(one(0xD503201Fu, noRegs, s) && s.count == 1 && s.addr[0] == pc + 4 && !s.isCall);           // nop
+    CHECK(one(0x14000010u, noRegs, s) && s.count == 1 && s.addr[0] == pc + 0x40);                     // b +0x40
+    CHECK(one(0x17FFFFFFu, noRegs, s) && s.count == 1 && s.addr[0] == pc - 4);                        // b -4
+    CHECK(one(0x94000040u, noRegs, s) && s.isCall && s.addr[0] == pc + 0x100 && s.returnAddr == pc + 4); // bl
+    CHECK(one(0x54000080u, noRegs, s) && s.count == 2);                                               // b.eq +0x10
+    CHECK(one(0xB4000080u, noRegs, s) && s.count == 2 && s.addr[0] == pc + 0x10 && s.addr[1] == pc + 4); // cbz
+    CHECK(one(0x37080040u, noRegs, s) && s.count == 2 && s.addr[0] == pc + 8);                        // tbnz w0,#1,+8
+    CHECK(!one(0xD65F03C0u, noRegs, s));                                                              // ret, lr unknown
+    auto regs = [](unsigned n, uint64_t& v) { v = (n == 30) ? 0x7FF0'0000'1234ULL : (n == 16 ? 0x0012'0000'5678ULL : 0); return n == 30 || n == 16; };
+    CHECK(one(0xD65F03C0u, regs, s) && s.count == 1 && s.addr[0] == 0x7FF000001234ULL && !s.isCall);  // ret
+    CHECK(one(0xD65F0BFFu, regs, s) && s.addr[0] == 0x7FF000001234ULL);                               // retaa -> x30
+    CHECK(one(0xD63F0200u, regs, s) && s.isCall && s.addr[0] == 0x001200005678ULL && s.returnAddr == pc + 4); // blr x16
+    CHECK(one(0xD61F0200u, regs, s) && !s.isCall && s.addr[0] == 0x001200005678ULL);                  // br x16
+    // ldaxr w8,[x0] ; add w8,w8,#1 ; stlxr w9,w8,[x0] ; cbnz w9,<ldaxr>  -> one BRK after the stlxr only
+    uint32_t seq[4] = {0x885FFC08u, 0x11000508u, 0x8809FC08u, 0x35FFFFA9u};
+    CHECK(wdbg::arm64::DecodeSuccessors(pc, std::span<const uint32_t>(seq, 4), noRegs, s));
+    CHECK(s.count == 1 && s.addr[0] == pc + 12);
+
+    // PAC stripping follows the process VA width (39-bit Android kernel: signature right above bit 38)
+    CHECK((0x16014000BC43ULL & wdbg::arm64::VaMaskFor(0x7FFFFE019CULL)) == 0x14000BC43ULL);
+    CHECK(wdbg::arm64::VaMaskFor(0x7FFF12340000ULL) == 0x00007FFFFFFFFFFFULL);
+
+    // ARM64EC register view through the x64 CONTEXT (ARM64EC_NT_CONTEXT)
+    wdbg::X64Regs r{};
+    r.rcx = 1; r.rax = 8; r.rbp = 29; r.rsp = 31; r.x87Low[0] = 30; r.x87Low[5] = 11;
+    r.x87High[0] = 0x1111; r.x87High[1] = 0x2222; r.x87High[2] = 0x3333; r.x87High[3] = 0x4444;
+    uint64_t v = 0;
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 0, v) && v == 1);
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 8, v) && v == 8);
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 11, v) && v == 11);
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 29, v) && v == 29);
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 30, v) && v == 30);
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 31, v) && v == 31);
+    CHECK(wdbg::X64Arch::Arm64EcGpr(r, 16, v) && v == 0x4444333322221111ULL);
+    CHECK(!wdbg::X64Arch::Arm64EcGpr(r, 13, v) && !wdbg::X64Arch::Arm64EcGpr(r, 28, v));
+}
+
+// Native ARM64EC code cannot be Trap-Flag stepped under Wine/FEX (the thread dies). Continue-over-BP and an
+// F10 StepRange must run on temporary BRK successors, with BL/BLR stepped over via the decoded return address.
+void TestAgent_Arm64EcSoftwareSingleStep() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+    const auto H = AgentFixture::kProcH;
+
+    const uint64_t ecBase = 0x7FF900000000ULL;
+    wdbg::ModuleInfo ec{};
+    ec.pid = AgentFixture::kPid;
+    ec.baseAddress = ecBase;
+    ec.imageSize = 0x10000;
+    ec.dllName = "hybrid_ec.dll";
+    ec.codeRanges = {{0x1000, 0x2000, wdbg::CodeKind::Arm64EC}};
+    b.RegisterModule(H, ec);
+    const uint64_t A = ecBase + 0x1100;
+    auto put = [&](uint64_t at, uint32_t insn) {
+        b.WriteRawMemory(H, at, {uint8_t(insn), uint8_t(insn >> 8), uint8_t(insn >> 16), uint8_t(insn >> 24)});
+    };
+    put(A + 0x0, 0xB4000080u);  // cbz x0, A+0x10
+    put(A + 0x4, 0x94000040u);  // bl  A+0x104
+    put(A + 0x8, 0xD65F03C0u);  // ret
+    put(A + 0xC, 0xD503201Fu);  // nop
+    put(A + 0x10, 0xD503201Fu); // nop
+    put(A + 0x104, 0xD503201Fu);
+    const uint64_t x64Ret = ecBase + 0x3000;  // x64 code (outside the native range): 0xCC, not BRK
+    b.WriteRawMemory(H, x64Ret, {0x48, 0x8B, 0xC1});
+    auto isBrk = [&](uint64_t at) {
+        return b.PeekRawByte(H, at) == 0x00 && b.PeekRawByte(H, at + 1) == 0x00 && b.PeekRawByte(H, at + 2) == 0x3E &&
+               b.PeekRawByte(H, at + 3) == 0xD4;
+    };
+    auto continues = [&] { return b.GetContinueHistory().size(); };
+    auto push = [&](uint64_t addr) {
+        auto r = b.PeekRegs(AgentFixture::kThreadH);
+        r.rip = addr;
+        b.SetRegs(AgentFixture::kThreadH, r);
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid;
+        ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeBreakpoint;
+        ev.exceptionAddress = addr;
+        ev.firstChance = true;
+        b.PushEvent(ev);
+    };
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    AgentFixture::DebugEvent ld{};
+    ld.kind = wdbg::OsDebugEventKind::DllLoaded;
+    ld.pid = AgentFixture::kPid;
+    ld.tid = AgentFixture::kTid;
+    ld.imageBase = ecBase;
+    b.PushEvent(ld);
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, A, false, bpId));
+    CHECK(isBrk(A));
+
+    // 1) BP hit, then Continue: no Trap Flag; BRKs on both CBZ successors; the taken one re-arms the user BP.
+    push(A);
+    CapturedEvent st{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, st));
+    CHECK(ParseStopped(st.payload).reason == wdbg::StopReason::Breakpoint);
+    size_t c0 = continues();
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) == 0);
+    CHECK(b.PeekRawByte(H, A) == 0x80);  // original cbz restored while stepping over it
+    CHECK(isBrk(A + 4) && isBrk(A + 0x10));
+    c0 = continues();
+    push(A + 0x10);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A));                                           // user BP re-armed
+    CHECK(b.PeekRawByte(H, A + 4) == 0x40 && b.PeekRawByte(H, A + 0x10) == 0x1F);  // step BRKs gone
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == 2);  // silent
+
+    // 2) BP hit, then F10 over the line [A, A+0x10): cbz falls through, BL is stepped over via its return
+    //    address, RET leaves the line through x30 (ARM64EC: CONTEXT.FltSave.FloatRegisters[0].Low).
+    auto r = b.PeekRegs(AgentFixture::kThreadH);
+    r.x87Low[0] = x64Ret;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    push(A);
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 2, st));
+    c0 = continues();
+    CHECK(f.session.StepRange(AgentFixture::kTid, A, A + 0x10, A, A + 0x20, /*stepOver=*/true, /*freezeOthers=*/true));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 4) && isBrk(A + 0x10));
+    c0 = continues();
+    push(A + 4);  // fell through: next instruction is the BL
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A) && isBrk(A + 0x104));          // user BP re-armed; BRK on the callee
+    CHECK(b.PeekRawByte(H, A + 0x10) == 0x1F);    // the untaken CBZ successor was removed
+    c0 = continues();
+    push(A + 0x104);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 8));                           // entered the callee: return BP at A+8, callee runs free
+    CHECK(b.PeekRawByte(H, A + 0x104) == 0x1F);  // callee step BRK removed
+    c0 = continues();
+    push(A + 8);  // callee returned (same SP): still inside the line, step the RET
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(b.PeekRawByte(H, x64Ret) == 0xCC);      // RET target is x64 code -> x64 opcode
+    push(x64Ret);
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 3, st));
+    auto s = ParseStopped(st.payload);
+    CHECK(s.reason == wdbg::StopReason::SingleStep);
+    CHECK(s.address == x64Ret);
+    CHECK(b.PeekRawByte(H, x64Ret) == 0x48);      // no step BRK left behind
+    CHECK(b.PeekRawByte(H, A + 8) == 0xC0);
+
+    // 3) Single-step a native RET into code no image covers (JIT / trampoline): the successor gets BRK, not 0xCC.
+    const uint64_t jit = 0x7FFA00000000ULL;
+    b.WriteRawMemory(H, jit, {0x1F, 0x20, 0x03, 0xD5});  // nop
+    r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = A + 8;
+    r.x87Low[0] = jit;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    c0 = continues();
+    CHECK(f.session.SingleStep(AgentFixture::kTid, /*freezeOthers=*/false));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) == 0);
+    CHECK(isBrk(jit));
+    push(jit);
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 4, st));
+    s = ParseStopped(st.payload);
+    CHECK(s.reason == wdbg::StopReason::SingleStep && s.address == jit);
+    CHECK(b.PeekRawByte(H, jit) == 0x1F && b.PeekRawByte(H, jit + 3) == 0xD5);  // restored
+}
+
+// Native ARM64EC frames: packed and .xdata unwind data (body, partial prolog), leaf, EC_CONTEXT hop, CV_ARM64 ids.
+void TestArm64_UnwinderPackedXdataLeafEcContext() {
+    std::unordered_map<uint64_t, uint8_t> mem;
+    auto w64 = [&](uint64_t a, uint64_t v) { for (int i = 0; i < 8; ++i) mem[a + i] = uint8_t(v >> (8 * i)); };
+    auto w32 = [&](uint64_t a, uint32_t v) { for (int i = 0; i < 4; ++i) mem[a + i] = uint8_t(v >> (8 * i)); };
+    auto rd = [&](uint64_t a, uint32_t n, void* dst) {
+        auto* d = static_cast<uint8_t*>(dst);
+        for (uint32_t i = 0; i < n; ++i) {
+            auto it = mem.find(a + i);
+            if (it == mem.end()) return false;
+            d[i] = it->second;
+        }
+        return true;
+    };
+    const uint64_t base = 0x7FF900000000ULL;
+    const uint32_t packed = 1u | (0x40u << 2) | (2u << 16) | (3u << 21) | (3u << 23);  // RegI=2, CR=3, 48-byte frame
+    std::vector<wdbg::arm64::RuntimeFunction> pdata = {{0x1000, packed}, {0x2000, 0x3000}, {0x4000, 0x5000}};
+    // .xdata @0x3000: 0x40 insns, 2 code words: alloc_s(64) set_fp save_fplr_x(16) save_next save_r19r20_x(32) end
+    w32(base + 0x3000, 0x40u | (2u << 27));
+    for (uint8_t i = 0, c[] = {0x04, 0xE1, 0x81, 0xE6, 0x24, 0xE4, 0xE3, 0xE3}; i < 8; ++i) mem[base + 0x3004 + i] = c[i];
+    // .xdata @0x5000: MSFT_OP_EC_CONTEXT, end
+    w32(base + 0x5000, 0x10u | (1u << 27));
+    for (uint8_t i = 0, c[] = {0xEB, 0xE4, 0xE3, 0xE3}; i < 4; ++i) mem[base + 0x5004 + i] = c[i];
+    auto unwind = [&](wdbg::X64Regs& r) {
+        auto u = wdbg::arm64::FromEcContext(r);
+        auto res = wdbg::arm64::UnwindFrame(rd, base, std::span<const wdbg::arm64::RuntimeFunction>(pdata), u);
+        wdbg::arm64::ToEcContext(u, r);
+        return res.status;
+    };
+    using St = wdbg::arm64::UnwindStatus;
+
+    // 1) packed, body: stp x19,x20,[sp,#-16]! ; stp fp,lr,[sp,#-32]! ; mov fp,sp ; (alloca: sp below fp)
+    w64(0xFFF0, 0x1919); w64(0xFFF8, 0x2020); w64(0xFFD0, 0xF0F0); w64(0xFFD8, base + 0x8888);
+    wdbg::X64Regs r{};
+    r.rip = base + 0x1000 + 0x20;
+    r.rsp = 0xFF00;
+    r.rbp = 0xFFD0;
+    r.x87Low[0] = 0xDEAD;
+    CHECK(unwind(r) == St::Ok);
+    CHECK(r.rip == base + 0x8888 && r.rsp == 0x10000 && r.rbp == 0xF0F0 && r.r12 == 0x1919 && r.r13 == 0x2020);
+    // packed, after only the first prolog instruction: x19/x20 saved, lr still live
+    r = {};
+    r.rip = base + 0x1000 + 4;
+    r.rsp = 0xFFF0;
+    r.x87Low[0] = base + 0x7777;
+    CHECK(unwind(r) == St::Ok);
+    CHECK(r.rip == base + 0x7777 && r.rsp == 0x10000 && r.r12 == 0x1919);
+    // packed, function entry: nothing executed
+    r = {};
+    r.rip = base + 0x1000;
+    r.rsp = 0x10000;
+    r.x87Low[0] = base + 0x6666;
+    CHECK(unwind(r) == St::Ok && r.rip == base + 0x6666 && r.rsp == 0x10000);
+
+    // 2) .xdata, body and partial prolog (save_next widens save_r19r20_x to x19..x22)
+    w64(0x1FFE0, 0x19); w64(0x1FFE8, 0x20); w64(0x1FFF0, 0x21); w64(0x1FFF8, 0x22);
+    w64(0x1FFD0, 0xF00D); w64(0x1FFD8, base + 0x9999);
+    r = {};
+    r.rip = base + 0x2000 + 0x40;
+    r.rsp = 0x1FF90;
+    r.rbp = 0x1FFD0;
+    CHECK(unwind(r) == St::Ok);
+    CHECK(r.rip == base + 0x9999 && r.rsp == 0x20000 && r.rbp == 0xF00D);
+    CHECK(r.r12 == 0x19 && r.r13 == 0x20 && r.r14 == 0x21 && r.r15 == 0x22);
+    r = {};
+    r.rip = base + 0x2000 + 12;  // save_fplr_x done, set_fp/alloc_s not yet
+    r.rsp = 0x1FFD0;
+    r.rbp = 0x1234;
+    CHECK(unwind(r) == St::Ok);
+    CHECK(r.rip == base + 0x9999 && r.rsp == 0x20000 && r.rbp == 0xF00D && r.r15 == 0x22);
+
+    // 3) leaf (no .pdata entry): caller = lr, sp unchanged
+    r = {};
+    r.rip = base + 0x6000;
+    r.rsp = 0x5000;
+    r.x87Low[0] = base + 0x1234;
+    CHECK(unwind(r) == St::Leaf && r.rip == base + 0x1234 && r.rsp == 0x5000);
+
+    // 4) EC -> x64 boundary: an x64 CONTEXT saved at sp describes the caller
+    r = {};
+    r.rip = base + 0x4004;
+    r.rsp = 0x30000;
+    auto u = wdbg::arm64::FromEcContext(r);
+    auto res = wdbg::arm64::UnwindFrame(rd, base, std::span<const wdbg::arm64::RuntimeFunction>(pdata), u);
+    CHECK(res.status == St::EcContext && res.contextAddr == 0x30000);
+    for (uint64_t a = 0; a < 0x2A0; ++a) mem[0x30000 + a] = 0;
+    w64(0x30000 + 0xF8, 0x140001234ULL);  // Rip
+    w64(0x30000 + 0x98, 0x31000);         // Rsp
+    w64(0x30000 + 0xA0, 0x31080);         // Rbp
+    wdbg::X64Regs x{};
+    CHECK(wdbg::arm64::ReadX64Context(rd, res.contextAddr, x));
+    CHECK(x.rip == 0x140001234ULL && x.rsp == 0x31000 && x.rbp == 0x31080);
+
+    // 5) CV_ARM64 register ids (cvconst.h) through the ARM64EC view
+    wdbg::X64Regs c{};
+    c.rsp = 0x111; c.rbp = 0x222; c.rcx = 0xFFFFFFFF00000005ULL; c.x87Low[0] = 0x333; c.xmmLow[1] = 0x3FF0000000000000ULL;
+    uint64_t v = 0;
+    CHECK(wdbg::arm64::CvArm64RegValue(81, c, v) && v == 0x111);   // SP
+    CHECK(wdbg::arm64::CvArm64RegValue(79, c, v) && v == 0x222);   // FP
+    CHECK(wdbg::arm64::CvArm64RegValue(80, c, v) && v == 0x333);   // LR
+    CHECK(wdbg::arm64::CvArm64RegValue(50, c, v) && v == 0xFFFFFFFF00000005ULL);  // X0
+    CHECK(wdbg::arm64::CvArm64RegValue(10, c, v) && v == 5);       // W0
+    CHECK(wdbg::arm64::CvArm64RegValue(141, c, v) && v == 0x3FF0000000000000ULL);  // D1
+    CHECK(!wdbg::arm64::CvArm64RegValue(63, c, v));                // X13: not in the ARM64EC context
+
+    // 6) Real MSVC encodings (checked against dumpbin /unwindinfo of the ARM64EC fake_d3d12.dll).
+    //    Packed 0x00A10035 (RegI=1, CR=1, 16-byte frame): MSVC emits `sub sp,sp,#16 ; stp x19,lr,[sp]`,
+    //    not a pre-indexed pair store.
+    pdata.push_back({0x8000, 0x00A10035u});
+    //    $ientry_thunk xdata: pacibsp ; stp q6,q7,[sp,#-0xA0]! (save_any_reg Q pair + writeback) ;
+    //    save_next x4 (q8..q15) ; stp fp,lr,[sp,#-16]! ; mov fp,sp ; epilog at insn 0x12 (code index 0x0B)
+    //    starting with a body-level `add sp,sp,#0x20`.
+    pdata.push_back({0x9000, 0xA000});
+    const uint32_t thunkX[] = {0x4040001D, 0x02C00012, 0xE6E681E1, 0x66E7E6E6, 0x02E4FC89,
+                               0x884EE781, 0xE7864CE7, 0x48E7844A, 0x8966E782, 0xE4E3E3FC};
+    for (uint32_t i = 0; i < 10; ++i) w32(base + 0xA000 + 4 * i, thunkX[i]);
+
+    const uint64_t P = 0x60000;  // caller SP of the packed function
+    w64(P - 16, 0x1313); w64(P - 8, base + 0x4321);
+    r = {};
+    r.rip = base + 0x8000 + 0x10;  // body
+    r.rsp = P - 16;
+    r.x87Low[0] = 0xDEAD;
+    CHECK(unwind(r) == St::Ok);
+    CHECK(r.rip == base + 0x4321 && r.rsp == P && r.r12 == 0x1313);
+    r = {};
+    r.rip = base + 0x8000 + 4;  // after the sub, before the stp: lr still live
+    r.rsp = P - 16;
+    r.x87Low[0] = base + 0x5555;
+    CHECK(unwind(r) == St::Ok && r.rip == base + 0x5555 && r.rsp == P);
+
+    const uint64_t S = 0x50000;  // caller SP of the thunk
+    const uint64_t fpAt = S - 0xB0;
+    w64(fpAt, 0xF00F); w64(fpAt + 8, base + 0x2468);
+    for (int q = 6; q <= 15; ++q) w64(S - 0xA0 + 16 * uint64_t(q - 6), 0xD000u + q);  // low halves of q6..q15
+    auto thunkAt = [&](uint32_t off, uint64_t sp, bool fpLrLive) {
+        wdbg::X64Regs t{};
+        t.rip = base + 0x9000 + off;
+        t.rsp = sp;
+        t.rbp = fpLrLive ? 0xF00F : fpAt;
+        t.x87Low[0] = fpLrLive ? base + 0x2468 : 0xBAD;
+        CHECK(unwind(t) == St::Ok);
+        CHECK(t.rip == base + 0x2468 && t.rsp == S && t.rbp == 0xF00F);
+        CHECK(t.xmmLow[8] == 0xD008 && t.xmmLow[15] == 0xD00F);
+    };
+    thunkAt(0x40, fpAt - 0x20, false);  // body, with the extra 0x20 allocation
+    thunkAt(0x48, fpAt - 0x20, false);  // first epilog instruction (not yet executed)
+    thunkAt(0x4C, fpAt, false);         // after add sp,sp,#0x20
+    thunkAt(0x50, S - 0xA0, true);      // after ldp fp,lr
+    thunkAt(0x1C, fpAt, false);         // prolog: before mov fp,sp
 }
 
 void TestAgent_StepRangePrologAndRecursiveCallOver() {
@@ -1459,6 +1902,11 @@ int main() {
     const TestCase cases[] = {
         {"Agent: Breakpoint patch, ReadMemory mask & co-located ref-count (B12)", TestAgent_BreakpointPatchMaskAndRefCount},
         {"Agent: 4-byte SyntheticArm64Arch BRK opcode patch & ReadMemory mask", TestAgent_FourByteArm64BreakpointMasking},
+        {"PE: ARM64X CHPE code map parse & CodeKindAtRva", TestPeHybrid_ParseChpeCodeMap},
+        {"Agent: hybrid ARM64EC image gets BRK in native code, 0xCC in x64 code", TestAgent_HybridImageBreakpointOpcodePerAddress},
+        {"ARM64: successor decoder (B/BL/cond/BR/BLR/RET/PAC/LDXR seq) & ARM64EC GPR view", TestArm64_DecodeSuccessors},
+        {"Agent: ARM64EC software single-step (no TF) for Continue-over-BP & F10 over BL", TestAgent_Arm64EcSoftwareSingleStep},
+        {"ARM64: unwinder (packed/.xdata/partial prolog/leaf/EC_CONTEXT) & CV_ARM64 regs", TestArm64_UnwinderPackedXdataLeafEcContext},
         {"Agent: StepRange prolog safety & recursive CALL Step Over", TestAgent_StepRangePrologAndRecursiveCallOver},
         {"Agent: Pause() latched during internal micro-pause (B22)", TestAgent_PauseDuringInternalMicroPauseB22},
         {"Agent: Clean Detach unpatches, clears TF & drains stale 0xCC (B9)", TestAgent_CleanDetachUnpatchesClearsTfAndDrainsStaleBpB9},

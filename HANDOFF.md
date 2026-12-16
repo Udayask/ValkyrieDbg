@@ -2,7 +2,7 @@
 
 **Repository:** `https://github.com/Udayask/ValkyrieDbg`  
 **Local path:** any checkout (commands below run from the repo root; test scripts derive WSL/Wine paths from their own location)  
-**Goal:** Build a fast, Visual Studio-integrated C++ debugger for debugging MSVC-compiled PE DLLs (specifically a custom `d3d12.dll` runtime) running locally on Windows, inside **Wine on Linux/WSL2**, and eventually **Wine ARM64EC on Android** via `adb forward`.
+**Goal:** Build a fast, Visual Studio-integrated C++ debugger for debugging MSVC-compiled PE DLLs (specifically a custom `d3d12.dll` runtime) running locally on Windows, inside **Wine on Linux/WSL2**, and **Wine ARM64EC on Android** via `adb forward` (x64 DLLs under FEX, or native ARM64EC DLLs).
 
 ---
 
@@ -15,7 +15,7 @@
 - **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 161/161 core (~20 s), 1,802/1,802 matrix (~2.5 m), 13/13 native C++20 unit tests (~80 ms)**
   - Tiers: `unit` (13 in-memory C++20 tests), `smoke` (31), `core` (161), `wine` (22), `soak` (8), `matrix` (1,802), `full` (1,963).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
-- **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Next milestone**
+- **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
 ---
 
@@ -56,8 +56,10 @@ python tools\run_all_tests.py --tier full --jobs 8   # 1,962 cases (~2.7m)
 
 ```text
 protocol/
-  wire_protocol.hpp         # Binary TCP protocol v3 (TargetArch, per-PID routing, Detach RPC, isInternal BP flag, StepRange, X64Regs with xmmLow[16])
-  arch_traits.hpp           # Leaf C++20 ArchConcept, HasArch<T>, and X64Arch (breakpoint opcode span, IP/SP/FP, single-step flag, display register iterator)
+  wire_protocol.hpp         # Binary TCP protocol v4 (TargetArch, per-PID routing, Detach RPC, isInternal BP flag, StepRange, X64Regs with xmmLow[16] + x87/MM block, ModuleInfo code map)
+  arch_traits.hpp           # Leaf C++20 ArchConcept, HasArch<T>, and X64Arch (breakpoint opcode span, IP/SP/FP, single-step flag, display register iterator, ARM64EC hooks: BRK opcode, Arm64EcGpr, ARM64EC register view)
+  pe_hybrid.hpp             # ARM64EC/ARM64X CHPE code map + ExtraRFETable parser (agent BP opcode choice, adapter unwinder)
+  arm64_decode.hpp          # AArch64 successor decoder for software single-step in native code
 agent/                      # dbg_agent.exe — pure Win32 Debug API + Winsock2 (static CRT /MT)
   main.cpp                  # Instantiates DebugSessionT<WinX64AgentTraits> + TcpServerT<WinX64AgentTraits>
   agent_traits.hpp          # OS-neutral OsDebugEvent, ProcessBackendConcept, HasProcessBackend<T>, AgentTraits<T>
@@ -73,13 +75,14 @@ adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA S
   symbol_types.hpp          # Lightweight DIA-free symbol/frame/variable types shared by production and mock symbol engines
   diag_log.hpp              # Structured JSONL Flight Recorder (ISO timestamps, t_ms/dt_ms, rotating 10-session pruning)
   json.hpp                  # Self-contained JSON parser/serializer (std::isfinite guard, UTF-16 surrogate pair decoding)
+  arm64_unwind.hpp          # ARM64 packed/.xdata virtual unwinder + EC_CONTEXT hop + CV_ARM64 register ids (DIA-free, unit-tested)
   tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + Detach RPC + RPC latency telemetry
   dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; 2-pass exact/inlinee source BP resolution (+15 snap bound), live-range findChildrenExByVA + XMM/8/16-bit reg decoding, bitfields/wchar_t*/typedefs/base-class/static/ptr[i], UWOP_SET_FPREG unwind fix
   dap_server.hpp/.inl       # DapServerT<AdapterTraits> — multi-site BP binding, recursive/multi-thread StepOut, symbol-less 1-step stop (B27), clean Detach, Win32 arg quoting, 4 KB page cache, deadlock-aware Pause
 tests/                      # Native C++20 Traits-Bundle unit tests (links only wire_protocol, ~80 ms)
   mock_process_backend.hpp  # MockProcessBackend<HasArch> + TestX64AgentTraits : WinX64AgentTraits
   mock_adapter_components.hpp # MockAgentClient, MockSymbolEngine, MemoryDapTransport + TestX64AdapterTraits : WinX64AdapterTraits
-  unit_tests.cpp            # 19 deterministic in-memory unit tests (incl. 4-byte SyntheticArm64Arch, B9/B12/B17/B22/B23/B26/B27/B28/B30/B33)
+  unit_tests.cpp            # 24 deterministic in-memory unit tests (incl. 4-byte SyntheticArm64Arch, ARM64EC soft step/decoder/unwinder, B9/B12/B17/B22/B23/B26/B27/B28/B30/B33)
 vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 18)
   ValkyrieDbg.csproj        # PackageReference VSSDK project bundling Release Native\ binaries + logos
   source.extension.vsixmanifest
@@ -139,27 +142,31 @@ tools/
 21. **Mismatched PDBs are rejected (`B31`, `adapter/dia_symbols.cpp`):** `FindPdbCandidates` returns every existing candidate (CodeView path, then each `symbolPaths` entry). The first whose GUID *and* Age match the module is used; mismatching ones are released and reported (`pdb_guid_mismatch`, `pdbLoaded=false`, `pdbRejected=N`). Never fall back to a mismatched PDB: its lines and variable locations describe a different build.
 22. **Unwinder restores XMM6..XMM15 (`B32`, `UnwindOneFrame`):** `UWOP_SAVE_XMM128` (op 8, offset x16) and `UWOP_SAVE_XMM128_FAR` (op 9, unscaled 32-bit) restore `xmmLow[n]` from the same frame base as `UWOP_SAVE_NONVOL`, so `/O2` float/double locals in caller frames are correct (case 162).
 23. **Long single lines step to completion (`B33`):** the agent runs `rep` string ops behind an internal BP at the next instruction (`X64Arch::RepeatedStringOpLength`, optional arch hook) instead of trapping per iteration, single-steps up to `kRangeStepBudget` (4096) instructions per `StepRange`, and the adapter merges adjacent same-line records into one range and keeps re-issuing while still on the line under a wall-clock budget (`dbg_adapter.exe --step-timeout <seconds>`, default 10, 0 = unlimited; VSIX `StepTimeoutSeconds`) instead of a fixed 256 count. When the budget runs out it stops with a console message. Windows TF stepping costs ~50 us/instruction, so a loop line of ~200K instructions is the practical limit. `Continue(threadId)` deliberately ignores `threadId` (DAP continue resumes all threads; the BP step-over applies to the event thread).
+24. **Caller-frame locals are looked up at the call site (`B34`, `UnwoundFrame::scopeVA`):** `GetFrameLocals` uses `rip - 1` (x64) or `pc - 4` (native ARM64) for caller frames, the same address the line lookup uses, instead of the return address. MSVC's ARM64 `S_DEFRANGE_REGISTER` ranges end right after the `BL` (e.g. `keepX` in D9 over `[0x59A8, 0x59BC)` with the return address at `0x59BC`), so the caller's callee-saved FP/GPR locals looked dead. Regression: case 173 (ARM64EC `/O2` on the phone).
 
 ---
 
-## 5. Next Milestone: Stage 3 — ARM64EC & Android Wine (`adb forward`)
+## 5. Stage 3 — ARM64EC & Android Wine (`adb forward`)
 
-Suggested implementation order:
+### 5.1 Done (protocol v4)
 
-1. **Wire Protocol (`protocol/wire_protocol.hpp`):**
-   - Bump `kProtocolVersion` to 4 and add `Arm64Regs` (`x[29]`, `fp`, `lr`, `sp`, `pc`, `cpsr`) alongside `X64Regs` (note `TargetArch::ARM64EC = 2` is already defined).
-   - Carry arch-tagged register blobs in `GetRegs` and `EvtStopped`.
-2. **ARM64EC PE Code-Map Inspection (`agent/pe_inspector.cpp`):**
-   - Read `IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG` → `CHPEMetadataPointer` → `IMAGE_ARM64EC_METADATA` (`CodeMap`, `CodeMapCount`) to classify any RVA in a loaded module as **x64 emulated code** vs **ARM64EC native code** (crucial because an ARM64EC process runs x64 game code calling into native ARM64EC `d3d12.dll` code!).
-3. **ARM64EC Breakpoints & Stepping (`agent/debug_session.inl`):**
-   - Use `0xCC` (1 byte) for x64 code ranges and `0xD43E0000` (`BRK #0xF000`, 4 bytes, little-endian) for ARM64EC native code ranges; save/restore 4 bytes accordingly and mask all 4 bytes in `ReadMemory`.
-   - Use `ARM64EC_NT_CONTEXT` / `CONTEXT_ARM64` when compiled for ARM64EC (`#if defined(_M_ARM64EC) || defined(_M_ARM64)`).
-   - Hardware single-step on ARM64 uses `CPSR` bit 21 (`SS` / `0x00200000`) — verify behavior under Android Wine; if Wine ARM64 doesn't forward `CPSR.SS`, implement a lightweight ARM64 next-PC decoder (`B`, `BL`, `BR`, `BLR`, `RET`, `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `B.cond`) with one-shot `BRK #0xF000` software stepping.
-4. **ARM64EC Build Target (`CMakeLists.txt`):**
-   - Add an ARM64EC preset/build command for `dbg_agent.exe` using MSVC's installed `arm64ec` toolset (`vcvarsamd64_arm64.bat` + `/arm64EC` + `/MACHINE:ARM64EC`).
-5. **ARM64 Stack Unwinding & Locals (`adapter/dia_symbols.cpp`):**
-   - Implement ARM64 `.pdata` packed & unpacked `.xdata` unwind records (`IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY`), plus `CV_ARM64_*` register IDs (`CV_ARM64_X0..X29`, `CV_ARM64_SP`, `CV_ARM64_LR`, `CV_ARM64_PC`) in `ResolveRegValue`.
-6. **Optional UX Enhancements (`adapter/` & `vsix/`):**
-   - PDB GUID/Age mismatch warning on `EvtModuleLoad` (compare `ModuleInfo.pdbGuid`/`pdbAge` against `IDiaSymbol::get_guid`/`get_age`).
+Verified on a Winlator (Proton 9.0 ARM64EC + FEX) phone, wine tier in three configurations: x64 agent + x64 DLLs, ARM64EC agent + x64 DLLs, ARM64EC agent + ARM64EC DLLs (`VALK_ANDROID_AGENT`, `VALK_WINE_HARNESS`; `--tier wine-ec` runs all three; see CLAUDE.md). Native-DLL soak: F10 p50 ≈ 7 ms (software stepping) vs ≈ 1.6 ms for emulated x64.
+
+- **One register model.** An ARM64EC process shows every thread through the x64 `CONTEXT`, so there is no separate `Arm64Regs`: `X64Regs` gained the x87/MM block (`x87Low[8]`, `x87High[8]`), which is where `ARM64EC_NT_CONTEXT` keeps lr, x6, x7, x9–x12, x15 and the 16-bit pieces of x16/x17. `X64Arch::Arm64EcGpr` / `Arm64EcSetGpr` map Xn ↔ fields (x13, x14, x18, x23, x24, x28 are not representable; ARM64EC code doesn't use them). Verified on the phone: x16 read through the context at an entry thunk's `br xip0` matches the value its `adrp`/`ldr` pair loads.
+- **Code map** (`protocol/pe_hybrid.hpp`, agent `pe_inspector.cpp`, serialized in `ModuleInfo::codeRanges` since v4): load config `+0xC8` `CHPEMetadataPointer` → CodeMap (kind 0 = ARM64, 1 = ARM64EC, 2 = x64) and `ExtraRFETable`. A pure ARM64 image (machine `0xAA64`, e.g. Wine's ntdll) is one ARM64 range.
+- **Breakpoints:** per address, `BRK #0xF000` (`00 00 3E D4`) in native code and `0xCC` elsewhere (`BreakpointRecord::size/native`, `OpcodeFor`). A 0xCC in native code doesn't trap: it rewrites the instruction's low byte and the target runs on with corrupted code. A BRK hit arrives as first-chance `0x80000003` with PC = BRK address. Explicit `__debugbreak` (BRK not ours) is stepped past (+4) before reporting, because ARM64 doesn't advance PC.
+- **Software single-step** (`protocol/arm64_decode.hpp`, `DebugSessionT::ArmSingleStep`): Trap Flag on a native thread makes the thread silently exit under Wine/FEX. Every TF site now goes through `ArmSingleStep`. For native code it decodes the instruction (B/BL, B.cond, CBZ/CBNZ, TBZ/TBNZ, BR/BLR/RET and PAC forms, LDXR…STXR as one unit) and plants internal BRKs on all successors (both sides of a conditional, so no NZCV evaluation). A successor hit by the stepping thread becomes `kExcCodeSingleStep`. Siblings hitting a transient step BRK are rewound and re-run. Undecodable indirect branches fall back to lr (`soft_step_undecodable` diag). A successor that no loaded image covers (JIT code, trampolines) gets a BRK too (`InstallInternalBp(..., nativeOutsideModules)`); the stale-BP check accepts either opcode there.
+- **Step over / out:** `BL` pushes nothing. The decoder reports the call (`lastStepCallRet`), and StepRange installs its return BP from that instead of `[SP]`. The adapter's StepOut accepts the return-address hit when `SP >= unwound caller SP` (`m_stepOutCallerSp`) instead of `SP > start SP`.
+- **Unwinding** (`adapter/arm64_unwind.hpp`, `SymbolManager::UnwindArm64Frame`): ARM64 packed (Flag 1/2, canonical prolog rebuilt as instructions) and `.xdata` unwind codes, including partially executed prologs/epilogs, `save_next`, `save_any_reg`, `MSFT_OP_MACHINE_FRAME` / `CONTEXT`, and `MSFT_OP_EC_CONTEXT` (EC → x64 boundary). Entry thunks are unwound like any frame, and lr then holds the x64 return address (the emulator already popped it). The x64 unwinder takes over in `test_host`. PAC signatures are stripped with `VaMaskFor(highest mapped address)` (39-bit VA on the test phone). Cross-checked offline against `dumpbin /unwindinfo` of the four ARM64EC binaries: the packed prolog model matches all 906 distinct packed encodings instruction for instruction, and a simulator that executes each listed prolog/epilog and unwinds at every offset agrees on 96,344 points in 13,217 functions (packed and `.xdata`). This found two bugs, now fixed and covered by unit-test vectors: `save_any_reg` decoding, and packed `RegI=1, CR=1`, which MSVC emits as `sub sp,sp,#16; stp x19,lr,[sp]`.
+- **Locals and registers:** `CV_ARM64_*` ids (they overlap `CV_AMD64_*` numerically, so `UnwoundFrame::arm64` selects the table) via `arm64::CvArm64RegValue`. Native frames show a "Registers (ARM64EC)" scope.
+- **Build:** `tools\build_arm64ec.bat` → `build-arm64ec\` (native `dbg_agent`, ARM64EC `fake_d3d12`/`fake_dxgi`/`fake_d3d12_opt`).
+- **`/O2` coverage:** the `/O2` cases 71–79 and 162 also run through Wine as 164–173. On the phone with `VALK_WINE_HARNESS=arm64ec` that is the ARM64EC `/O2` build. Case 173 checks d8/d9 restored from the callee's `stp d8,d9` save slot against real compiler output (`OptXmmCaller` keeps `keepX`/`keepY` in d9/d8, and `OptXmmCallee` saves and reuses both). All 11 `/O2` Wine cases pass in all three combinations.
+- **VSIX** ships the native agent as `Native\ARM64EC\dbg_agent.exe` (case 65 checks parity when `build-arm64ec` exists).
+
+### 5.2 Remaining
+
+1. Classic ARM64 code that uses x13/x14/x23/x24/x28 (pure ARM64 system DLLs) can't be stepped through precisely: those registers aren't in the ARM64EC context. Stepping falls back to lr.
+2. Exit thunks / `__os_arm64x_check_icall` in step-into: today the adapter single-steps through them as non-source code (≈ 20 instructions). A "step into the resolved x11 target" shortcut would be faster.
+3. **Optional UX enhancements (`adapter/` & `vsix/`):**
    - Built-in pretty-printers for MSVC `std::string`, `std::vector`, `std::atomic` in `FormatTypedValue`.
    - Attach-to-PID tab (using `ListProcesses` RPC) and one-click `adb forward` helper inside `ValkyrieDbg` VSIX.

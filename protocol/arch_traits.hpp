@@ -59,6 +59,110 @@ struct X64Arch {
         return std::span<const std::byte>(kBreakpointOpcode);
     }
 
+    // Optional hybrid hook (ARM64EC processes on ARM64 hosts): one x64 CONTEXT view, but native
+    // ARM64EC/ARM64 code ranges (from the image's CHPE code map) need the 4-byte BRK #0xF000 that
+    // Windows uses for __debugbreak on ARM64. A 0xCC there does not trap; it silently rewrites the
+    // low byte of an ARM64 instruction.
+    static constexpr size_t kNativeBreakpointSize = 4;
+    static constexpr std::array<std::byte, kNativeBreakpointSize> kNativeBreakpointOpcode{
+        std::byte{0x00}, std::byte{0x00}, std::byte{0x3E}, std::byte{0xD4}};  // 0xD43E0000 little-endian
+    static constexpr std::span<const std::byte> NativeBreakpointBytes() noexcept {
+        return std::span<const std::byte>(kNativeBreakpointOpcode);
+    }
+
+    // Optional hybrid hook: native register Xn of an ARM64EC thread as seen through the x64 CONTEXT
+    // (ARM64EC_NT_CONTEXT in winnt.h). n = 31 is SP. x13, x14, x18, x23, x24, x28 are not representable
+    // (ARM64EC code may not use them), so the call fails for those.
+    static constexpr bool Arm64EcGpr(const Registers& r, unsigned n, uint64_t& out) noexcept {
+        auto hi16 = [&](unsigned first) {
+            return static_cast<uint64_t>(r.x87High[first]) | (static_cast<uint64_t>(r.x87High[first + 1]) << 16) |
+                   (static_cast<uint64_t>(r.x87High[first + 2]) << 32) |
+                   (static_cast<uint64_t>(r.x87High[first + 3]) << 48);
+        };
+        switch (n) {
+        case 0: out = r.rcx; return true;
+        case 1: out = r.rdx; return true;
+        case 2: out = r.r8; return true;
+        case 3: out = r.r9; return true;
+        case 4: out = r.r10; return true;
+        case 5: out = r.r11; return true;
+        case 6: out = r.x87Low[1]; return true;
+        case 7: out = r.x87Low[2]; return true;
+        case 8: out = r.rax; return true;
+        case 9: out = r.x87Low[3]; return true;
+        case 10: out = r.x87Low[4]; return true;
+        case 11: out = r.x87Low[5]; return true;
+        case 12: out = r.x87Low[6]; return true;
+        case 15: out = r.x87Low[7]; return true;
+        case 16: out = hi16(0); return true;
+        case 17: out = hi16(4); return true;
+        case 19: out = r.r12; return true;
+        case 20: out = r.r13; return true;
+        case 21: out = r.r14; return true;
+        case 22: out = r.r15; return true;
+        case 25: out = r.rsi; return true;
+        case 26: out = r.rdi; return true;
+        case 27: out = r.rbx; return true;
+        case 29: out = r.rbp; return true;
+        case 30: out = r.x87Low[0]; return true;
+        case 31: out = r.rsp; return true;
+        default: return false;
+        }
+    }
+
+    static constexpr bool Arm64EcSetGpr(Registers& r, unsigned n, uint64_t v) noexcept {
+        auto setHi16 = [&](unsigned first) {
+            for (unsigned i = 0; i < 4; ++i) r.x87High[first + i] = static_cast<uint16_t>(v >> (16 * i));
+        };
+        switch (n) {
+        case 0: r.rcx = v; return true;
+        case 1: r.rdx = v; return true;
+        case 2: r.r8 = v; return true;
+        case 3: r.r9 = v; return true;
+        case 4: r.r10 = v; return true;
+        case 5: r.r11 = v; return true;
+        case 6: r.x87Low[1] = v; return true;
+        case 7: r.x87Low[2] = v; return true;
+        case 8: r.rax = v; return true;
+        case 9: r.x87Low[3] = v; return true;
+        case 10: r.x87Low[4] = v; return true;
+        case 11: r.x87Low[5] = v; return true;
+        case 12: r.x87Low[6] = v; return true;
+        case 15: r.x87Low[7] = v; return true;
+        case 16: setHi16(0); return true;
+        case 17: setHi16(4); return true;
+        case 19: r.r12 = v; return true;
+        case 20: r.r13 = v; return true;
+        case 21: r.r14 = v; return true;
+        case 22: r.r15 = v; return true;
+        case 25: r.rsi = v; return true;
+        case 26: r.rdi = v; return true;
+        case 27: r.rbx = v; return true;
+        case 29: r.rbp = v; return true;
+        case 30: r.x87Low[0] = v; return true;
+        case 31: r.rsp = v; return true;
+        default: return false;
+        }
+    }
+
+    // Optional hybrid hook: register view of a frame executing native ARM64EC code.
+    template <typename Fn>
+    static void ForEachArm64EcDisplayRegister(const Registers& r, Fn&& fn) {
+        static constexpr const char* kNames[] = {
+            "X0", "X1", "X2", "X3", "X4", "X5", "X6", "X7", "X8", "X9", "X10", "X11", "X12", "X13", "X14", "X15",
+            "X16", "X17", "X18", "X19", "X20", "X21", "X22", "X23", "X24", "X25", "X26", "X27", "X28", "FP", "LR", "SP"};
+        fn(RegisterDisplayEntry{"PC", r.rip, "uint64_t", 8});
+        uint64_t v = 0;
+        for (unsigned n : {31u, 29u, 30u}) {
+            if (Arm64EcGpr(r, n, v)) fn(RegisterDisplayEntry{kNames[n], v, "uint64_t", 8});
+        }
+        for (unsigned n = 0; n <= 28; ++n) {
+            if (Arm64EcGpr(r, n, v)) fn(RegisterDisplayEntry{kNames[n], v, "uint64_t", 8});
+        }
+        // NZCV travels in the x64 EFlags image (SF, ZF, CF, OF).
+        fn(RegisterDisplayEntry{"EFLAGS(NZCV)", static_cast<uint64_t>(r.eflags), "uint32_t", 4});
+    }
+
     static constexpr const char* ScopeName() noexcept {
         return "Registers (x64)";
     }

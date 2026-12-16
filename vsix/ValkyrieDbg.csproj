@@ -109,7 +109,18 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
+    <!-- Native ARM64EC agent for Wine ARM64EC on Android (tools\build_arm64ec.bat). Copy it into the Winlator
+         container instead of the x64 agent: it runs natively instead of under FEX. -->
+    <Content Include="..\build-arm64ec\bin\Release\dbg_agent.exe" Condition="Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')">
+      <Link>Native\ARM64EC\dbg_agent.exe</Link>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
   </ItemGroup>
+
+  <Target Name="WarnMissingArm64EcAgent" BeforeTargets="Build" Condition="!Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')">
+    <Warning Text="build-arm64ec\bin\Release\dbg_agent.exe not found: the VSIX will not contain Native\ARM64EC\dbg_agent.exe. Run tools\build_arm64ec.bat first." />
+  </Target>
 
   <ItemGroup>
     <Reference Include="PresentationCore" />
