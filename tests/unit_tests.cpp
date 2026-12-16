@@ -1576,6 +1576,51 @@ void TestAdapter_ProtocolVersionMismatchRefusedB30() {
     CHECK(client.launchCalls.size() == 1);
 }
 
+// The agent's `agent_info` diag event (sent after Hello) becomes a Debug Output line naming the agent build and
+// host; an x64 agent on an ARM64 host gets a hint to use the native ARM64EC agent.
+void TestAdapter_AgentInfoConsoleLine() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    f.InitializeAndLaunch();
+    auto emit = [&](const std::string& json) {
+        wdbg::ByteWriter w;
+        w.WriteU8(static_cast<uint8_t>(wdbg::DiagLevel::Info));
+        w.WriteString("agent");
+        w.WriteString("agent_info");
+        w.WriteString(json);
+        client.EmitAgentEvent(wdbg::MsgType::EvtDiagLog, w);
+    };
+    // n-th output event whose text names the agent
+    auto agentLine = [&](size_t n) {
+        size_t seen = 0;
+        for (size_t k = 0; k < 32; ++k) {
+            wdbg::Json e;
+            if (!f.server.GetTransport().WaitForEvent("output", e, k, 1000)) break;
+            const std::string text = e["body"]["output"].AsString();
+            if (text.find("connected to dbg_agent") == std::string::npos) continue;
+            CHECK(e["body"]["category"].AsString() == "console");
+            if (seen++ == n) return text;
+        }
+        return std::string();
+    };
+
+    emit(R"({"build":"x64","host":"wine","wineVersion":"9.0","hostSystem":"Linux","nativeMachine":"arm64","pid":42,"protocol":4})");
+    std::string line = agentLine(0);
+    CHECK(line.find("protocol v4") != std::string::npos);
+    CHECK(line.find("x64 build (emulated) on Wine 9.0 (Linux, ARM64 host), pid 42") != std::string::npos);
+    CHECK(line.find("Native\\ARM64EC\\dbg_agent.exe") != std::string::npos);
+
+    emit(R"({"build":"arm64ec","host":"wine","wineVersion":"9.0","hostSystem":"Linux","nativeMachine":"arm64","pid":43,"protocol":4})");
+    line = agentLine(1);
+    CHECK(line.find("ARM64EC build (native) on Wine 9.0 (Linux, ARM64 host), pid 43") != std::string::npos);
+    CHECK(line.find("faster") == std::string::npos);
+
+    emit(R"({"build":"x64","host":"windows","nativeMachine":"x64","pid":44,"protocol":4})");
+    line = agentLine(2);
+    CHECK(line.find("x64 build on Windows (x64), pid 44") != std::string::npos);
+    CHECK(line.find("faster") == std::string::npos);
+}
+
 void TestAdapter_StackScopesRegistersMemCacheAndDetach() {
     AdapterFixture f;
     auto& client = f.server.GetClient();
@@ -1921,6 +1966,7 @@ int main() {
         {"Adapter: entry BP re-armed for child after its module unloads (B28)", TestAdapter_EntryBpRearmedAfterItsModuleUnloadsB28},
         {"Adapter: mismatched agent protocol version refused at Hello (B30)", TestAdapter_ProtocolVersionMismatchRefusedB30},
         {"Adapter: --step-timeout stops a still-running line step mid-line (B33)", TestAdapter_LineStepTimeoutStopsMidLineB33},
+        {"Adapter: agent_info diag event -> Debug Output agent build/host line", TestAdapter_AgentInfoConsoleLine},
         {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
         {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
         {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},

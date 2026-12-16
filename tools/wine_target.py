@@ -304,8 +304,12 @@ class _AndroidAgent(_Handle):
             if device_listening(port):
                 return
             time.sleep(0.2)
+        # Triage: is the agent running at all (bind failed / still starting), and who holds the port?
+        procs = adb_shell(f"ps -A -o PID,STAT,ARGS | grep -i 'dbg_agent' | grep -v grep", check=False).strip()
+        socks = adb_shell(f"ss -tanp 2>/dev/null | grep ':{port} '", check=False).strip()
         self.stop()
-        raise RuntimeError(f"Android Winlator agent failed to listen on port {port}")
+        raise RuntimeError(f"Android Winlator agent failed to listen on port {port}; "
+                           f"agents: [{procs or 'none'}]; sockets on port: [{socks or 'none'}]")
 
     def poll(self):
         if self._stopped:

@@ -82,7 +82,7 @@ adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA S
 tests/                      # Native C++20 Traits-Bundle unit tests (links only wire_protocol, ~80 ms)
   mock_process_backend.hpp  # MockProcessBackend<HasArch> + TestX64AgentTraits : WinX64AgentTraits
   mock_adapter_components.hpp # MockAgentClient, MockSymbolEngine, MemoryDapTransport + TestX64AdapterTraits : WinX64AdapterTraits
-  unit_tests.cpp            # 24 deterministic in-memory unit tests (incl. 4-byte SyntheticArm64Arch, ARM64EC soft step/decoder/unwinder, B9/B12/B17/B22/B23/B26/B27/B28/B30/B33)
+  unit_tests.cpp            # 25 deterministic in-memory unit tests (incl. 4-byte SyntheticArm64Arch, ARM64EC soft step/decoder/unwinder, B9/B12/B17/B22/B23/B26/B27/B28/B30/B33)
 vsix/                       # ValkyrieDbg Visual Studio Extension (VS 2022 + VS 18)
   ValkyrieDbg.csproj        # PackageReference VSSDK project bundling Release Native\ binaries + logos
   source.extension.vsixmanifest
@@ -162,6 +162,7 @@ Verified on a Winlator (Proton 9.0 ARM64EC + FEX) phone, wine tier in three conf
 - **Build:** `tools\build_arm64ec.bat` → `build-arm64ec\` (native `dbg_agent`, ARM64EC `fake_d3d12`/`fake_dxgi`/`fake_d3d12_opt`).
 - **`/O2` coverage:** the `/O2` cases 71–79 and 162 also run through Wine as 164–173. On the phone with `VALK_WINE_HARNESS=arm64ec` that is the ARM64EC `/O2` build. Case 173 checks d8/d9 restored from the callee's `stp d8,d9` save slot against real compiler output (`OptXmmCaller` keeps `keepX`/`keepY` in d9/d8, and `OptXmmCallee` saves and reuses both). All 11 `/O2` Wine cases pass in all three combinations.
 - **VSIX** ships the native agent as `Native\ARM64EC\dbg_agent.exe` (case 65 checks parity when `build-arm64ec` exists).
+- **Agent identification:** both agent builds send the same Hello reply (`X64Arch::kTargetArch`). After the Hello response the agent therefore sends an `agent_info` `EvtDiagLog` (`agent/agent_host_info.hpp`) with its build (`_M_ARM64EC`), Wine version and host via `wine_get_version` / `wine_get_host_version`, and the native machine via `IsWow64Process2`, which reports ARM64 even inside the FEX-emulated x64 agent. The adapter turns it into a Debug Output console line (`dap_detail::FormatAgentInfoLine`). There's no protocol bump: old agents just don't send it, and old adapters only log it.
 
 ### 5.2 Remaining
 

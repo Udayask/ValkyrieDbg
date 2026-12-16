@@ -1,4 +1,5 @@
 #include "tcp_server.hpp"
+#include "agent_host_info.hpp"
 #include "win32_process_backend.hpp"
 
 #include <cstdio>
@@ -358,6 +359,16 @@ void TcpServerT<Traits>::DispatchRequest(SOCKET clientSock, const FrameHeader& h
 
     std::lock_guard<std::mutex> lk(m_sendMtx);
     SendFrame(clientSock, type, kFlagResponse, hdr.seq, w.Data());
+    if (type == MsgType::Hello) {
+        // Same layout as DebugSessionT::EmitDiag. Sent after the Hello response so the adapter has finished
+        // the handshake (and its protocol check) when it arrives; older adapters only log it.
+        ByteWriter info;
+        info.WriteU8(static_cast<uint8_t>(DiagLevel::Info));
+        info.WriteString("agent");
+        info.WriteString("agent_info");
+        info.WriteString(AgentHostInfoJson());
+        SendFrame(clientSock, MsgType::EvtDiagLog, kFlagRequestOrEvent, 0, info.Data());
+    }
 }
 
 // Explicit instantiation for production Win32 x64 traits

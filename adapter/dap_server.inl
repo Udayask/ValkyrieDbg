@@ -61,6 +61,45 @@ inline std::string QuoteWin32Arg(const std::string& arg) {
     return out;
 }
 
+// Console line for the agent's `agent_info` diag event (agent/agent_host_info.hpp): which dbg_agent build the
+// adapter is connected to and where it runs. The x64 and ARM64EC agents are otherwise identical on the wire.
+inline std::string FormatAgentInfoLine(const Json& info) {
+    auto str = [&](const char* key) {
+        const Json* v = info.Find(key);
+        return (v && v->IsString()) ? v->AsString() : std::string();
+    };
+    const std::string build = str("build");
+    const std::string native = str("nativeMachine");
+    std::string line = "ValkyrieDbg: connected to dbg_agent";
+    if (const Json* p = info.Find("protocol"); p && p->IsNumber()) line += " (protocol v" + std::to_string(p->AsInt()) + ")";
+    line += ": ";
+    if (build == "arm64ec") {
+        line += "ARM64EC build (native)";
+    } else if (build == "x64") {
+        line += (native == "arm64") ? "x64 build (emulated)" : "x64 build";
+    } else {
+        line += (build.empty() ? std::string("unknown") : build) + " build";
+    }
+    if (str("host") == "wine") {
+        line += " on Wine";
+        if (const std::string v = str("wineVersion"); !v.empty()) line += " " + v;
+        std::string hostDesc = str("hostSystem");
+        if (!native.empty() && native != "unknown") {
+            hostDesc += (hostDesc.empty() ? "" : ", ") + std::string(native == "arm64" ? "ARM64" : native) + " host";
+        }
+        if (!hostDesc.empty()) line += " (" + hostDesc + ")";
+    } else {
+        line += " on Windows";
+        if (!native.empty() && native != "unknown") line += " (" + std::string(native == "arm64" ? "ARM64" : native) + ")";
+    }
+    if (const Json* pid = info.Find("pid"); pid && pid->IsNumber()) line += ", pid " + std::to_string(pid->AsInt());
+    if (build == "x64" && native == "arm64") {
+        line += ". The native ARM64EC agent is faster here: Native\\ARM64EC\\dbg_agent.exe in the extension folder "
+                "(build-arm64ec\\bin\\Release).";
+    }
+    return line + "\n";
+}
+
 } // namespace dap_detail
 
 template <AdapterTraits Traits>
@@ -1516,6 +1555,15 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
                     }
                 }
                 m_diag.Write(comp.empty() ? "agent" : comp.c_str(), lvlStr, msg, parsed);
+            }
+            if (msg == "agent_info" && (comp.empty() || comp == "agent")) {
+                Json info;
+                if (!details.empty() && Json::Parse(details, info) && info.IsObject()) {
+                    Json outBody = Json::MakeObject();
+                    outBody["category"] = "console";
+                    outBody["output"] = dap_detail::FormatAgentInfoLine(info);
+                    SendEvent("output", outBody);
+                }
             }
         }
         break;
