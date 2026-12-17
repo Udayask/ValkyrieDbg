@@ -12,8 +12,8 @@
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
 - **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.8) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 161/161 core (~20 s), 1,802/1,802 matrix (~2.5 m), 13/13 native C++20 unit tests (~80 ms)**
-  - Tiers: `unit` (13 in-memory C++20 tests), `smoke` (31), `core` (161), `wine` (22), `soak` (8), `matrix` (1,802), `full` (1,963).
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 176 core cases, 1,802 matrix cases, 28 in-memory C++20 unit tests (~1.4 s)**
+  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (176), `wine` (33), `soak` (8), `matrix` (1,802), `full` (1,978), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
@@ -175,3 +175,23 @@ Verified on a Winlator (Proton 9.0 ARM64EC + FEX) phone, wine tier in three conf
 3. **Optional UX enhancements (`adapter/` & `vsix/`):**
    - Built-in pretty-printers for MSVC `std::string`, `std::vector`, `std::atomic` in `FormatTypedValue`.
    - Attach-to-PID tab (using `ListProcesses` RPC) and one-click `adb forward` helper inside `ValkyrieDbg` VSIX.
+
+---
+
+## 6. Next Plan (after v1.0.8)
+
+State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real ARM64EC `d3d12.dll`/`dxgi.dll`/`asynclogger.dll` (an Adreno D3D12→Vulkan layer) under `SimpleTri12.exe` in Winlator. With the ARM64EC agent, BP → F10 → F11 into `ShimLog::tr::Thunk<0>` → F10 ×4 → Shift+F11 → F5 works on the phone. In order of priority:
+
+1. **Find the intermittent "hangs in a vk function" (open, not reproduced).** A user session hung somewhere in Vulkan, and one scripted run hung on the very first F10 (`d3d12_proxy.cpp:463 → 464`). Five reruns of the same sequence passed. Evidence to collect when it happens:
+   - DAP `pause`, then `threads` + `stackTrace` for every thread: is the stepping thread inside the driver, and what are the others doing?
+   - On the phone (`adb shell` is root): `/proc/<pid>/task/*/{wchan,syscall,comm}` for `SimpleTri12.exe`, to see which threads are suspended vs blocked in the driver or wineserver.
+   - The agent's view: is a StepRange still active, which threads it froze, which BPs are armed.
+   - Main hypothesis: `StartLineStep` always passes `freezeOthers=true`. F10 over a call that waits on another thread (Vulkan queue submit/present, a driver worker, a logger thread in `asynclogger.dll`) deadlocks until the step budget runs out, or forever if the wait happens with the return BP armed while siblings stay suspended. Check what `DebugSessionT` does with frozen siblings once a step-over turns into "run to return BP". VS resumes all threads for a step-over call.
+   - Flight-recorder gap: only `stopped`/warn/err/... records are flushed, so a hung step loses its `step_start`/`agent_stopped` tail. Flush `step` records too (or flush on a timer), so Export Diagnostics after a hang shows where it stopped.
+2. **Load the adapter/agent from a dev folder (VSIX).** `ValkyrieLaunchCommand.StartDebugging` uses `<ext>\Native\dbg_adapter.exe` and only falls back to `LaunchConfig.DevBuildPath("Release", ...)` (`VALKYRIEDBG_ROOT`) when the bundled file is missing. Reverse the order: if `VALKYRIEDBG_ROOT` (or a new optional "Debugger binaries folder" field in the launch dialog, saved in `LaunchConfig`) is set and the files exist, use them before the bundled copies. Print the adapter/agent paths in Debug Output at launch. Then an adapter fix only needs `cmake --build build --config Release`, with no VSIX reinstall (stop debugging first: a running `dbg_adapter.exe` can't be overwritten).
+3. **Re-verify on the phone after B35/B37:** `python tools\run_all_tests.py --tier wine-ec --jobs 1` (all three agent/harness combos), including case 175 (B35 under Wine). Only local Windows (smoke, 09, 65, 66, 174) and the manual SimpleTri12 session were run for v1.0.8.
+4. **Packaging for users.** `vsix/README.txt` (install, the three presets, getting the agent out of the `.vsix`, Winlator agent start, debug CRT note, Export Diagnostics). Ship it together with an agents-only zip (`Native\dbg_agent.exe`, `Native\ARM64EC\dbg_agent.exe`), e.g. a post-build step writing `ValkyrieDbg-agents-<ver>.zip` next to the `.vsix`, or add an "Open agent folder" button in the dialog.
+5. **Hidden lines in the call stack (B38 follow-up).** Stepping skips `0xF00F00`/`0xFEEFEE` records, but a stop that lands on one anyway (StepOut return, step budget, a pause) still shows `file.cpp:15732480` in `stackTrace`. Report the previous real line of the same function (or no line), as VS does.
+6. **Test infra vs `adb forward`.** A leftover `adb forward tcp:47110` / `tcp:47250` makes local Windows cases fail with "Agent Hello handshake failed", because the auto-started local agent's port is already held by adb.exe and the adapter talks to the phone. Fix: the local runner checks that the port is free (or picks a free one), and `wine_target` removes the forwards it created when a case finishes (stale 47250/47397 forwards were left behind).
+7. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
+8. The §5.2 items (x13/x14/x23/x24/x28 in pure ARM64 code, exit-thunk step-into shortcut, STL pretty-printers, attach-to-PID, `adb forward` helper).
