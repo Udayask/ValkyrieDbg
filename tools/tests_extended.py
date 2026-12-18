@@ -1222,7 +1222,7 @@ def tc130_step_sibling_thread_while_paused_on_bp():
 def tc131_clean_detach_while_paused_at_active_bp():
     bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
     port = _port()
-    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    agent = subprocess.Popen([AGENT_EXE, "--console", "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.35)
     dap = None
     try:
@@ -1249,7 +1249,7 @@ def tc131_clean_detach_while_paused_at_active_bp():
 
 def tc132_clean_detach_while_running():
     port = _port()
-    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    agent = subprocess.Popen([AGENT_EXE, "--console", "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.35)
     try:
         dap, _ = _start_custom(port, TEST_HOST_EXE, ["--wait-ms", "400", "--loops", "1", "--workers", "1"], auto_start=False)
@@ -1282,7 +1282,7 @@ def tc133_disconnect_while_paused_kills_target_cleanly():
 
 def tc134_persistent_agent_reuse_3_sessions():
     port = _port()
-    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    agent = subprocess.Popen([AGENT_EXE, "--console", "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.35)
     try:
         # Session 1: normal launch -> BP -> exit
@@ -1316,7 +1316,7 @@ def tc134_persistent_agent_reuse_3_sessions():
 
 def tc135_abrupt_adapter_kill_does_not_wedge_persistent_agent():
     port = _port()
-    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    agent = subprocess.Popen([AGENT_EXE, "--console", "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.35)
     try:
         d1, _ = _start_custom(port, TEST_HOST_EXE, ["--infinite", "--workers", "1"], auto_start=False)
@@ -1440,7 +1440,7 @@ def tc140_rapid_25_dap_eval_burst():
 
 def tc141_abrupt_agent_kill_adapter_exits_cleanly():
     port = _port()
-    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    agent = subprocess.Popen([AGENT_EXE, "--console", "--port", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.35)
     dap = None
     try:
@@ -2056,6 +2056,117 @@ def tc174_b35_close_invalid_handle_under_debugger(wine=False):
         _cleanup(dap, wp)
 
 
+# ==============================================================================
+# dbg_agent window (GUI by default, --console for scripts)
+# ==============================================================================
+
+_AGENT_WND_CLASS = "ValkyrieDbgAgentWnd"
+_AGENT_IDC_STATUS, _AGENT_IDC_LOG = 2001, 2010  # agent/agent_gui.cpp control ids
+
+
+def _agent_window_for_pid(pid, timeout=10.0):
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    found = []
+    proc_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(hwnd, name, 64)
+        if owner.value == pid and name.value == _AGENT_WND_CLASS:
+            found.append(hwnd)
+        return True
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        user32.EnumWindows(proc_t(cb), 0)
+        if found:
+            return found[0]
+        time.sleep(0.1)
+    return None
+
+
+def _agent_window_texts(hwnd):
+    """(status line, log lines) read across processes (WM_GETTEXT / LB_GETTEXT are marshalled)."""
+    import ctypes
+    user32 = ctypes.windll.user32
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+    status_h = user32.GetDlgItem(hwnd, _AGENT_IDC_STATUS)
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(status_h, buf, 512)
+    log_h = user32.GetDlgItem(hwnd, _AGENT_IDC_LOG)
+    lines = []
+    for i in range(user32.SendMessageW(log_h, 0x018B, 0, None)):  # LB_GETCOUNT
+        n = user32.SendMessageW(log_h, 0x018A, i, None)  # LB_GETTEXTLEN
+        line = ctypes.create_unicode_buffer(max(1, n) + 1)
+        user32.SendMessageW(log_h, 0x0189, i, ctypes.addressof(line))  # LB_GETTEXT
+        lines.append(line.value)
+    return buf.value, lines
+
+
+def _wait_agent_window(hwnd, pred, what, timeout=10.0):
+    deadline = time.time() + timeout
+    status, log = _agent_window_texts(hwnd)
+    while time.time() < deadline:
+        status, log = _agent_window_texts(hwnd)
+        if pred(status, log):
+            return status, log
+        time.sleep(0.1)
+    raise AssertionError(f"agent window: {what} not shown. status={status!r} log={log[-8:]!r}")
+
+
+def tc176_gui_agent_window_serves_a_session():
+    """dbg_agent.exe without --console opens its window and is a full agent: status, log and process events
+    follow a DAP session, and WM_CLOSE with nothing being debugged exits cleanly."""
+    import ctypes
+    bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
+    port = _port()
+    agent = subprocess.Popen([AGENT_EXE, "--port", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    dap = None
+    try:
+        hwnd = _agent_window_for_pid(agent.pid)
+        assert hwnd, "agent window (ValkyrieDbgAgentWnd) not found"
+        _wait_agent_window(hwnd, lambda s, l: s.startswith(f"Listening on port {port}"), "listening status")
+        dap, _ = _start_custom(port, TEST_HOST_EXE, ["--loops", "2", "--workers", "1"], auto_start=False)
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped", timeout=20.0)
+        assert ev["body"]["reason"] == "breakpoint", ev["body"]
+        _, log = _wait_agent_window(
+            hwnd, lambda s, l: s.startswith("Connected: debugger at 127.0.0.1:") and any("Breakpoint at" in x for x in l),
+            "connected status + breakpoint stop")
+        joined = "\n".join(log)
+        assert "Launch: " in joined and "test_host.exe" in joined, log
+        assert "target DLL loaded: fake_d3d12.dll" in joined, log
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": []})
+        dap.request("continue", {"threadId": ev["body"]["threadId"]})
+        dap.wait_event("terminated", timeout=30.0)
+        _cleanup(dap, None, terminate=False)
+        dap = None
+        _wait_agent_window(hwnd, lambda s, l: s.startswith("Listening") and any("Debugging ended" in x for x in l),
+                           "session end")
+        ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE: nothing debugged -> no prompt
+        assert agent.wait(timeout=10) == 0
+    finally:
+        if dap:
+            dap.close()
+        if agent.poll() is None:
+            agent.kill()
+            agent.wait(timeout=5)
+
+
+def tc177_console_agent_help_and_bad_port():
+    """--console keeps the console agent for scripts: --help prints usage on stdout, a bad --port fails fast."""
+    r = subprocess.run([AGENT_EXE, "--console", "--help"], capture_output=True, text=True, timeout=15)
+    assert r.returncode == 0 and r.stdout.startswith("Usage: dbg_agent.exe"), (r.returncode, r.stdout, r.stderr)
+    r = subprocess.run([AGENT_EXE, "--console", "--port", "99999"], capture_output=True, text=True, timeout=15)
+    assert r.returncode == 2 and "invalid --port" in r.stderr, (r.returncode, r.stdout, r.stderr)
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -2171,4 +2282,6 @@ EXTENDED_TESTS = [
     ("174. [B35] CloseHandle(invalid) under the debugger continues (0xC0000008)", tc174_b35_close_invalid_handle_under_debugger),
     ("175. [Wine 9.0] [B35] CloseHandle(invalid) under the debugger continues (0xC0000008)",
      lambda: tc174_b35_close_invalid_handle_under_debugger(wine=True)),
+    ("176. [GUI] dbg_agent window serves a session and closes cleanly", tc176_gui_agent_window_serves_a_session),
+    ("177. dbg_agent --console: --help and invalid --port", tc177_console_agent_help_and_bad_port),
 ]

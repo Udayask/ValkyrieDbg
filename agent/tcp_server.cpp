@@ -33,7 +33,9 @@ template <AgentTraits Traits>
 bool TcpServerT<Traits>::Run() {
     m_listenSock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (m_listenSock == INVALID_SOCKET) {
-        std::fprintf(stderr, "[agent] socket() failed: %d\n", WSAGetLastError());
+        const int err = WSAGetLastError();
+        std::fprintf(stderr, "[agent] socket() failed: %d\n", err);
+        Note(ServerNote{ServerNote::Kind::BindFailed, m_port, err});
         return false;
     }
 
@@ -46,14 +48,18 @@ bool TcpServerT<Traits>::Run() {
     addr.sin_port = htons(m_port);
 
     if (bind(m_listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR) {
-        std::fprintf(stderr, "[agent] bind(port=%u) failed: %d\n", m_port, WSAGetLastError());
+        const int err = WSAGetLastError();
+        std::fprintf(stderr, "[agent] bind(port=%u) failed: %d\n", m_port, err);
+        Note(ServerNote{ServerNote::Kind::BindFailed, m_port, err});
         closesocket(m_listenSock);
         m_listenSock = INVALID_SOCKET;
         return false;
     }
 
     if (listen(m_listenSock, 4) == SOCKET_ERROR) {
-        std::fprintf(stderr, "[agent] listen() failed: %d\n", WSAGetLastError());
+        const int err = WSAGetLastError();
+        std::fprintf(stderr, "[agent] listen() failed: %d\n", err);
+        Note(ServerNote{ServerNote::Kind::BindFailed, m_port, err});
         closesocket(m_listenSock);
         m_listenSock = INVALID_SOCKET;
         return false;
@@ -61,6 +67,7 @@ bool TcpServerT<Traits>::Run() {
 
     std::fprintf(stderr, "[agent] listening on 0.0.0.0:%u\n", m_port);
     std::fflush(stderr);
+    Note(ServerNote{ServerNote::Kind::Listening, m_port});
 
     while (!m_stop) {
         sockaddr_in clientAddr{};
@@ -78,9 +85,17 @@ bool TcpServerT<Traits>::Run() {
 
         std::fprintf(stderr, "[agent] client connected\n");
         std::fflush(stderr);
+        if (m_observer) {
+            char ip[64] = "?";
+            inet_ntop(AF_INET, &clientAddr.sin_addr, ip, sizeof(ip));
+            ServerNote n{ServerNote::Kind::ClientConnected, m_port};
+            n.peer = std::string(ip) + ":" + std::to_string(ntohs(clientAddr.sin_port));
+            Note(n);
+        }
         HandleClient(clientSock);
         std::fprintf(stderr, "[agent] client disconnected\n");
         std::fflush(stderr);
+        Note(ServerNote{ServerNote::Kind::ClientDisconnected, m_port});
     }
 
     return true;
@@ -174,6 +189,31 @@ void TcpServerT<Traits>::DispatchRequest(SOCKET clientSock, const FrameHeader& h
     ByteReader r(payload);
     ByteWriter w;
     MsgType type = static_cast<MsgType>(hdr.type);
+    if (m_observer) {
+        switch (type) {
+        case MsgType::Launch:
+        case MsgType::Attach:
+        case MsgType::Detach:
+        case MsgType::Terminate:
+        case MsgType::Continue:
+        case MsgType::SingleStep:
+        case MsgType::StepRange: {
+            ServerNote n{ServerNote::Kind::Request, m_port};
+            n.request = type;
+            ByteReader peek(payload);
+            if (type == MsgType::Launch) {
+                peek.ReadString(n.detail);
+            } else if (type == MsgType::Attach) {
+                uint32_t pid = 0;
+                if (peek.ReadU32(pid)) n.detail = std::to_string(pid);
+            }
+            Note(n);
+            break;
+        }
+        default:
+            break;
+        }
+    }
 
     switch (type) {
     case MsgType::Hello: {

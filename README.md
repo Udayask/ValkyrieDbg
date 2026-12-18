@@ -78,7 +78,7 @@ Covers launch/launcher/3-level grandchild/dual-child/attach/clean `Detach` (`ter
 1. Start the Release agent inside Wine:
    ```bash
    cd /mnt/c/path/to/ValkyrieDbg/build/bin/Release   # your checkout, as seen from WSL
-   WINEDEBUG=-all wine dbg_agent.exe --port 47110
+   WINEDEBUG=-all wine dbg_agent.exe --console --port 47110   # without --console it opens the agent window
    ```
    *(On Android, forward the port from Windows: `adb forward tcp:47110 tcp:47110`.)*
 2. In Visual Studio, open **Debug → ValkyrieDbg: Launch / Configure...** (`Ctrl+Shift+Alt+V`), pick the **WSL2 Wine** or **Android ARM64EC** preset, browse to your `.exe`, and click **LAUNCH VALKYRIEDBG**.

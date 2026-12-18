@@ -1,10 +1,12 @@
 #include "arm64_unwind.hpp"
 #include "dap_server.hpp"
+#include "agent_status_model.hpp"
 #include "debug_session.hpp"
 #include "mock_adapter_components.hpp"
 #include "mock_process_backend.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -702,6 +704,41 @@ void TestAgent_Arm64EcSoftwareSingleStep() {
     CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, stopsBefore, st));
     s = ParseStopped(st.payload);
     CHECK(s.reason == wdbg::StopReason::SingleStep && s.address == A + 8);
+
+    // 5) B37 follow-up (wine-ec case 60): F10 over a DIRECT recursive BL. MSVC ARM64 code doesn't always chain FP,
+    //    so inner recursive frames can return with the caller's FP; a deeper SP alone must mean recursion here.
+    CHECK(f.session.RemoveBreakpoint(AgentFixture::kPid, A, false));
+    put(A + 4, 0x97FFFFFFu);  // bl A (the function calls itself)
+    r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = A + 4;
+    r.rsp = callSp;
+    r.rbp = callFp;
+    r.x87Low[0] = jit;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    c0 = continues();
+    CHECK(f.session.StepRange(AgentFixture::kTid, A + 4, A + 8, A, A + 0x20, /*stepOver=*/true, /*freezeOthers=*/true));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A));  // successor of the BL: the function's own entry
+    c0 = continues();
+    push(A);          // recursive entry (BL: SP/FP unchanged)
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 8));  // return BP
+    const size_t stopsBeforeRec = f.collector.Count(wdbg::MsgType::EvtStopped);
+    setSpFp(callSp - 0x20, callFp);  // inner frame returns into its caller frame: deeper SP, SAME FP
+    c0 = continues();
+    push(A + 8);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(f.collector.Count(wdbg::MsgType::EvtStopped) == stopsBeforeRec);  // kept running
+    CHECK(isBrk(jit));
+    c0 = continues();
+    push(jit);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(A + 8));  // re-armed
+    setSpFp(callSp, callFp);  // the outermost call returns
+    push(A + 8);
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, stopsBeforeRec, st));
+    s = ParseStopped(st.payload);
+    CHECK(s.reason == wdbg::StopReason::SingleStep && s.address == A + 8);
 }
 
 // Native ARM64EC frames: packed and .xdata unwind data (body, partial prolog), leaf, EC_CONTEXT hop, CV_ARM64 ids.
@@ -1286,6 +1323,87 @@ void TestAgent_DebuggerOnlyExceptionsContinuedHandledB35() {
         if (std::string(d.payload.begin(), d.payload.end()).find("debugger_only_exception") != std::string::npos) ++reports;
     }
     CHECK(reports == 20);  // capped
+}
+
+// B39: under Wine a console debuggee's conhost.exe is an ordinary debugged child. It must not be announced and
+// must be detached right after its create event is continued (a user pause would otherwise freeze it).
+void TestAgent_WineConsoleHostChildIsDetachedB39() {
+    AgentFixture f;
+    f.BootToEntry("fake_d3d12.dll", /*followChildren=*/true);
+    auto& b = f.session.GetBackend();
+    CHECK(wdbg::IsConsoleHostHelper("C:\\windows\\system32\\ConHost.EXE") && !wdbg::IsConsoleHostHelper("myconhost.exe"));
+
+    auto createChild = [&](uint32_t pid, uint32_t tid, uint32_t procH, uint32_t threadH, const char* name) {
+        wdbg::ModuleInfo exe{};
+        exe.pid = pid;
+        exe.baseAddress = 0x140000000ULL;
+        exe.imageSize = 0x20000;
+        exe.dllName = name;
+        b.RegisterModule(procH, exe);
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::ProcessCreated;
+        ev.pid = pid;
+        ev.tid = tid;
+        ev.processHandle = procH;
+        ev.threadHandle = threadH;
+        ev.imageBase = 0x140000000ULL;
+        b.PushEvent(ev);
+    };
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    const size_t modsBefore = f.collector.Count(wdbg::MsgType::EvtModuleLoad);
+    size_t c0 = b.GetContinueHistory().size();
+    createChild(300, 3000, 30, 301, "conhost.exe");
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    for (int i = 0; i < 100 && b.GetDetachCalls().empty(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(b.GetDetachCalls().size() == 1 && b.GetDetachCalls()[0] == 300);
+    CHECK(f.collector.Count(wdbg::MsgType::EvtModuleLoad) == modsBefore);  // never announced
+
+    c0 = b.GetContinueHistory().size();
+    createChild(400, 4000, 40, 401, "game_child.exe");  // a real child is still followed
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, modsBefore, modEv));
+    CHECK(b.GetDetachCalls().size() == 1);
+}
+
+// Agent window "Kill process": TerminateOne kills just that process; if the debug thread is paused on that
+// process's event it resumes so the kill can complete; unknown pids fail.
+void TestAgent_TerminateOneProcess() {
+    AgentFixture f;
+    f.BootToEntry("fake_d3d12.dll", /*followChildren=*/true);  // paused at entry in kPid
+    auto& b = f.session.GetBackend();
+    wdbg::ModuleInfo exe{};
+    exe.pid = 400;
+    exe.baseAddress = 0x140000000ULL;
+    exe.imageSize = 0x20000;
+    exe.dllName = "game_child.exe";
+    b.RegisterModule(40, exe);
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    size_t c0 = b.GetContinueHistory().size();
+    AgentFixture::DebugEvent ev{};
+    ev.kind = wdbg::OsDebugEventKind::ProcessCreated;
+    ev.pid = 400; ev.tid = 4000; ev.processHandle = 40; ev.threadHandle = 401; ev.imageBase = 0x140000000ULL;
+    b.PushEvent(ev);
+    CHECK(b.WaitForContinueCount(c0 + 1));
+
+    CHECK(!f.session.TerminateOne(999));
+    CHECK(f.session.TerminateOne(400));
+    CHECK(b.GetTerminateCalls().size() == 1 && b.GetTerminateCalls()[0] == 40);
+
+    // Pause on a breakpoint in kPid, then kill kPid: the pending event must be continued (resume).
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, AgentFixture::kCodeAddr, false, bpId));
+    AgentFixture::DebugEvent bp{};
+    bp.kind = wdbg::OsDebugEventKind::Exception;
+    bp.pid = AgentFixture::kPid; bp.tid = AgentFixture::kTid;
+    bp.exceptionCode = wdbg::kExcCodeBreakpoint; bp.exceptionAddress = AgentFixture::kCodeAddr; bp.firstChance = true;
+    b.PushEvent(bp);
+    CapturedEvent st{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, st));
+    c0 = b.GetContinueHistory().size();
+    CHECK(f.session.TerminateOne(AgentFixture::kPid));
+    CHECK(b.GetTerminateCalls().size() == 2 && b.GetTerminateCalls()[1] == AgentFixture::kProcH);
+    CHECK(b.WaitForContinueCount(c0 + 1));  // resumed so the process can die
 }
 
 void TestAgent_ExeImageMappedAsDllIsNeverTargetB28() {
@@ -2102,6 +2220,104 @@ void TestAdapter_StepSkipsHiddenLinesB38() {
           !wdbg::dap_detail::IsHiddenLine(1523u));
 }
 
+// dbg_agent window core (agent/agent_status_model.hpp): args, host line, and the event-fed status model.
+void TestAgentGui_ArgsHostLineAndStatusModel() {
+    {
+        const char* a1[] = {"dbg_agent.exe"};
+        auto a = wdbg::ParseAgentArgs(1, a1);
+        CHECK(!a.console && !a.help && !a.portGiven && !a.badPort && a.port == 47110);
+        const char* a2[] = {"dbg_agent.exe", "--console", "--quiet", "--port", "47263", "--future-flag"};
+        a = wdbg::ParseAgentArgs(6, a2);
+        CHECK(a.console && a.quiet && a.portGiven && a.port == 47263 && !a.badPort);
+        const char* a3[] = {"dbg_agent.exe", "--port", "70000"};
+        a = wdbg::ParseAgentArgs(3, a3);
+        CHECK(a.badPort && !a.portGiven && a.port == 47110);
+        const char* a4[] = {"dbg_agent.exe", "--port"};
+        CHECK(wdbg::ParseAgentArgs(2, a4).badPort);
+        const char* a5[] = {"dbg_agent.exe", "/?"};
+        CHECK(wdbg::ParseAgentArgs(2, a5).help);
+    }
+    {
+        wdbg::AgentHostInfo h;
+        h.build = "arm64ec"; h.wine = true; h.wineVersion = "9.0"; h.hostSystem = "Linux"; h.nativeMachine = "arm64";
+        CHECK(wdbg::AgentHostDisplayLine(h) == "ARM64EC build (native) on Wine 9.0 (Linux, ARM64 host)");
+        h.build = "x64";
+        CHECK(wdbg::AgentHostDisplayLine(h) == "x64 build (emulated) on Wine 9.0 (Linux, ARM64 host)");
+        wdbg::AgentHostInfo w;
+        w.build = "x64"; w.nativeMachine = "x64";
+        CHECK(wdbg::AgentHostDisplayLine(w) == "x64 build on Windows (x64)");
+    }
+
+    wdbg::AgentStatusModel model(5, [] { return std::string("t"); });
+    std::atomic<int> changes{0};
+    model.SetOnChange([&] { ++changes; });
+    using K = wdbg::ServerNote::Kind;
+    model.OnServerNote(wdbg::ServerNote{K::Listening, 47110});
+    wdbg::ServerNote c{K::ClientConnected, 47110};
+    c.peer = "127.0.0.1:50000";
+    model.OnServerNote(c);
+    auto s = model.Snapshot();
+    CHECK(s.listening && s.port == 47110 && s.clientConnected && s.clientPeer == "127.0.0.1:50000" && s.connectedSince == "t");
+
+    auto load = [&](uint32_t pid, uint64_t base, const char* name, bool target) {
+        wdbg::ModuleInfo m{};
+        m.pid = pid; m.baseAddress = base; m.imageSize = 0x1000; m.dllName = name; m.isTarget = target ? 1 : 0;
+        wdbg::ByteWriter w;
+        w.WriteModuleInfo(m);
+        model.OnEvent(wdbg::MsgType::EvtModuleLoad, w.Data());
+    };
+    auto unload = [&](uint32_t pid, uint64_t base) {
+        wdbg::ByteWriter w;
+        w.WriteU32(pid); w.WriteU64(base); w.WriteU32(0x1000);
+        model.OnEvent(wdbg::MsgType::EvtModuleUnload, w.Data());
+    };
+    load(100, 0x140000000ULL, "SimpleTri12.exe", false);
+    load(100, 0x180000000ULL, "d3d12.dll", true);
+    load(100, 0x7ff000000000ULL, "kernel32.dll", false);  // not a target: not listed
+    s = model.Snapshot();
+    CHECK(s.processes.size() == 1 && s.processes[0].image == "SimpleTri12.exe" && !s.processes[0].exeIsTarget);
+    CHECK(s.processes[0].TargetDllList() == "d3d12.dll" && s.processes[0].state == "Running");
+
+    wdbg::StoppedInfo st{};
+    st.reason = wdbg::StopReason::Breakpoint; st.pid = 100; st.threadId = 7; st.address = 0x180001234ULL;
+    model.OnEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(st).Data());
+    CHECK(model.Snapshot().processes[0].state == "Breakpoint");
+    wdbg::ServerNote step{K::Request, 47110};
+    step.request = wdbg::MsgType::StepRange;
+    model.OnServerNote(step);
+    CHECK(model.Snapshot().processes[0].state == "Running");
+    st.reason = wdbg::StopReason::TargetDllLoaded;  // micro-pause: not a user-visible state
+    model.OnEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(st).Data());
+    CHECK(model.Snapshot().processes[0].state == "Running");
+
+    unload(100, 0x180000000ULL);
+    CHECK(model.Snapshot().processes[0].targetDlls.empty());
+    unload(100, 0x140000000ULL);  // EXE base unload = the process went away (CleanupProcess)
+    CHECK(model.Snapshot().processes.empty());
+
+    // Log ring holds 5 lines; LogSince reports truncation when the reader fell behind.
+    std::vector<std::string> lines;
+    bool truncated = false;
+    const uint64_t next = model.LogSince(0, lines, truncated);
+    CHECK(truncated && lines.size() == 5 && next >= 5);
+    CHECK(lines.back() == "t  Process 100 (SimpleTri12.exe) ended");
+    bool sawBp = false;
+    for (const auto& l : lines) sawBp |= l.find("Breakpoint at 0x180001234 (tid 7)") != std::string::npos;
+    CHECK(sawBp);
+    lines.clear();
+    model.Log("one more");
+    CHECK(model.LogSince(next, lines, truncated) == next + 1 && !truncated && lines.size() == 1 && lines[0] == "t  one more");
+
+    wdbg::ByteWriter ex;
+    ex.WriteU32(0xC0000135u);
+    model.OnEvent(wdbg::MsgType::EvtProcessExit, ex.Data());
+    lines.clear();
+    model.LogSince(next + 1, lines, truncated);
+    CHECK(lines.size() == 1 && lines[0].find("exit code 3221225781 / 0xC0000135") != std::string::npos);
+    model.OnServerNote(wdbg::ServerNote{K::ClientDisconnected, 47110});
+    CHECK(!model.Snapshot().clientConnected && changes.load() > 8);
+}
+
 } // namespace
 
 int main() {
@@ -2136,6 +2352,9 @@ int main() {
         {"Adapter: agent_info diag event -> Debug Output agent build/host line", TestAdapter_AgentInfoConsoleLine},
         {"Adapter: exit code 0xC0000135 sent as signed Int32 (B36)", TestAdapter_ExitCodeSentAsSignedInt32B36},
         {"Adapter: F10 steps through MSVC hidden lines 0xF00F00/0xFEEFEE (B38)", TestAdapter_StepSkipsHiddenLinesB38},
+        {"Agent GUI: args, host line & event-fed status model", TestAgentGui_ArgsHostLineAndStatusModel},
+        {"Agent: Wine conhost.exe child is detached, never announced (B39)", TestAgent_WineConsoleHostChildIsDetachedB39},
+        {"Agent: TerminateOne kills one process, resumes if paused on it", TestAgent_TerminateOneProcess},
         {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
         {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
         {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},

@@ -44,7 +44,8 @@ public:
             exePath = (std::filesystem::path(selfPath).parent_path() / "dbg_agent.exe").string();
         }
 
-        std::string cmdLine = "\"" + exePath + "\" --port " + std::to_string(port);
+        // --console: no agent window (it opens one by default); --quiet: don't attach to this adapter's console.
+        std::string cmdLine = "\"" + exePath + "\" --console --quiet --port " + std::to_string(port);
         std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
         mutableCmd.push_back('\0');
 

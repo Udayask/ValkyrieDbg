@@ -32,7 +32,7 @@ def main():
             "--",
             "bash",
             "-lc",
-            f"cd {shlex.quote(wine_bin_dir_linux)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}",
+            f"cd {shlex.quote(wine_bin_dir_linux)} && WINEDEBUG=-all wine dbg_agent.exe --console --port {port}",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

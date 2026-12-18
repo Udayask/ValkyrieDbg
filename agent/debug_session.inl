@@ -279,6 +279,16 @@ void DebugSessionT<Traits>::DebugLoopMain() {
         } else if (m_attached) {
             m_backend.ContinueEvent(ev.pid, ev.tid, continueStatus);
         }
+
+        if (m_pendingHelperDetachPid != 0 && m_attached) {
+            const uint32_t helperPid = m_pendingHelperDetachPid;
+            m_pendingHelperDetachPid = 0;
+            const bool ok = m_backend.DetachProcess(helperPid);
+            char diagBuf[96];
+            std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"ok\":%s}", helperPid, ok ? "true" : "false");
+            EmitDiag(DiagLevel::Info, "agent", "console_host_detached", diagBuf);
+            if (ok) CleanupProcess(helperPid);
+        }
     }
 
     for (auto& [pid, proc] : m_processes) {
@@ -321,6 +331,14 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
             mod.isTarget = MatchesTargetFilter(mod.dllName) ? 1 : 0;
             proc->hasTargetExe = (mod.isTarget != 0);
             proc->modules[mod.baseAddress] = mod;
+            if (!proc->isRootProcess && IsConsoleHostHelper(mod.dllName)) {
+                // B39: Wine's console host for a console debuggee. Not announced; detached once this event is
+                // continued (DebugLoopMain), so it can't freeze while the user is paused.
+                m_pendingHelperDetachPid = ev.pid;
+                if (HasFileHandle(ev.fileHandle)) m_backend.CloseFileHandle(ev.fileHandle);
+                m_processes[ev.pid] = std::move(proc);
+                break;
+            }
             std::fprintf(stderr, "[agent] process created: pid=%u exe=%s @ 0x%llx (target=%u, root=%d)\n",
                          ev.pid, mod.dllName.c_str(),
                          static_cast<unsigned long long>(mod.baseAddress),
@@ -542,11 +560,14 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                     if (ev.tid == proc->userStepThreadId) {
                         // In a recursive call, inner frames return to the exact same retAddr with a deeper SP.
                         // B37: native ARM64 callees may legitimately return with a lower SP (ARM64EC /GS
-                        // __security_push_cookie pushes the cookie), so there a deeper SP is recursion only if
-                        // FP differs too: FP is callee-saved, while an inner recursive frame has its own.
+                        // __security_push_cookie pushes the cookie), so for a native call into another function a
+                        // deeper SP is recursion only if FP differs too (FP is callee-saved; an inner recursive
+                        // frame that chains FP has its own). A direct recursive BL keeps the SP-only rule: MSVC
+                        // ARM64 code doesn't always set up FP, so inner frames can share the caller's FP.
                         const bool deeperSp = gotCtx && proc->rangeCallSp != 0 && Arch::GetSp(regs) < proc->rangeCallSp;
                         const bool recursiveHit =
-                            deeperSp && (!proc->rangeCallNative || Arch::GetFp(regs) != proc->rangeCallFp);
+                            deeperSp && (!proc->rangeCallNative || proc->rangeCallRecursive ||
+                                         Arch::GetFp(regs) != proc->rangeCallFp);
                         if (recursiveHit && !bpIt->second.userVisible) {
                             PatchBreakpointBytes(*proc, excAddr, bpIt->second.Original());
                             SuspendOtherThreads(*proc, ev.tid);
@@ -564,6 +585,7 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         proc->rangeCallSp = 0;
                         proc->rangeCallFp = 0;
                         proc->rangeCallNative = false;
+                        proc->rangeCallRecursive = false;
                         if (gotCtx) {
                             proc->rangePrevSp = Arch::GetSp(regs);
                         }
@@ -784,6 +806,7 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                             proc->rangeCallSp = proc->rangePrevSp;
                             proc->rangeCallFp = Arch::GetFp(regs);  // BL leaves FP alone: still the caller's
                             proc->rangeCallNative = (armCallRet != 0);
+                            proc->rangeCallRecursive = isRecursiveEntry;
                             ResumeSuspendedThreads(*proc);
                             outContinueStatus = ContinueDisposition::Handled;
                             outShouldPause = false;
@@ -1242,6 +1265,7 @@ bool DebugSessionT<Traits>::TrySkipRepeatedStringOp(ProcessRecord& proc, uint32_
         proc.rangeTempBpAddr = next;
         proc.rangeCallSp = 0;  // not a call: the temp-BP hit path must not treat it as recursion
         proc.rangeCallNative = false;
+        proc.rangeCallRecursive = false;
         auto tIt = proc.threads.find(tid);
         if (Arch::IsSingleStepEnabled(regs) && tIt != proc.threads.end() && HasThreadHandle(tIt->second.handle)) {
             Arch::SetSingleStep(regs, false);
@@ -1283,6 +1307,7 @@ void DebugSessionT<Traits>::ClearRangeStep(ProcessRecord& proc) {
     proc.rangeCallSp = 0;
     proc.rangeCallFp = 0;
     proc.rangeCallNative = false;
+    proc.rangeCallRecursive = false;
     proc.rangeStepCount = 0;
     proc.userStepThreadId = 0;
 }
@@ -1707,6 +1732,25 @@ bool DebugSessionT<Traits>::Terminate() {
             });
         }
     }
+    return ok;
+}
+
+// Kill one debugged process (agent window). Its exit then arrives as a normal debug event. If the debug thread
+// is paused on an event of that process, resume so the event is continued and the process can actually die.
+template <AgentTraits Traits>
+bool DebugSessionT<Traits>::TerminateOne(uint32_t pid) {
+    bool ok = false;
+    RunOnDebugThread([&] {
+        auto* proc = ResolveProcess(pid);
+        if (!proc || !HasHandle(proc->hProcess)) return;
+        ok = m_backend.TerminateProcess(proc->hProcess, 1);
+        if (ok && m_isPaused && m_pausedPid == pid) {
+            m_resumeRequested = true;
+        }
+        char diagBuf[96];
+        std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"ok\":%s}", pid, ok ? "true" : "false");
+        EmitDiag(DiagLevel::Info, "agent", "terminate_one", diagBuf);
+    });
     return ok;
 }
 

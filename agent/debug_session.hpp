@@ -23,6 +23,15 @@
 
 namespace wdbg {
 
+// B39: Wine creates conhost.exe for a console debuggee as an ordinary child process, so with DEBUG_PROCESS it
+// becomes a debuggee (on Windows the console host is never a debug child). Matches the bare image name.
+inline bool IsConsoleHostHelper(const std::string& imageName) {
+    const size_t slash = imageName.find_last_of("\\/");
+    std::string n = imageName.substr(slash == std::string::npos ? 0 : slash + 1);
+    for (char& c : n) c = static_cast<char>((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+    return n == "conhost.exe";
+}
+
 using EventCallback = std::function<void(MsgType, const std::vector<uint8_t>&)>;
 
 // B33: instructions the agent single-steps for one StepRange request before handing back to the adapter
@@ -63,6 +72,7 @@ public:
                    uint64_t funcStart, uint64_t funcEnd, bool stepOver, bool freezeOthers);
     bool Pause();
     bool Terminate();
+    bool TerminateOne(uint32_t pid);  // agent window: kill one debugged process
     bool Detach();
     void OnClientDisconnected();
 
@@ -129,6 +139,7 @@ private:
         uint64_t rangeCallSp = 0;
         uint64_t rangeCallFp = 0;        // B37: FP at a native BL stepped over (recursion vs SP-moving callee)
         bool rangeCallNative = false;    // the call stepped over was a native ARM64 BL/BLR
+        bool rangeCallRecursive = false; // ...and it entered the stepping function itself (direct recursion)
         uint64_t rangeTempBpAddr = 0;
         int rangeStepCount = 0;
         // Software single-step (native ARM64EC code, where the x64 Trap Flag cannot be used): temporary BRKs on
@@ -217,6 +228,9 @@ private:
     bool m_isPaused = false;
     bool m_pausedForUser = false;
     bool m_pendingBreakOnResume = false;
+    // B39: Wine starts conhost.exe for a console debuggee as a debugged child (never on Windows). It is detached
+    // right after its create event is continued, so a user pause can't freeze the debuggee's console host.
+    uint32_t m_pendingHelperDetachPid = 0;
     bool m_resumeRequested = false;
     bool m_detachAfterResume = false;
     uint32_t m_pausedPid = 0;

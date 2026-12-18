@@ -199,7 +199,7 @@ namespace ValkyrieDbg
             PortBox.Text = "47110";
             ExePathBox.Text = LaunchConfig.ConvertWindowsPathToWslWinePath(ExePathBox.Text);
             CwdBox.Text = LaunchConfig.ConvertWindowsPathToWslWinePath(CwdBox.Text);
-            FooterHint.Text = "WSL2: run `WINEDEBUG=-all wine dbg_agent.exe --port 47110` in Ubuntu";
+            FooterHint.Text = "WSL2: run `WINEDEBUG=-all wine dbg_agent.exe --console --port 47110` in Ubuntu";
             TriggerAgentPing();
         }
 
@@ -208,8 +208,8 @@ namespace ValkyrieDbg
             AutoStartCheck.IsChecked = false;
             HostBox.Text = "127.0.0.1";
             PortBox.Text = "47110";
-            FooterHint.Text = "Android: `adb forward tcp:47110 tcp:47110`, then in Winlator `dbg_agent.exe --port 47110` " +
-                              "(faster: Native\\ARM64EC\\dbg_agent.exe). Paths are as seen inside Winlator.";
+            FooterHint.Text = "Android: `adb forward tcp:47110 tcp:47110`, then start dbg_agent.exe in Winlator (it opens a window; " +
+                              "faster: Native\\ARM64EC\\dbg_agent.exe). Paths are as seen inside Winlator.";
             TriggerAgentPing();
         }
 

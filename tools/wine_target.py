@@ -298,7 +298,7 @@ class _AndroidAgent(_Handle):
         self.port = port
         self._stopped = False
         adb("forward", f"tcp:{port}", f"tcp:{port}")
-        android_spawn(WINE_AGENT_DIR_WIN + r"\dbg_agent.exe", ["--port", str(port)])
+        android_spawn(WINE_AGENT_DIR_WIN + r"\dbg_agent.exe", ["--console", "--port", str(port)])
         deadline = time.time() + ready_timeout
         while time.time() < deadline:
             if device_listening(port):
@@ -320,7 +320,7 @@ class _AndroidAgent(_Handle):
         if self._stopped:
             return
         self._stopped = True
-        _pkill(rf"dbg_agent[.]exe --port {self.port}$")
+        _pkill(rf"dbg_agent[.]exe.* --port {self.port}$")
         adb("forward", "--remove", f"tcp:{self.port}", check=False)
 
 
@@ -344,8 +344,8 @@ def start_agent(port):
     """Start a dbg_agent.exe listening on `port`, reachable at 127.0.0.1:`port` from this PC."""
     if IS_ANDROID:
         return _AndroidAgent(port)
-    return _WslProc(f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --port {port}",
-                    f"dbg_agent.exe --port {port}")
+    return _WslProc(f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --console --port {port}",
+                    f"dbg_agent.exe --console --port {port}")
 
 
 def start_attach_target(tag, args, timeout=15.0):
@@ -406,7 +406,7 @@ if __name__ == "__main__":
         IS_ANDROID = True  # deploying only makes sense for Android
         deploy_android(force=True)
         print(f"Deployed to {android_drive_c()}/valkyrie (C:\\valkyrie inside Winlator, package {android_package()}).")
-        print(f"Now, in Winlator, run:  C:\\valkyrie\\Release\\dbg_agent.exe --port {BOOTSTRAP_PORT}")
+        print(f"Now, in Winlator, start:  C:\\valkyrie\\Release\\dbg_agent.exe --port {BOOTSTRAP_PORT}  (it opens the agent window)")
     elif cmd == "status":
         print("target:", TARGET)
         if TARGET == "android" or "--android" in sys.argv:

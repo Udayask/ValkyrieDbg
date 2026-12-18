@@ -10,6 +10,7 @@
 #include <string>
 
 #include "../protocol/wire_protocol.hpp"
+#include "agent_status_model.hpp"
 
 namespace wdbg {
 
@@ -62,48 +63,57 @@ inline const char* NativeMachine() {
 
 } // namespace agent_host_detail
 
-// {"build":"x64"|"arm64ec","host":"windows"|"wine","wineVersion":..,"hostSystem":..,"hostRelease":..,
-//  "nativeMachine":"x64"|"arm64"|..,"pid":N,"protocol":N}
-inline std::string AgentHostInfoJson() {
+// Fills AgentHostInfo (agent_status_model.hpp) for this process: build flavour, Wine version/host, native machine.
+inline AgentHostInfo QueryAgentHostInfo() {
     using namespace agent_host_detail;
+    AgentHostInfo h;
 #if defined(_M_ARM64EC)
-    const char* build = "arm64ec";
+    h.build = "arm64ec";
 #elif defined(_M_X64)
-    const char* build = "x64";
+    h.build = "x64";
 #else
-    const char* build = "unknown";
+    h.build = "unknown";
 #endif
-    std::string wineVersion, hostSystem, hostRelease;
     if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
         using PfnWineGetVersion = const char*(__cdecl*)();
         using PfnWineGetHostVersion = void(__cdecl*)(const char**, const char**);
         if (auto getVersion = reinterpret_cast<PfnWineGetVersion>(GetProcAddress(ntdll, "wine_get_version"))) {
-            wineVersion = JsonEscape(getVersion());
+            const char* v = getVersion();
+            h.wineVersion = v ? v : "";
         }
         if (auto getHost = reinterpret_cast<PfnWineGetHostVersion>(GetProcAddress(ntdll, "wine_get_host_version"))) {
             const char* sys = nullptr;
             const char* rel = nullptr;
             getHost(&sys, &rel);
-            hostSystem = JsonEscape(sys);
-            hostRelease = JsonEscape(rel);
+            h.hostSystem = sys ? sys : "";
+            h.hostRelease = rel ? rel : "";
         }
     }
-    const bool wine = !wineVersion.empty();
-    std::string json = "{\"build\":\"";
-    json += build;
-    json += "\",\"host\":\"";
-    json += wine ? "wine" : "windows";
+    h.wine = !h.wineVersion.empty();
+    h.nativeMachine = NativeMachine();
+    h.pid = static_cast<uint32_t>(GetCurrentProcessId());
+    return h;
+}
+
+// {"build":"x64"|"arm64ec","host":"windows"|"wine","wineVersion":..,"hostSystem":..,"hostRelease":..,
+//  "nativeMachine":"x64"|"arm64"|..,"pid":N,"protocol":N}
+inline std::string AgentHostInfoJson(const AgentHostInfo& h) {
+    using namespace agent_host_detail;
+    std::string json = "{\"build\":\"" + JsonEscape(h.build.c_str()) + "\",\"host\":\"";
+    json += h.wine ? "wine" : "windows";
     json += "\"";
-    if (wine) {
-        json += ",\"wineVersion\":\"" + wineVersion + "\"";
-        if (!hostSystem.empty()) json += ",\"hostSystem\":\"" + hostSystem + "\"";
-        if (!hostRelease.empty()) json += ",\"hostRelease\":\"" + hostRelease + "\"";
+    if (h.wine) {
+        json += ",\"wineVersion\":\"" + JsonEscape(h.wineVersion.c_str()) + "\"";
+        if (!h.hostSystem.empty()) json += ",\"hostSystem\":\"" + JsonEscape(h.hostSystem.c_str()) + "\"";
+        if (!h.hostRelease.empty()) json += ",\"hostRelease\":\"" + JsonEscape(h.hostRelease.c_str()) + "\"";
     }
     char tail[128];
-    std::snprintf(tail, sizeof(tail), ",\"nativeMachine\":\"%s\",\"pid\":%lu,\"protocol\":%u}", NativeMachine(),
-                  static_cast<unsigned long>(GetCurrentProcessId()), static_cast<unsigned>(kProtocolVersion));
+    std::snprintf(tail, sizeof(tail), ",\"nativeMachine\":\"%s\",\"pid\":%lu,\"protocol\":%u}",
+                  h.nativeMachine.c_str(), static_cast<unsigned long>(h.pid), static_cast<unsigned>(kProtocolVersion));
     json += tail;
     return json;
 }
+
+inline std::string AgentHostInfoJson() { return AgentHostInfoJson(QueryAgentHostInfo()); }
 
 } // namespace wdbg

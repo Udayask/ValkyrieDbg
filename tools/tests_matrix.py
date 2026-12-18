@@ -62,7 +62,7 @@ class _PooledAgent:
             timeout = 8.0
         else:
             self.proc = subprocess.Popen(
-                [ext.AGENT_EXE, "--port", str(self.port)],
+                [ext.AGENT_EXE, "--console", "--port", str(self.port)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             timeout = 4.0

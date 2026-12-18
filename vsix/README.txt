@@ -16,7 +16,8 @@ LOCAL WINDOWS
 
 WSL2 WINE
   1. Copy Native\dbg_agent.exe into WSL and run:
-       WINEDEBUG=-all wine dbg_agent.exe --port 47110
+       WINEDEBUG=-all wine dbg_agent.exe --console --port 47110
+     (--console: no window, log in the terminal. Without it the agent opens its window.)
   2. Preset "WSL2 Wine". Paths are as Wine sees them (Z:\mnt\c\...).
 
 ANDROID / WINLATOR
@@ -24,10 +25,19 @@ ANDROID / WINLATOR
        adb forward tcp:47110 tcp:47110
   2. Copy Native\ARM64EC\dbg_agent.exe into the container's C: drive
      (e.g. C:\valkyrie\dbg_agent.exe). Not /sdcard: the app often can't read it.
-  3. Start it FROM INSIDE WINLATOR (its cmd or file manager):
-       C:\valkyrie\dbg_agent.exe --port 47110
+  3. Start it FROM INSIDE WINLATOR: double-click it in the file manager (or run
+     C:\valkyrie\dbg_agent.exe in Winlator's cmd). It opens the agent window.
      It stops when Winlator is closed or killed; start it again before each session.
   4. Preset "Android ARM64EC (adb forward)". Paths are as Winlator sees them.
+
+THE AGENT WINDOW
+  Shows the port it listens on, the connected debugger, this machine's addresses,
+  the debugged processes and a log. Select a process and click Kill process
+  (or right-click it) to end just that one; Detach all / Kill all end the session.
+  Tools > Options        change the port (saved in dbg_agent.ini next to the exe)
+  Tools > Copy connection info   host:port and the adb forward command
+  Closing it while processes are debugged asks whether to detach or kill them.
+  dbg_agent.exe --console runs it without a window (scripts).
 
 LAUNCH SETTINGS
   Target DLLs   e.g. d3d12.dll,dxgi.dll   (blank = all)

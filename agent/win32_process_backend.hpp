@@ -3,12 +3,28 @@
 #include "agent_traits.hpp"
 #include "pe_inspector.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
 #include <windows.h>
 
 namespace wdbg {
+
+// dbg_agent.exe is a Windows-subsystem exe, so it usually has no console. A console debuggee started without one
+// gets a brand-new console (a Windows Terminal tab on Windows 11; under a debugger the handoff can fail and the
+// target exits non-zero). With --console (scripts, tests, the adapter's auto-start) main() sets this and such
+// debuggees get a hidden console instead (CREATE_NO_WINDOW), as when the agent was a console exe. The agent
+// window leaves it off: there, a console debuggee gets its own console window, as under Visual Studio.
+inline std::atomic<bool>& HideDebuggeeConsoleWithoutOwn() {
+    static std::atomic<bool> hide{false};
+    return hide;
+}
+
+inline bool ProcessHasConsole() {
+    DWORD pids[1]{};
+    return ::GetConsoleProcessList(pids, 1) != 0;
+}
 
 // -----------------------------------------------------------------------------
 // Win32 ProcessBackend implementation (constrained ONLY on HasArch<Traits>)
@@ -41,6 +57,9 @@ public:
         mutableCmd.push_back('\0');
 
         DWORD creationFlags = followChildren ? DEBUG_PROCESS : DEBUG_ONLY_THIS_PROCESS;
+        if (HideDebuggeeConsoleWithoutOwn() && !ProcessHasConsole()) {
+            creationFlags |= CREATE_NO_WINDOW; // ignored for GUI-subsystem debuggees
+        }
         BOOL ok = ::CreateProcessA(
             exePath.c_str(),
             mutableCmd.data(),
