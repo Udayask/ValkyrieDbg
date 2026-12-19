@@ -207,5 +207,161 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 5. ~~**Hidden lines in the call stack (B38 follow-up).**~~ Done (`B46`, §4 item 37): `HandleStackTrace` snaps hidden lines to the nearest preceding real line in the same function or omits source/line.
 6. ~~**Test infra vs `adb forward`.**~~ Done (`v1.0.10`): `alloc_port()` probes `127.0.0.1:<port>` with `SO_EXCLUSIVEADDRUSE` to skip occupied ports, and `tools/wine_target.py` tracks created forwards with `try/except` + `atexit` cleanup.
 7. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
-8. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Still to verify on the phone: double-click start in Winlator, the process panel during a SimpleTri12 session, and `--tier wine-ec` with the window agent as bootstrap.
+8. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
 9. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
+10. **Agentic debugging (MCP server):** let Claude Code / Gemini CLI drive a live debug session through tools. Proposed design in §7, waiting for review.
+
+---
+
+## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — proposed, for review
+
+Status: design only, nothing implemented yet. Review it against the code before implementation starts. §7.6 lists the assumptions most worth verifying.
+
+### 7.1 Context
+ValkyrieDbg already runs headless:
+- `dbg_adapter.exe` is a standalone DAP server over stdio.
+- `tools/e2e_test.py` `DapClient` drives it from Python. The whole test suite works this way, and so did the v1.0.10 phone checks of the agent window (a throwaway script built on `DapClient`).
+
+An AI agent can therefore debug today, but only by writing one fixed script per question. It can't stop, look, and decide the next step within one live session.
+
+Goal: an MCP (Model Context Protocol) server that holds one live debug session across tool calls. Then Claude Code, Gemini CLI, or any MCP client can launch or attach to a target (local Windows, WSL2 Wine, or Winlator over `adb forward`), set breakpoints, step, and read stack, locals, registers and expressions, the way a person uses the VS debugger.
+
+Constraints:
+- No changes to the agent or the wire protocol.
+- The adapter is used as-is (an optional small `readMemory` addition is in phase 2).
+
+### 7.2 Facts the design relies on (verified in the code)
+- **DAP requests handled** (`adapter/dap_server.inl` `DispatchDapRequest`): initialize, launch, attach, setBreakpoints, setFunctionBreakpoints, setExceptionBreakpoints (no-op), configurationDone, threads, stackTrace, scopes, variables, evaluate, continue, next, stepIn, stepOut, pause, terminate, disconnect.
+  - There is **no** `readMemory` / `disassemble`.
+  - Anything unknown gets an empty success response.
+- **Launch/attach arguments** (`HandleLaunchOrAttach`): `program, args, cwd, host, port, autoStartAgent, agentPath, targetDlls, symbolPaths, followChildren, stopOnEntry, processId`.
+- **Scopes:** each frame has `Locals` and `Registers` (named `Registers (ARM64EC)` for native frames).
+- **`evaluate`** needs a `frameId`. It supports chained paths: `var`, `a.b`, `p->m`, `arr[i]`, implicit `this->member`, globals and statics, and STL `vec[i]` (`SymbolManager::EvaluateExpression`, `adapter/dia_symbols.cpp`).
+- **Events emitted:**
+  - `stopped`: `reason` = breakpoint / step / exception / pause, plus `threadId`, `description`, `text`.
+  - `output`: module loads, the `agent_info` line, debugger-only exceptions.
+  - `exited`, then `terminated`.
+  - DAP frame ids and `variablesReference`s are valid only until the next resume.
+- **`DapClient`** (`tools/e2e_test.py`):
+  - Drains the adapter's stdout/stderr on background threads (a CLAUDE.md invariant).
+  - `request()` buffers events that arrive while it waits into `self.events`.
+  - `wait_event()` checks that buffer first.
+  - `close()` terminates the adapter.
+- **Python:** 3.13, with `mcp` 1.28.1 already installed (`from mcp.server.fastmcp import FastMCP`).
+
+### 7.3 Design
+
+#### Placement and startup
+- **New file:** `tools/valkyrie_mcp.py`, a single file using FastMCP over stdio. It reuses `DapClient` and `find_line` via `from e2e_test import ...` (as `tests_extended.py` does).
+- **Adapter path:**
+  1. `--adapter <path>`;
+  2. else `%VALKYRIEDBG_ROOT%\build\bin\Release\dbg_adapter.exe`;
+  3. else `<repo>\build\bin\Release\dbg_adapter.exe` (relative to the script).
+- **Local agent:** for local auto-start the adapter finds `dbg_agent.exe` next to itself.
+- **Registration:**
+  - Claude Code: `claude mcp add valkyrie -- python C:\...\tools\valkyrie_mcp.py`, or a project `.mcp.json` at the repo root.
+  - Gemini CLI: `mcpServers.valkyrie = {command: "python", args: ["tools/valkyrie_mcp.py"]}` in `.gemini/settings.json`.
+- **Dependency:** `tools/requirements-mcp.txt` with `mcp>=1.2`.
+
+#### Session model
+- **One session at a time,** in a module-level `Session` object guarded by a `threading.Lock`. Every tool takes the lock, so calls never interleave on the DAP pipe.
+- **Multiple debuggee processes** in that session are fine (`followChildren`); stops carry `threadId`.
+- **State:** `idle → starting → stopped | running → exited`.
+- **Per-stop cache:**
+  - The last `stopped` body.
+  - The thread id.
+  - A frame list from `stackTrace`, mapping `frame_index` (0 = top) to the DAP `frameId`.
+  - The cache is cleared on every resume, so tools take **frame indexes, never raw DAP ids**.
+- **Output ring:** every `output` event (from `DapClient.events` or the waits) is appended to a capped ring of 2,000 lines, with sequence numbers.
+
+#### Blocking semantics (the key agentic property)
+- Run-control tools send the request, then wait for the next `stopped` / `exited` / `terminated`, up to `timeout_s`:
+  - default 30 s;
+  - max 600 s;
+  - 60 s is suggested on Android.
+- **On timeout** they return `{"state": "running"}` rather than an error. The agent can then call `wait_for_stop` or `pause`.
+- **Events buffered during `request()`** are scanned first. Because of the ordering described in CLAUDE.md, the adapter can send the response before it calls the agent, so the `stopped` event may arrive before or after the response.
+
+#### Tools
+Names are verbs, and descriptions say what blocks and what's destructive.
+
+| Tool | Args (defaults) | Does / returns |
+|---|---|---|
+| `debug_launch` | `program, args=[], cwd="", target_dlls="", symbol_paths=[], host="127.0.0.1", port=47110, auto_start_agent=True, follow_children=True, stop_on_entry=False, breakpoints=[{file,line}], function_breakpoints=[], timeout_s=60` | initialize → launch → wait `initialized` → setBreakpoints / setFunctionBreakpoints → configurationDone → wait for the first stop or exit. Breakpoints go in **before** configurationDone, so an early hit isn't missed. Returns a StopSummary plus the bound breakpoints (verified, actual line). |
+| `debug_attach` | `process_id, host, port, target_dlls, symbol_paths, breakpoints, timeout_s` | Same as launch, but with attach. |
+| `list_processes` | `host, port` | Remote: runs `dbg_adapter.exe --list-processes --host --port` and parses the JSON. Local without an agent: `tasklist /fo csv`. Optional `name_filter`. |
+| `set_breakpoints` | `file, lines` | Replaces that file's breakpoints (DAP semantics). The server keeps a per-file map so the summary lists all breakpoints. Returns verified and actual lines. |
+| `set_function_breakpoints` | `names` | Replaces the function breakpoints. |
+| `continue_execution` / `step_over` / `step_in` / `step_out` | `thread_id=None` (the last stop's), `timeout_s` | Blocking; returns a StopSummary, `{"state":"running"}` or `{"state":"exited","exit_code":n}`. |
+| `pause` | `timeout_s` | Blocking. The description warns: on Winlator x64 (FEX), Break All on a thread spinning in emulated code can kill the target. |
+| `wait_for_stop` | `timeout_s` | Waits for the next stop or exit. |
+| `get_stack` | `thread_id=None, max_frames=20` | `[{index, function, file, line, ip}]`. |
+| `get_locals` | `frame_index=0, depth=1, max_children=50, filter=None` | Expands `variablesReference` up to `depth`. Values are truncated to 200 chars; returns `{name, type, value, children?}`. |
+| `get_registers` | `frame_index=0` | The register scope, flattened. |
+| `evaluate` | `expression, frame_index=0, depth=0` | Value, type and optional children. Fails with the adapter's message (e.g. "Could not evaluate: x"). |
+| `list_threads` | none | DAP threads. |
+| `get_output` | `since_seq=0, max_lines=200` | Lines from the output ring, plus `next_seq`. |
+| `session_status` | none | State, last stop, adapter path, connected agent line (from `agent_info` output), and the flight-recorder log directory (`%LocalAppData%\ValkyrieDbg\logs`). |
+| `debug_stop` | `mode="terminate"\|"detach"` | `disconnect` with `terminateDebuggee = (mode == "terminate")`, then `DapClient.close()`. **The only destructive tool.** |
+
+**StopSummary (compact, built for an LLM):**
+```json
+{"state":"stopped","reason":"breakpoint","thread_id":2892,"description":"...",
+ "frame":{"function":"FakeD3D12::DrawInstanced","file":"C:\\...\\fake_d3d12.cpp","line":214,"ip":"0x7ffb0e5fc227"},
+ "source":["212:   ...","213:   ...","214:>  rec.vertexCount = vertexCountPerInstance;","215:   ..."],
+ "new_output":["[wine-dbg] Loaded target module ..."]}
+```
+- `source` is a ±3-line excerpt from the local file when it exists. It's only shown for files under the given `symbol_paths`, the cwd, or `--source-root` paths.
+- `new_output` is capped at 20 lines.
+
+#### Output-size and safety rules
+- Every list is capped (frames, children, output). The cap is reported as `"truncated": true`.
+- No tool sends raw DAP. An `allow_raw_dap` escape hatch is left out on purpose.
+- Kill and terminate happen only through `debug_stop` or the target's own exit. The MCP client's per-tool approval (e.g. Claude Code permissions) can gate `debug_stop`, `pause` and `debug_launch`.
+- The server never starts or kills a Winlator agent. On the phone, the user starts the bootstrap agent inside Winlator; `adb forward` is the user's or VSIX's job. `session_status` explains a failed connect: "agent not reachable at host:port; on Android run adb forward and start dbg_agent.exe inside Winlator".
+
+#### Phase 2 (optional, separate change)
+- **Adapter `readMemory`** (standard DAP; `memoryReference` + `offset` + `count` → base64). It would be a small handler in `dap_server.inl` using `m_client->ReadMemory`, plus `supportsReadMemoryRequest` in initialize. It would back a `read_memory(address, count)` tool and give VS a Memory window.
+- **`run_to_line(file, line)`:** a temporary breakpoint plus continue, then the breakpoint is removed.
+
+### 7.4 Files
+- **New:**
+  - `tools/valkyrie_mcp.py`;
+  - `tools/requirements-mcp.txt`;
+  - `.mcp.json` (project-scope registration; it only references the repo script, no secrets).
+- **Modified:**
+  - `tools/tests_extended.py`: two new cases;
+  - `CLAUDE.md`: short "Agentic debugging (MCP)" paragraph;
+  - `HANDOFF.md`: file map and §6 note;
+  - `vsix/README.txt`: optional one-liner.
+- **Reused:**
+  - `DapClient`, `find_line`, `to_wine_z_path` (`tools/e2e_test.py`);
+  - `wine_target` path and host helpers for the Android case (`tools/wine_target.py`);
+  - `dbg_adapter.exe --list-processes` (`adapter/main.cpp`).
+
+### 7.5 Verification
+1. **Case 182** "[MCP] agent drives a local session" (skipped if `import mcp` fails). It starts the server with the MCP SDK client (`mcp.client.stdio.stdio_client` + `ClientSession`), which tests the real protocol, then:
+   - `debug_launch` of `test_launcher.exe` / `test_host.exe` with a breakpoint at `fake_d3d12.cpp` "rec.vertexCount = vertexCountPerInstance;" → `reason == "breakpoint"` and the line matches;
+   - `get_stack[0].function` contains the fake function;
+   - `get_locals` contains `rec`;
+   - `evaluate("rec.vertexCount")` succeeds;
+   - `step_over` moves the line;
+   - `set_breakpoints(file, [])`, then `continue_execution` → `exited`;
+   - `debug_stop` → the adapter exits, with no leftover `test_host` / `dbg_agent` processes.
+2. **Case 183** "[Wine 9.0] [MCP] same flow on the Wine target": in the wine tier, so it runs on the phone with `VALK_WINE_TARGET=android` and in every `--tier wine-ec` combination. The host and port come from `wine_target`, with `auto_start_agent=False`.
+3. **Timeout path:** `continue_execution(timeout_s=2)` on a long `--loops` run returns `{"state":"running"}`; then `pause` → stopped (local only, since Break All is unsafe under FEX).
+4. **Regression:**
+   - `unit_tests.exe`;
+   - `--tier smoke`;
+   - `--tier core` locally (forwards removed);
+   - `--tier wine-ec --jobs 1` on the phone.
+5. **Manual:** register with Claude Code. Ask "launch test_host with fake_d3d12, stop in DrawInstanced, tell me vertexCount, step twice, then terminate", and check that the transcript uses the tools rather than scripts. Repeat with Gemini CLI.
+
+### 7.6 Points to corroborate (for the reviewer)
+1. **FastMCP and blocking tools:** sync tool functions in FastMCP 1.28 (does it run them in a worker thread or on the event loop?). Long blocking waits (up to 600 s) mustn't stall the stdio transport or trip client-side timeouts. If they would, should run-control tools be `async` with `anyio.to_thread.run_sync`?
+2. **The waiting logic:** `DapClient.request()` + `wait_event()` must never lose a `stopped` that arrives *before* the response, given the CLAUDE.md gotcha that the adapter sends the response before it calls the agent.
+3. **Breakpoints before configurationDone:** setting them between `initialized` and `configurationDone` must be enough for a hit early in the target's life (that's how the existing tests do it).
+4. **Frame-index mapping:** it must stay valid for `get_locals` / `evaluate` after a `get_stack`, with no resume in between, including multi-process sessions where `threadId` belongs to a child process.
+5. **Source excerpts:** serving them from local files only under the given roots is enough of a guard against reading arbitrary files.
+6. **Scope:** is one session at a time enough for real use (one game, several processes via `followChildren`), or are concurrent sessions on different ports needed?
+7. **Anything the adapter emits** that this summary would hide but an agent needs (e.g. `breakpoint` "changed" events after a DLL reload re-binds breakpoints).
