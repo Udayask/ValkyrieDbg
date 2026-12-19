@@ -27,7 +27,7 @@ Outputs land in `build\bin\<Config>\` (`msdia140.dll` is copied beside `dbg_adap
 
 ARM64EC flavour (needs the "MSVC ARM64EC build tools" VS component; any prompt): `tools\build_arm64ec.bat` → `build-arm64ec\bin\` with the native `dbg_agent.exe` (Release) and ARM64EC `fake_d3d12`/`fake_dxgi` (Debug) and `fake_d3d12_opt` (RelWithDebInfo). The adapter, VSIX, `test_host` and `test_launcher` stay x64.
 
-VSIX (requires VS extension development workload). It bundles `build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}` and, when `tools\build_arm64ec.bat` has been run, the native agent from `build-arm64ec\bin\Release` as `Native\ARM64EC\dbg_agent.exe` (the build only warns if it's missing). Rebuild the Release native targets first:
+VSIX (requires VS extension development workload). It bundles `build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}` and, when `tools\build_arm64ec.bat` has been run, the native agent from `build-arm64ec\bin\Release` as `Native\ARM64EC\dbg_agent.exe` (the build only warns if it's missing). A post-build target (`PackageAgentsZip`) also writes `vsix\bin\Release\ValkyrieDbg-agents-<ver>.zip` with both agents. Rebuild the Release native targets first:
 
 ```bat
 msbuild vsix\ValkyrieDbg.csproj /t:Restore /p:Configuration=Release /p:Platform=AnyCPU
@@ -41,7 +41,7 @@ msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /p:Platform=
 The Python suite uses `dbg_adapter.exe` / `dbg_agent.exe` / `unit_tests.exe` from `build\bin\Release` and `test_host.exe` / `test_launcher.exe` / fake DLLs from `build\bin\Debug` (and `/O2` targets from `build\bin\RelWithDebInfo`). **Build all three configs before running it.**
 
 ```bat
-build\bin\Release\unit_tests.exe                         :: 31 in-memory C++20 unit tests (~1.3 s), no CLI args
+build\bin\Release\unit_tests.exe                         :: 39 in-memory C++20 unit tests (~1.7 s), no CLI args
 python tools\run_all_tests.py --tier smoke --jobs 8      :: tiers: unit | smoke | core (default) | wine | wine-ec | soak | matrix | full
 python tools\run_all_tests.py "113." --jobs 1            :: single case: positional case-insensitive substring filter on the case name
 python tools\run_all_tests.py "DLL reload" --fail-fast
@@ -49,9 +49,9 @@ python tools\run_all_tests.py --list-counts
 ```
 
 - Unit-test gotcha: `DapServerT` runs on its own thread in `AdapterFixture` and sends a DAP response *before* issuing the agent call (e.g. `HandleNext` → `SendResponse` → `StartLineStep`). After `f.Request(...)`, use the mock's `WaitFor*Count` helpers (`tests/mock_adapter_components.hpp`) before asserting on `singleStepCalls` / `continueCalls` / `setBpCalls`. Don't read those vectors directly.
-- Where cases live: unit tests are in the `cases[]` table in `tests/unit_tests.cpp` `main()`. Python cases 01–70 are in `tools/run_all_tests.py` (`ALL_TESTS`), 71–177 are in `tools/tests_extended.py` (`EXTENDED_TESTS`), and the declarative combinatorial matrix is in `tools/tests_matrix.py`. Smoke/soak membership is the `SMOKE_NUMS` / `SOAK_NUMS` sets in `run_all_tests.py`.
-- Wine tiers run `wine` (not `wine64`) via `wsl` in WSL2 Ubuntu. WSL (`/mnt/c/...`) and Wine (`Z:\mnt\c\...`) paths are derived from the checkout location via `to_wsl_path` / `to_wine_z_path` in `tools/e2e_test.py`, so any drive-letter checkout works. The VSIX's dev defaults and local-binary fallback come from the optional `VALKYRIEDBG_ROOT` env var (`LaunchConfig.DevBuildPath`).
-- `dbg_adapter.exe` options: `--log <file>` / `--log-dir <dir>`, `--verbose-log`, `--step-timeout <seconds>` (also `/steptimeout:<n>`; how long one F10/F11 may keep stepping a single source line before stopping mid-line, default 10, 0 = no limit; the VSIX passes `StepTimeoutSeconds`).
+- Where cases live: unit tests are in the `cases[]` table in `tests/unit_tests.cpp` `main()`. Python cases 01–70 are in `tools/run_all_tests.py` (`ALL_TESTS`), 71–181 are in `tools/tests_extended.py` (`EXTENDED_TESTS`), and the declarative combinatorial matrix is in `tools/tests_matrix.py`. Smoke/soak membership is the `SMOKE_NUMS` / `SOAK_NUMS` sets in `run_all_tests.py`.
+- Wine tiers run `wine` (not `wine64`) via `wsl` in WSL2 Ubuntu. WSL (`/mnt/c/...`) and Wine (`Z:\mnt\c\...`) paths are derived from the checkout location via `to_wsl_path` / `to_wine_z_path` in `tools/e2e_test.py`, so any drive-letter checkout works. The VSIX's dev defaults come from the optional `VALKYRIEDBG_ROOT` env var (`LaunchConfig.DevBuildPath`). At launch, `LaunchConfig.ResolveNativePaths` picks the adapter/agent from the dialog's dev binaries folder (`DevBinariesDir`), then `VALKYRIEDBG_ROOT\build\bin\Release`, then the bundled `<ext>\Native\`, and prints the chosen paths to Debug Output. Pointing it at `build\bin\Release` means an adapter fix needs only a rebuild, not a VSIX reinstall (stop debugging first, since a running `dbg_adapter.exe` can't be overwritten).
+- `dbg_adapter.exe` options: `--log <file>` / `--log-dir <dir>`, `--verbose-log`, `--step-timeout <seconds>` (also `/steptimeout:<n>`; how long one F10/F11 may keep stepping a single source line before stopping mid-line, default 10, 0 = no limit; the VSIX passes `StepTimeoutSeconds`). `--list-processes [--host H] [--port P]` prints the agent machine's processes as JSON (`ListProcesses` RPC, used by the VSIX Attach tab) and exits.
 - Flight-recorder triage: `python tools\analyze_log.py <logs dir | session_*.jsonl | ValkyrieDbg_Diagnostics_*.zip> [--tail N] [--json]`.
 
 ### Android / Winlator (adb)

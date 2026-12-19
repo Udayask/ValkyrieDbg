@@ -1720,11 +1720,15 @@ WINE_EC_COMBOS = [("x64", "x64"), ("arm64ec", "x64"), ("arm64ec", "arm64ec")]  #
 
 
 def run_wine_ec(args):
+    # The children's output is relayed line by line; a console/file in cp1252 must not abort the run on a
+    # character it can't encode (e.g. U+FFFD from a debuggee line).
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
     results = []
     t0 = time.perf_counter()
     for agent, harness in WINE_EC_COMBOS:
         env = dict(os.environ, VALK_WINE_TARGET="android", VALK_ANDROID_AGENT=agent, VALK_WINE_HARNESS=harness,
-                   PYTHONUNBUFFERED="1")
+                   PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         cmd = [sys.executable, os.path.abspath(__file__), "--tier", "wine", "--jobs", str(args.jobs)]
         if args.fail_fast:
             cmd.append("--fail-fast")
