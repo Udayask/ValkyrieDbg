@@ -665,6 +665,24 @@ public:
             return result;
         }
 
+        // Mode 25 (§5.2): MSVC STL pretty-printer test (std::string SSO + heap, std::wstring, std::vector, std::atomic)
+        if (mode == 25) {
+            std::string shortStr = "hello_sso";
+            std::string longStr = "valkyrie_heap_allocated_string_over_16_bytes";
+            std::wstring wideStr = L"wide_vk_str";
+            std::vector<int32_t> intVec = {10, 20, 30, 40};
+            std::vector<FakeViewport> vpVec = {
+                {0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f},
+                {10.0f, 20.0f, 640.0f, 480.0f, 0.0f, 1.0f},
+            };
+            std::atomic<int32_t> atomInt{777};
+            std::atomic<bool> atomFlag{true};
+            uint32_t acc = static_cast<uint32_t>(shortStr.size() + longStr.size() + wideStr.size() + intVec.size() +
+                                                 vpVec.size()) +
+                           static_cast<uint32_t>(atomInt.load()) + (atomFlag.load() ? 1u : 0u); // EDGE_STL_PRETTY_BP
+            return acc;
+        }
+
         return 0;
     }
 

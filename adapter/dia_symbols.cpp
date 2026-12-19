@@ -1254,6 +1254,210 @@ std::string SymbolManager::DescribeType(IDiaSymbol* typeSym) {
     }
 }
 
+namespace {
+
+// Unwrap SymTagTypedef chains on a DIA type symbol (up to 8 hops).
+IDiaSymbol* UnwrapTypedef(IDiaSymbol* sym, ComPtr<IDiaSymbol>& holder) {
+    IDiaSymbol* cur = sym;
+    for (int d = 0; d < 8 && cur; ++d) {
+        DWORD t = 0;
+        cur->get_symTag(&t);
+        if (t != SymTagTypedef) break;
+        ComPtr<IDiaSymbol> nxt;
+        if (FAILED(cur->get_type(nxt.Put())) || !nxt) break;
+        holder = std::move(nxt);
+        cur = holder.Get();
+    }
+    return cur;
+}
+
+// Find a member field by exact name on a UDT or any of its base classes (for MSVC STL layouts).
+bool FindUdtMember(IDiaSymbol* udt, const wchar_t* fieldName, uint64_t baseAddr,
+                   uint64_t& outAddr, ComPtr<IDiaSymbol>& outType, int depth = 0) {
+    if (!udt || depth > 6) return false;
+
+    ComPtr<IDiaEnumSymbols> members;
+    if (SUCCEEDED(udt->findChildren(SymTagData, fieldName, nsfCaseSensitive, members.Put())) && members) {
+        ComPtr<IDiaSymbol> mem;
+        ULONG fetched = 0;
+        while (SUCCEEDED(members->Next(1, mem.Put(), &fetched)) && fetched == 1) {
+            DWORD dk = 0, lt = 0;
+            mem->get_dataKind(&dk);
+            mem->get_locationType(&lt);
+            if (dk == DataIsMember && lt == LocIsThisRel) {
+                LONG off = 0;
+                mem->get_offset(&off);
+                ComPtr<IDiaSymbol> mt;
+                if (SUCCEEDED(mem->get_type(mt.Put())) && mt) {
+                    ComPtr<IDiaSymbol> unwrapped;
+                    IDiaSymbol* eff = UnwrapTypedef(mt.Get(), unwrapped);
+                    if (unwrapped) mt = std::move(unwrapped);
+                    (void)eff;
+                    outAddr = baseAddr + static_cast<uint64_t>(off);
+                    outType = std::move(mt);
+                    return true;
+                }
+            }
+            mem.Reset();
+        }
+    }
+
+    ComPtr<IDiaEnumSymbols> bases;
+    if (SUCCEEDED(udt->findChildren(SymTagBaseClass, nullptr, nsNone, bases.Put())) && bases) {
+        ComPtr<IDiaSymbol> baseSym;
+        ULONG fetched = 0;
+        while (SUCCEEDED(bases->Next(1, baseSym.Put(), &fetched)) && fetched == 1) {
+            LONG off = 0;
+            baseSym->get_offset(&off);
+            ComPtr<IDiaSymbol> baseType;
+            if (SUCCEEDED(baseSym->get_type(baseType.Put())) && baseType) {
+                if (FindUdtMember(baseType.Get(), fieldName, baseAddr + static_cast<uint64_t>(off),
+                                  outAddr, outType, depth + 1)) {
+                    return true;
+                }
+            }
+            baseSym.Reset();
+        }
+    }
+    return false;
+}
+
+std::string GetUdtNameUtf8(IDiaSymbol* sym) {
+    if (!sym) return {};
+    BSTR b = nullptr;
+    if (SUCCEEDED(sym->get_name(&b)) && b) {
+        return BstrToUtf8(b);
+    }
+    return {};
+}
+
+struct StdVectorView {
+    uint64_t firstPtr = 0;
+    uint64_t size = 0;
+    uint64_t capacity = 0;
+    uint64_t elemSize = 0;
+    ComPtr<IDiaSymbol> elemType;
+};
+
+bool TryReadStdVector(IDiaSymbol* udt, uint64_t addr, const ReadMemFn& readMem, StdVectorView& out) {
+    std::string udtName = GetUdtNameUtf8(udt);
+    if (udtName.rfind("std::vector<", 0) != 0) return false;
+
+    uint64_t pairAddr = 0, val2Addr = 0, firstFieldAddr = 0, lastFieldAddr = 0, endFieldAddr = 0;
+    ComPtr<IDiaSymbol> pairType, val2Type, firstType, lastType, endType;
+    if (!FindUdtMember(udt, L"_Mypair", addr, pairAddr, pairType)) return false;
+    if (!FindUdtMember(pairType.Get(), L"_Myval2", pairAddr, val2Addr, val2Type)) return false;
+    if (!FindUdtMember(val2Type.Get(), L"_Myfirst", val2Addr, firstFieldAddr, firstType)) return false;
+    if (!FindUdtMember(val2Type.Get(), L"_Mylast", val2Addr, lastFieldAddr, lastType)) return false;
+    if (!FindUdtMember(val2Type.Get(), L"_Myend", val2Addr, endFieldAddr, endType)) return false;
+
+    DWORD ft = 0;
+    firstType->get_symTag(&ft);
+    if (ft != SymTagPointerType) return false;
+    ComPtr<IDiaSymbol> elemType;
+    if (FAILED(firstType->get_type(elemType.Put())) || !elemType) return false;
+    ComPtr<IDiaSymbol> elemHolder;
+    IDiaSymbol* effElem = UnwrapTypedef(elemType.Get(), elemHolder);
+    ULONGLONG elemSize = 0;
+    effElem->get_length(&elemSize);
+    if (elemSize == 0) return false;
+
+    uint64_t firstPtr = 0, lastPtr = 0, endPtr = 0;
+    if (!ReadU64(readMem, firstFieldAddr, firstPtr) ||
+        !ReadU64(readMem, lastFieldAddr, lastPtr) ||
+        !ReadU64(readMem, endFieldAddr, endPtr)) {
+        return false;
+    }
+    if (firstPtr == 0) {
+        if (lastPtr != 0 || endPtr != 0) return false;
+    } else {
+        if (lastPtr < firstPtr || endPtr < lastPtr) return false;
+        if (((lastPtr - firstPtr) % elemSize) != 0 || ((endPtr - firstPtr) % elemSize) != 0) return false;
+    }
+
+    uint64_t count = (firstPtr == 0) ? 0 : (lastPtr - firstPtr) / elemSize;
+    uint64_t cap = (firstPtr == 0) ? 0 : (endPtr - firstPtr) / elemSize;
+    if (cap > 100000000ULL) return false; // guard uninitialized stack garbage
+
+    out.firstPtr = firstPtr;
+    out.size = count;
+    out.capacity = cap;
+    out.elemSize = elemSize;
+    out.elemType = std::move(elemType);
+    return true;
+}
+
+bool TryFormatStdString(IDiaSymbol* udt, uint64_t addr, const ReadMemFn& readMem, std::string& outVal) {
+    std::string udtName = GetUdtNameUtf8(udt);
+    if (udtName.rfind("std::basic_string<", 0) != 0) return false;
+
+    uint64_t pairAddr = 0, val2Addr = 0, sizeAddr = 0, resAddr = 0, bxAddr = 0, bufAddr = 0, ptrAddr = 0;
+    ComPtr<IDiaSymbol> pairType, val2Type, sizeType, resType, bxType, bufType, ptrType;
+    if (!FindUdtMember(udt, L"_Mypair", addr, pairAddr, pairType)) return false;
+    if (!FindUdtMember(pairType.Get(), L"_Myval2", pairAddr, val2Addr, val2Type)) return false;
+    if (!FindUdtMember(val2Type.Get(), L"_Mysize", val2Addr, sizeAddr, sizeType)) return false;
+    if (!FindUdtMember(val2Type.Get(), L"_Myres", val2Addr, resAddr, resType)) return false;
+    if (!FindUdtMember(val2Type.Get(), L"_Bx", val2Addr, bxAddr, bxType)) return false;
+    if (!FindUdtMember(bxType.Get(), L"_Buf", bxAddr, bufAddr, bufType)) return false;
+    if (!FindUdtMember(bxType.Get(), L"_Ptr", bxAddr, ptrAddr, ptrType)) return false;
+
+    DWORD bufTag = 0, bufCount = 0;
+    bufType->get_symTag(&bufTag);
+    if (bufTag != SymTagArrayType) return false;
+    bufType->get_count(&bufCount);
+    if (bufCount == 0 || bufCount > 64) return false;
+
+    ComPtr<IDiaSymbol> charType;
+    if (FAILED(bufType->get_type(charType.Put())) || !charType) return false;
+    ULONGLONG charSize = 0;
+    DWORD charBt = 0;
+    charType->get_length(&charSize);
+    charType->get_baseType(&charBt);
+    bool isWide = (charBt == btWChar || charSize == 2);
+    if (!isWide && charSize != 1) return false;
+
+    uint64_t sz = 0, res = 0;
+    if (!ReadU64(readMem, sizeAddr, sz) || !ReadU64(readMem, resAddr, res)) return false;
+    if (sz > res || res >= (1ULL << 28)) return false; // guard uninitialized garbage
+
+    uint64_t dataAddr = bufAddr;
+    if (res >= bufCount) {
+        if (!ReadU64(readMem, ptrAddr, dataAddr)) return false;
+        if (dataAddr == 0 && sz > 0) return false;
+    }
+
+    const size_t maxChars = 128;
+    const size_t toRead = static_cast<size_t>(std::min<uint64_t>(sz, maxChars));
+    const bool truncated = sz > maxChars;
+
+    if (!isWide) {
+        std::string preview;
+        if (toRead > 0) {
+            std::vector<uint8_t> raw;
+            if (!readMem(dataAddr, static_cast<uint32_t>(toRead), raw) || raw.size() < toRead) return false;
+            preview.assign(reinterpret_cast<const char*>(raw.data()), toRead);
+        }
+        outVal = "\"" + preview + (truncated ? "..." : "") + "\" (len=" + std::to_string(sz) + ")";
+        return true;
+    } else {
+        std::wstring ws;
+        if (toRead > 0) {
+            std::vector<uint8_t> raw;
+            if (!readMem(dataAddr, static_cast<uint32_t>(toRead * 2), raw) || raw.size() < toRead * 2) return false;
+            ws.reserve(toRead);
+            for (size_t i = 0; i < toRead; ++i) {
+                wchar_t ch = 0;
+                std::memcpy(&ch, raw.data() + i * 2, 2);
+                ws.push_back(ch);
+            }
+        }
+        outVal = "L\"" + WideToUtf8(ws.c_str()) + (truncated ? "..." : "") + "\" (len=" + std::to_string(sz) + ")";
+        return true;
+    }
+}
+
+} // namespace
+
 VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::string& name, IDiaSymbol* typeSym,
                                              uint64_t addr, bool hasAddr, uint64_t regVal, bool isEnregistered,
                                              const ReadMemFn& readMem) {
@@ -1457,6 +1661,40 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
 
     if (tag == SymTagUDT || tag == SymTagArrayType) {
         v.value = "{" + v.typeName + "} @ " + Hex64(addr);
+        if (tag == SymTagUDT && hasAddr && addr != 0) {
+            // Built-in MSVC STL pretty-printers (§5.2): std::string/wstring, std::vector<T>, std::atomic<T>
+            std::string prettyStr;
+            StdVectorView vecView{};
+            std::string udtName = GetUdtNameUtf8(typeSym);
+            if (TryFormatStdString(typeSym, addr, readMem, prettyStr)) {
+                v.value = std::move(prettyStr);
+            } else if (TryReadStdVector(typeSym, addr, readMem, vecView)) {
+                v.value = "{ size=" + std::to_string(vecView.size) +
+                          ", capacity=" + std::to_string(vecView.capacity) + " }";
+            } else if (udtName.rfind("std::atomic<", 0) == 0) {
+                uint64_t valAddr = 0;
+                ComPtr<IDiaSymbol> valType;
+                bool foundAtomic = FindUdtMember(typeSym, L"_Storage", addr, valAddr, valType);
+                if (foundAtomic && valType) {
+                    DWORD stTag = 0;
+                    valType->get_symTag(&stTag);
+                    if (stTag == SymTagUDT) {
+                        uint64_t innerAddr = 0;
+                        ComPtr<IDiaSymbol> innerType;
+                        if (FindUdtMember(valType.Get(), L"_Value", valAddr, innerAddr, innerType)) {
+                            valAddr = innerAddr;
+                            valType = std::move(innerType);
+                        }
+                    }
+                } else {
+                    foundAtomic = FindUdtMember(typeSym, L"_My_val", addr, valAddr, valType);
+                }
+                if (foundAtomic && valType) {
+                    VariableView inner = FormatTypedValue(mod, name, valType.Get(), valAddr, true, 0, false, readMem);
+                    v.value = inner.value + " (atomic)";
+                }
+            }
+        }
         DWORD symId = 0;
         if (hasAddr && addr != 0 && SUCCEEDED(typeSym->get_symIndexId(&symId))) {
             v.variablesReference = RegisterExpandable(mod.info.pid, mod.info.baseAddress, symId, addr, false);
@@ -1612,6 +1850,29 @@ std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, c
     }
 
     if (tag == SymTagUDT) {
+        // Built-in std::vector<T> Natvis-style expansion: [size], [capacity], [0]..[N-1]
+        StdVectorView vecView{};
+        if (exp.address != 0 && TryReadStdVector(typeSym.Get(), exp.address, readMem, vecView)) {
+            VariableView szVar{};
+            szVar.name = "[size]";
+            szVar.typeName = "size_t";
+            szVar.value = std::to_string(vecView.size);
+            out.push_back(std::move(szVar));
+
+            VariableView capVar{};
+            capVar.name = "[capacity]";
+            capVar.typeName = "size_t";
+            capVar.value = std::to_string(vecView.capacity);
+            out.push_back(std::move(capVar));
+
+            uint64_t limit = std::min<uint64_t>(vecView.size, 64);
+            for (uint64_t i = 0; i < limit; ++i) {
+                out.push_back(FormatTypedValue(mod, "[" + std::to_string(i) + "]", vecView.elemType.Get(),
+                                               vecView.firstPtr + i * vecView.elemSize, true, 0, false, readMem));
+            }
+            return out;
+        }
+
         // Base classes
         ComPtr<IDiaEnumSymbols> bases;
         if (SUCCEEDED(typeSym->findChildren(SymTagBaseClass, nullptr, nsNone, bases.Put())) && bases) {

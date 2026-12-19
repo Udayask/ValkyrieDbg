@@ -68,6 +68,7 @@ enum class MsgType : uint16_t {
     ListModules = 14,
     StepRange = 15,
     Detach = 16,
+    ListProcesses = 17,
 
     // Async Events (Agent -> Adapter, seq = 0)
     EvtModuleLoad = 100,
@@ -98,6 +99,7 @@ inline const char* MsgTypeName(MsgType t) {
     case MsgType::ListModules: return "ListModules";
     case MsgType::StepRange: return "StepRange";
     case MsgType::Detach: return "Detach";
+    case MsgType::ListProcesses: return "ListProcesses";
     case MsgType::EvtModuleLoad: return "EvtModuleLoad";
     case MsgType::EvtModuleUnload: return "EvtModuleUnload";
     case MsgType::EvtStopped: return "EvtStopped";
@@ -159,6 +161,12 @@ struct ThreadInfo {
     uint32_t pid = 0;
     uint32_t threadId = 0;
     uint64_t startAddress = 0;
+};
+
+struct ProcessInfo {
+    uint32_t pid = 0;
+    uint32_t parentPid = 0;
+    std::string exeName;
 };
 
 struct StoppedInfo {

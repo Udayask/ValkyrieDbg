@@ -2167,6 +2167,101 @@ def tc177_console_agent_help_and_bad_port():
     assert r.returncode == 2 and "invalid --port" in r.stderr, (r.returncode, r.stdout, r.stderr)
 
 
+def tc178_stl_pretty_printers(wine=False):
+    """§5.2: Built-in MSVC STL pretty-printers for std::string (SSO + heap), std::wstring, std::vector, std::atomic."""
+    prog = (wine_target.WINE_DBG_WIN + r"\test_host.exe") if wine else TEST_HOST_EXE
+    dap, wp = _start(_port(), prog, ["--edge", "25"], wine=wine)
+    try:
+        ln = find_line(FAKE_D3D12_CPP, "EDGE_STL_PRETTY_BP")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": ln}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped", timeout=15.0)
+        tid = ev["body"]["threadId"]
+        fid = _frames(dap, tid)[0]["id"]
+        locs = _locals(dap, fid)
+
+        assert '"hello_sso" (len=9)' in locs["shortStr"]["value"], locs["shortStr"]
+        assert '"valkyrie_heap_allocated_string_over_16_bytes" (len=44)' in locs["longStr"]["value"], locs["longStr"]
+        assert 'L"wide_vk_str" (len=11)' in locs["wideStr"]["value"], locs["wideStr"]
+        assert "size=4" in locs["intVec"]["value"] and "capacity=4" in locs["intVec"]["value"], locs["intVec"]
+        assert "size=2" in locs["vpVec"]["value"], locs["vpVec"]
+        assert "777 (atomic)" in locs["atomInt"]["value"], locs["atomInt"]
+        assert "true (atomic)" in locs["atomFlag"]["value"], locs["atomFlag"]
+
+        # Expand std::vector<int32_t> -> [size], [capacity], [0]..[3]
+        int_children = {
+            v["name"]: v for v in dap.request("variables", {"variablesReference": locs["intVec"]["variablesReference"]})["body"]["variables"]
+        }
+        assert int_children["[size]"]["value"] == "4", int_children
+        assert int_children["[0]"]["value"] == "10" and int_children["[3]"]["value"] == "40", int_children
+
+        # Evaluate indexing on std::vector<int32_t>
+        assert _eval(dap, fid, "intVec[2]")["result"] == "30"
+
+        # Expand std::vector<FakeViewport> -> [0].width == 1920
+        vp_children = {
+            v["name"]: v for v in dap.request("variables", {"variablesReference": locs["vpVec"]["variablesReference"]})["body"]["variables"]
+        }
+        vp0_fields = {
+            v["name"]: v for v in dap.request("variables", {"variablesReference": vp_children["[0]"]["variablesReference"]})["body"]["variables"]
+        }
+        assert vp0_fields["width"]["value"] == "1920", vp0_fields
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc180_list_processes_rpc_and_cli(wine=False):
+    """§5.2: ListProcesses wire RPC via `dbg_adapter.exe --list-processes` returns running processes (local & Wine)."""
+    port = _port()
+    proc = None
+    try:
+        if wine:
+            proc = wine_target.start_agent(port)
+            # Wait for Wine agent to listen
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+                    s.close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+        else:
+            proc = subprocess.Popen(
+                [AGENT_EXE, "--console", "--quiet", "--port", str(port)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            deadline = time.time() + 8.0
+            while time.time() < deadline:
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+                    s.close()
+                    break
+                except OSError:
+                    time.sleep(0.05)
+
+        r = subprocess.run(
+            [ADAPTER_EXE, "--list-processes", "--host", "127.0.0.1", "--port", str(port)],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        items = json.loads(r.stdout)
+        assert isinstance(items, list) and len(items) > 0, items
+        names = [it["name"].lower() for it in items]
+        assert any("dbg_agent" in n for n in names), names[:20]
+        assert all(isinstance(it["pid"], int) and it["pid"] > 0 for it in items), items[:5]
+    finally:
+        if proc is not None:
+            try:
+                if hasattr(proc, "stop"):
+                    proc.stop()
+                else:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+            except Exception:
+                pass
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -2284,4 +2379,10 @@ EXTENDED_TESTS = [
      lambda: tc174_b35_close_invalid_handle_under_debugger(wine=True)),
     ("176. [GUI] dbg_agent window serves a session and closes cleanly", tc176_gui_agent_window_serves_a_session),
     ("177. dbg_agent --console: --help and invalid --port", tc177_console_agent_help_and_bad_port),
+    ("178. [§5.2] MSVC STL pretty-printers (string, wstring, vector, atomic)", tc178_stl_pretty_printers),
+    ("179. [Wine 9.0] [§5.2] MSVC STL pretty-printers (string, wstring, vector, atomic)",
+     lambda: tc178_stl_pretty_printers(wine=True)),
+    ("180. [§5.2] ListProcesses RPC via dbg_adapter --list-processes", tc180_list_processes_rpc_and_cli),
+    ("181. [Wine 9.0] [§5.2] ListProcesses RPC via dbg_adapter --list-processes",
+     lambda: tc180_list_processes_rpc_and_cli(wine=True)),
 ]

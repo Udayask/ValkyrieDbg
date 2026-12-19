@@ -129,6 +129,12 @@ inline std::string FormatDebuggerOnlyExceptionLine(const Json& info) {
     return line + "\n";
 }
 
+inline bool IsArm64EcIcallCheckThunk(const std::string& funcName) {
+    if (funcName.empty()) return false;
+    return funcName.find("__os_arm64x_check_icall") != std::string::npos ||
+           funcName.find("__os_arm64x_dispatch_call_no_redirect") != std::string::npos;
+}
+
 } // namespace dap_detail
 
 template <AdapterTraits Traits>
@@ -1914,6 +1920,36 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
                 bool lineChanged = loc.valid && !dap_detail::IsHiddenLine(loc.line) &&
                                    (loc.line != startLine || loc.sourceFile != startFile);
                 if (hasStartLine && !lineChanged && withinLineBudget()) {
+                    // ARM64EC StepIn shortcut (§5.2): when stepping into an indirect call / exit thunk
+                    // (__os_arm64x_check_icall*), x11 holds the resolved callee target. Plant a one-shot
+                    // internal BP directly at x11 instead of single-stepping ~20 thunk instructions.
+                    if constexpr (requires(uint64_t& out) { Arch::Arm64EcGpr(regs, 11u, out); }) {
+                        uint64_t icallTarget = 0;
+                        if (dap_detail::IsArm64EcIcallCheckThunk(loc.functionName) &&
+                            Arch::Arm64EcGpr(regs, 11u, icallTarget) &&
+                            icallTarget >= 0x10000ULL && icallTarget < 0x0000800000000000ULL &&
+                            icallTarget != Arch::GetIp(regs)) {
+                            uint32_t bpId = 0;
+                            if (m_client->SetBreakpoint(stepPid, icallTarget, /*isInternal=*/true, bpId)) {
+                                {
+                                    std::lock_guard<std::mutex> lk(m_stateMtx);
+                                    m_tempStepBpAddr = icallTarget;
+                                }
+                                if (m_diag.IsEnabled()) {
+                                    Json d = Json::MakeObject();
+                                    d["pid"] = stepPid;
+                                    d["tid"] = stepTid;
+                                    d["thunk"] = loc.functionName;
+                                    d["from"] = dap_detail::Hex64(Arch::GetIp(regs));
+                                    d["targetX11"] = dap_detail::Hex64(icallTarget);
+                                    m_diag.Info("step", "arm64ec_icall_shortcut", d);
+                                }
+                                ClearStoppedCaches();
+                                m_client->Continue(stepTid);
+                                return;
+                            }
+                        }
+                    }
                     ClearStoppedCaches();
                     StartLineStep(stepPid, stepTid, Arch::GetIp(regs), /*stepOver=*/false);
                     return;

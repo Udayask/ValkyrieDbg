@@ -227,22 +227,28 @@
       <!-- Main Configuration Body -->
       <StackPanel Grid.Row="2" Margin="20,14,20,14">
 
-        <!-- Quick Mode Presets -->
-        <DockPanel Margin="0,0,0,14">
-          <TextBlock Text="QUICK PRESETS:" Foreground="#7A8CA6" FontSize="10.5" FontWeight="Bold"
-                     VerticalAlignment="Center" Margin="0,0,10,0"/>
-          <StackPanel Orientation="Horizontal">
-            <Button Content="⚡ Local Windows" Style="{StaticResource PresetChip}" Margin="0,0,8,0"
+        <!-- Quick Mode Presets + Launch/Attach Mode Switch -->
+        <DockPanel Margin="0,0,0,12">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+            <Button x:Name="ModeLaunchBtn" Content="🚀 Launch" Style="{StaticResource PresetChip}" Margin="0,0,6,0"
+                    Click="ModeLaunch_Click" ToolTip="Launch a new executable or launcher EXE"/>
+            <Button x:Name="ModeAttachBtn" Content="🔗 Attach PID" Style="{StaticResource PresetChip}"
+                    Click="ModeAttach_Click" ToolTip="Attach to a running local, WSL2 Wine, or Winlator process via ListProcesses"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <TextBlock Text="PRESETS:" Foreground="#7A8CA6" FontSize="10.5" FontWeight="Bold"
+                       VerticalAlignment="Center" Margin="0,0,8,0"/>
+            <Button Content="⚡ Local" Style="{StaticResource PresetChip}" Margin="0,0,6,0"
                     Click="PresetLocalWindows_Click"/>
-            <Button Content="🐧 WSL2 Wine (127.0.0.1)" Style="{StaticResource PresetChip}" Margin="0,0,8,0"
+            <Button Content="🐧 WSL2 Wine" Style="{StaticResource PresetChip}" Margin="0,0,6,0"
                     Click="PresetWslWine_Click"/>
-            <Button Content="🤖 Android ARM64EC (adb forward)" Style="{StaticResource PresetChip}"
+            <Button Content="🤖 Android EC" Style="{StaticResource PresetChip}"
                     Click="PresetAndroid_Click"/>
           </StackPanel>
         </DockPanel>
 
-        <!-- Target Executable Card -->
-        <Border Background="{StaticResource BgPanel}" BorderBrush="#1E2B3E" BorderThickness="1"
+        <!-- Target Executable Card (Launch Mode) -->
+        <Border x:Name="LaunchCard" Background="{StaticResource BgPanel}" BorderBrush="#1E2B3E" BorderThickness="1"
                 CornerRadius="8" Padding="14" Margin="0,0,0,12">
           <StackPanel>
             <!-- Executable -->
@@ -279,6 +285,39 @@
             <TextBlock Text="COMMAND-LINE ARGUMENTS" Style="{StaticResource FieldLabel}"/>
             <TextBox x:Name="ArgsBox" Style="{StaticResource DarkTextBox}"
                      ToolTip="Arguments passed to the executable (supports quoted strings)"/>
+          </StackPanel>
+        </Border>
+
+        <!-- Running Process Picker Card (Attach-to-PID Mode) -->
+        <Border x:Name="AttachCard" Visibility="Collapsed" Background="{StaticResource BgPanel}" BorderBrush="#1E2B3E"
+                BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
+          <StackPanel>
+            <Grid Margin="0,0,0,8">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="120"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                <TextBlock Text="FILTER RUNNING PROCESSES (name or PID)" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="ProcessFilterBox" Style="{StaticResource DarkTextBox}"
+                         TextChanged="ProcessFilterBox_TextChanged"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Margin="0,0,10,0">
+                <TextBlock Text="TARGET PID" Style="{StaticResource FieldLabel}"/>
+                <TextBox x:Name="AttachPidBox" Style="{StaticResource DarkTextBox}"
+                         ToolTip="Win32 Process ID to attach to"/>
+              </StackPanel>
+              <Button Grid.Column="2" Content="🔄 Refresh" Style="{StaticResource GhostButton}"
+                      VerticalAlignment="Bottom" Click="RefreshProcesses_Click"/>
+            </Grid>
+
+            <ListBox x:Name="ProcessListBox" Height="132"
+                     Background="{StaticResource BgInput}" Foreground="{StaticResource TextPrimary}"
+                     BorderBrush="{StaticResource BorderSubtle}" BorderThickness="1"
+                     FontFamily="Consolas" FontSize="12"
+                     SelectionChanged="ProcessListBox_SelectionChanged"
+                     MouseDoubleClick="ProcessListBox_MouseDoubleClick"/>
           </StackPanel>
         </Border>
 
@@ -320,7 +359,8 @@
             <Grid Margin="0,0,0,10">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="120"/>
+                <ColumnDefinition Width="105"/>
+                <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="Auto"/>
               </Grid.ColumnDefinitions>
 
@@ -334,7 +374,11 @@
                 <TextBox x:Name="PortBox" Style="{StaticResource DarkTextBox}"/>
               </StackPanel>
 
-              <Button Grid.Column="2" Content="Ping Agent" Style="{StaticResource GhostButton}"
+              <Button Grid.Column="2" Content="🔌 adb forward" Style="{StaticResource GhostButton}"
+                      VerticalAlignment="Bottom" Margin="0,0,8,0" Click="AdbForward_Click"
+                      ToolTip="Run `adb forward tcp:&lt;port&gt; tcp:&lt;port&gt;` for Android Winlator debugging"/>
+
+              <Button Grid.Column="3" Content="Ping Agent" Style="{StaticResource GhostButton}"
                       VerticalAlignment="Bottom" Click="PingAgent_Click"/>
             </Grid>
 
@@ -368,7 +412,7 @@
                     Click="ExportDiagnostics_Click"/>
             <Button Content="Cancel" Style="{StaticResource GhostButton}" Margin="0,0,10,0"
                     Click="CancelButton_Click"/>
-            <Button Content="🚀  LAUNCH VALKYRIEDBG" Style="{StaticResource PrimaryLaunchButton}"
+            <Button x:Name="LaunchActionBtn" Content="🚀  LAUNCH VALKYRIEDBG" Style="{StaticResource PrimaryLaunchButton}"
                     Click="LaunchButton_Click"/>
           </StackPanel>
           <TextBlock x:Name="FooterHint" VerticalAlignment="Center" TextWrapping="Wrap"

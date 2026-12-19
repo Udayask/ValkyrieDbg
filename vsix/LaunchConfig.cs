@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Sockets;
@@ -11,8 +12,21 @@ using System.Threading.Tasks;
 namespace ValkyrieDbg
 {
     [DataContract]
+    public sealed class RemoteProcessItem
+    {
+        [DataMember(Name = "pid")] public int Pid { get; set; }
+        [DataMember(Name = "ppid")] public int ParentPid { get; set; }
+        [DataMember(Name = "name")] public string Name { get; set; } = string.Empty;
+
+        public string DisplayLabel => $"{Pid,6}   {Name}";
+        public override string ToString() => DisplayLabel;
+    }
+
+    [DataContract]
     public sealed class LaunchConfig
     {
+        [DataMember] public bool AttachMode { get; set; } = false;
+        [DataMember] public int AttachProcessId { get; set; } = 0;
         [DataMember] public string ExecutablePath { get; set; } = DevBuildPath("Debug", "test_launcher.exe");
         [DataMember] public string WorkingDirectory { get; set; } = DevBuildPath("Debug");
         [DataMember] public string Arguments { get; set; } = "--loops 10 --workers 2";
@@ -209,6 +223,123 @@ namespace ValkyrieDbg
             }
         }
 
+        public static Task<(bool ok, string message)> RunAdbForwardAsync(int port)
+        {
+            return Task.Run(() =>
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo("adb", $"forward tcp:{port} tcp:{port}")
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true
+                    };
+                    using (var proc = Process.Start(psi))
+                    {
+                        if (proc == null) return (false, "Could not start adb");
+                        string stdout = proc.StandardOutput.ReadToEnd();
+                        string stderr = proc.StandardError.ReadToEnd();
+                        if (!proc.WaitForExit(5000))
+                        {
+                            try { proc.Kill(); } catch { }
+                            return (false, "adb forward timed out");
+                        }
+                        if (proc.ExitCode == 0)
+                        {
+                            return (true, $"adb forward tcp:{port} -> device tcp:{port} active");
+                        }
+                        string err = string.IsNullOrWhiteSpace(stderr) ? stdout : stderr;
+                        return (false, string.IsNullOrWhiteSpace(err) ? $"adb exited with code {proc.ExitCode}" : err.Trim());
+                    }
+                }
+                catch (Exception ex)
+                {
+                    return (false, $"adb failed ({ex.Message}). Ensure Android platform-tools (adb.exe) is on PATH.");
+                }
+            });
+        }
+
+        public static Task<(bool ok, List<RemoteProcessItem> processes, string error)> ListProcessesAsync(
+            string adapterExePath, string host, int port, bool localDirect)
+        {
+            return Task.Run(() =>
+            {
+                if (localDirect)
+                {
+                    try
+                    {
+                        var list = new List<RemoteProcessItem>();
+                        foreach (var p in Process.GetProcesses())
+                        {
+                            try
+                            {
+                                if (p.Id <= 0) continue;
+                                list.Add(new RemoteProcessItem { Pid = p.Id, Name = p.ProcessName + ".exe" });
+                            }
+                            catch { }
+                            finally { p.Dispose(); }
+                        }
+                        list.Sort((a, b) =>
+                        {
+                            int cmp = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+                            return cmp != 0 ? cmp : a.Pid.CompareTo(b.Pid);
+                        });
+                        return (true, list, string.Empty);
+                    }
+                    catch (Exception ex)
+                    {
+                        return (false, new List<RemoteProcessItem>(), ex.Message);
+                    }
+                }
+
+                try
+                {
+                    if (string.IsNullOrEmpty(adapterExePath) || !File.Exists(adapterExePath))
+                    {
+                        return (false, new List<RemoteProcessItem>(), "dbg_adapter.exe not found");
+                    }
+                    var psi = new ProcessStartInfo(
+                        adapterExePath,
+                        $"--list-processes --host \"{host}\" --port {port}")
+                    {
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        CreateNoWindow = true,
+                        StandardOutputEncoding = Encoding.UTF8
+                    };
+                    using (var proc = Process.Start(psi))
+                    {
+                        if (proc == null) return (false, new List<RemoteProcessItem>(), "Could not start dbg_adapter.exe");
+                        string stdout = proc.StandardOutput.ReadToEnd();
+                        string stderr = proc.StandardError.ReadToEnd();
+                        if (!proc.WaitForExit(5000))
+                        {
+                            try { proc.Kill(); } catch { }
+                            return (false, new List<RemoteProcessItem>(), "ListProcesses timed out");
+                        }
+                        if (proc.ExitCode != 0)
+                        {
+                            string err = string.IsNullOrWhiteSpace(stderr) ? $"exit {proc.ExitCode}" : stderr.Trim();
+                            return (false, new List<RemoteProcessItem>(), err);
+                        }
+                        using (var ms = new MemoryStream(Encoding.UTF8.GetBytes(stdout)))
+                        {
+                            var ser = new DataContractJsonSerializer(typeof(List<RemoteProcessItem>));
+                            var items = ser.ReadObject(ms) as List<RemoteProcessItem> ?? new List<RemoteProcessItem>();
+                            return (true, items, string.Empty);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    return (false, new List<RemoteProcessItem>(), ex.Message);
+                }
+            });
+        }
+
         private static string JsonEscape(string s)
         {
             if (string.IsNullOrEmpty(s))
@@ -273,6 +404,45 @@ namespace ValkyrieDbg
                 if (sep > 0) cwd = ExecutablePath.Substring(0, sep);
             }
 
+            string hostVal = JsonEscape(string.IsNullOrWhiteSpace(Host) ? "127.0.0.1" : Host.Trim());
+            int portVal = (Port > 0 && Port <= 65535) ? Port : 47110;
+            string configBlock;
+            if (AttachMode)
+            {
+                configBlock = $@"    {{
+      ""name"": ""ValkyrieDbg Attach"",
+      ""type"": ""wine-dll-dbg"",
+      ""request"": ""attach"",
+      ""processId"": {Math.Max(0, AttachProcessId)},
+      ""autoStartAgent"": {(AutoStartAgent ? "true" : "false")},
+      ""agentPath"": ""{JsonEscape(bundledAgentPath)}"",
+      ""followChildren"": {(FollowChildren ? "true" : "false")},
+      ""host"": ""{hostVal}"",
+      ""port"": {portVal},
+      ""targetDlls"": ""{JsonEscape(TargetDlls?.Trim() ?? string.Empty)}"",
+      ""symbolPaths"": {symsJson}
+    }}";
+            }
+            else
+            {
+                configBlock = $@"    {{
+      ""name"": ""ValkyrieDbg Launch"",
+      ""type"": ""wine-dll-dbg"",
+      ""request"": ""launch"",
+      ""autoStartAgent"": {(AutoStartAgent ? "true" : "false")},
+      ""agentPath"": ""{JsonEscape(bundledAgentPath)}"",
+      ""followChildren"": {(FollowChildren ? "true" : "false")},
+      ""host"": ""{hostVal}"",
+      ""port"": {portVal},
+      ""program"": ""{JsonEscape(ExecutablePath?.Trim() ?? string.Empty)}"",
+      ""args"": {argsJson},
+      ""cwd"": ""{JsonEscape(cwd)}"",
+      ""targetDlls"": ""{JsonEscape(TargetDlls?.Trim() ?? string.Empty)}"",
+      ""symbolPaths"": {symsJson},
+      ""stopOnEntry"": {(StopOnEntry ? "true" : "false")}
+    }}";
+            }
+
             string json = $@"{{
   ""version"": ""0.2.0"",
   ""adapter"": ""{JsonEscape(adapterExePath)}"",
@@ -284,22 +454,7 @@ namespace ValkyrieDbg
     }}
   }},
   ""configurations"": [
-    {{
-      ""name"": ""ValkyrieDbg Launch"",
-      ""type"": ""wine-dll-dbg"",
-      ""request"": ""launch"",
-      ""autoStartAgent"": {(AutoStartAgent ? "true" : "false")},
-      ""agentPath"": ""{JsonEscape(bundledAgentPath)}"",
-      ""followChildren"": {(FollowChildren ? "true" : "false")},
-      ""host"": ""{JsonEscape(string.IsNullOrWhiteSpace(Host) ? "127.0.0.1" : Host.Trim())}"",
-      ""port"": {(Port > 0 && Port <= 65535 ? Port : 47110)},
-      ""program"": ""{JsonEscape(ExecutablePath?.Trim() ?? string.Empty)}"",
-      ""args"": {argsJson},
-      ""cwd"": ""{JsonEscape(cwd)}"",
-      ""targetDlls"": ""{JsonEscape(TargetDlls?.Trim() ?? string.Empty)}"",
-      ""symbolPaths"": {symsJson},
-      ""stopOnEntry"": {(StopOnEntry ? "true" : "false")}
-    }}
+{configBlock}
   ]
 }}";
 

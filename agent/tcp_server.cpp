@@ -2,7 +2,10 @@
 #include "agent_host_info.hpp"
 #include "win32_process_backend.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <tlhelp32.h>
 #include <ws2tcpip.h>
 
 namespace wdbg {
@@ -388,6 +391,45 @@ void TcpServerT<Traits>::DispatchRequest(SOCKET clientSock, const FrameHeader& h
         w.WriteU32(static_cast<uint32_t>(mods.size()));
         for (const auto& m : mods) {
             w.WriteModuleInfo(m);
+        }
+        break;
+    }
+
+    case MsgType::ListProcesses: {
+        std::vector<ProcessInfo> procs;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID == 0) continue;
+                    ProcessInfo pi{};
+                    pi.pid = pe.th32ProcessID;
+                    pi.parentPid = pe.th32ParentProcessID;
+                    int need = WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, nullptr, 0, nullptr, nullptr);
+                    if (need > 1) {
+                        pi.exeName.resize(static_cast<size_t>(need - 1));
+                        WideCharToMultiByte(CP_UTF8, 0, pe.szExeFile, -1, pi.exeName.data(), need, nullptr, nullptr);
+                    }
+                    procs.push_back(std::move(pi));
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+        std::sort(procs.begin(), procs.end(), [](const ProcessInfo& a, const ProcessInfo& b) {
+            std::string la = a.exeName, lb = b.exeName;
+            for (char& c : la) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            for (char& c : lb) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (la != lb) return la < lb;
+            return a.pid < b.pid;
+        });
+        w.WriteU32(0u); // status OK (unknown RPCs return status 1)
+        w.WriteU32(static_cast<uint32_t>(procs.size()));
+        for (const auto& p : procs) {
+            w.WriteU32(p.pid);
+            w.WriteU32(p.parentPid);
+            w.WriteString(p.exeName);
         }
         break;
     }

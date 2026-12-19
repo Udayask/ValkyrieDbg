@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using Microsoft.VisualStudio.Shell;
@@ -13,6 +15,8 @@ namespace ValkyrieDbg
     {
         public LaunchConfig ResultConfig { get; private set; }
         private readonly LaunchConfig _initialConfig;
+        private bool _attachMode;
+        private List<RemoteProcessItem> _allProcesses = new List<RemoteProcessItem>();
 
         public LaunchDialog(LaunchConfig initial)
         {
@@ -20,7 +24,11 @@ namespace ValkyrieDbg
             _initialConfig = initial ?? new LaunchConfig();
             ApplyConfigToUi(_initialConfig);
             UpdateBinarySourceHint();
-            Loaded += (_, __) => TriggerAgentPing();
+            Loaded += (_, __) =>
+            {
+                TriggerAgentPing();
+                if (_attachMode) TriggerProcessRefresh();
+            };
         }
 
         private void UpdateBinarySourceHint()
@@ -47,15 +55,32 @@ namespace ValkyrieDbg
             FollowChildrenCheck.IsChecked = cfg.FollowChildren;
             StopOnEntryCheck.IsChecked = cfg.StopOnEntry;
             EnableLogCheck.IsChecked = cfg.EnableDapLog;
+            AttachPidBox.Text = cfg.AttachProcessId > 0 ? cfg.AttachProcessId.ToString() : string.Empty;
+            SetAttachMode(cfg.AttachMode, refreshList: false);
+        }
+
+        private void SetAttachMode(bool attach, bool refreshList)
+        {
+            _attachMode = attach;
+            LaunchCard.Visibility = attach ? Visibility.Collapsed : Visibility.Visible;
+            AttachCard.Visibility = attach ? Visibility.Visible : Visibility.Collapsed;
+            LaunchActionBtn.Content = attach ? "🔗  ATTACH VALKYRIEDBG" : "🚀  LAUNCH VALKYRIEDBG";
+            ModeLaunchBtn.BorderBrush = new SolidColorBrush(attach ? Color.FromRgb(0x25, 0x35, 0x4C) : Color.FromRgb(0x00, 0xE5, 0xFF));
+            ModeAttachBtn.BorderBrush = new SolidColorBrush(attach ? Color.FromRgb(0x00, 0xE5, 0xFF) : Color.FromRgb(0x25, 0x35, 0x4C));
+            if (attach && refreshList)
+                TriggerProcessRefresh();
         }
 
         private LaunchConfig ReadConfigFromUi()
         {
             int.TryParse(PortBox.Text.Trim(), out int port);
             if (port <= 0 || port > 65535) port = 47110;
+            int.TryParse(AttachPidBox.Text.Trim(), out int attachPid);
 
             return new LaunchConfig
             {
+                AttachMode = _attachMode,
+                AttachProcessId = attachPid > 0 ? attachPid : 0,
                 ExecutablePath = ExePathBox.Text.Trim(),
                 WorkingDirectory = CwdBox.Text.Trim(),
                 Arguments = ArgsBox.Text.Trim(),
@@ -241,9 +266,126 @@ namespace ValkyrieDbg
             TriggerAgentPing();
         }
 
+        private void ModeLaunch_Click(object sender, RoutedEventArgs e)
+        {
+            SetAttachMode(false, refreshList: false);
+        }
+
+        private void ModeAttach_Click(object sender, RoutedEventArgs e)
+        {
+            SetAttachMode(true, refreshList: true);
+        }
+
+        private void RefreshProcesses_Click(object sender, RoutedEventArgs e)
+        {
+            TriggerProcessRefresh();
+        }
+
+        private void TriggerProcessRefresh()
+        {
+            bool localDirect = AutoStartCheck.IsChecked == true;
+            string host = string.IsNullOrWhiteSpace(HostBox.Text) ? "127.0.0.1" : HostBox.Text.Trim();
+            int.TryParse(PortBox.Text.Trim(), out int port);
+            if (port <= 0 || port > 65535) port = 47110;
+
+            string extDir = Path.GetDirectoryName(typeof(ValkyriePackage).Assembly.Location) ?? string.Empty;
+            LaunchConfig.ResolveNativePaths(extDir, _initialConfig.DevBinariesDir,
+                out string adapterPath, out _, out _, out _);
+
+            FooterHint.Text = localDirect ? "Refreshing local Windows processes..." : $"Querying processes from {host}:{port}...";
+
+            ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+            {
+                var (ok, procs, err) = await LaunchConfig.ListProcessesAsync(adapterPath, host, port, localDirect).ConfigureAwait(false);
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                if (ok)
+                {
+                    _allProcesses = procs;
+                    ApplyProcessFilter();
+                    FooterHint.Text = $"Loaded {procs.Count} {(localDirect ? "local" : "remote")} processes. Select a process or enter its PID.";
+                }
+                else
+                {
+                    _allProcesses = new List<RemoteProcessItem>();
+                    ProcessListBox.ItemsSource = null;
+                    FooterHint.Text = $"Process list failed: {err}";
+                }
+            }).FileAndForget("ValkyrieDbg/ListProcesses");
+        }
+
+        private void ApplyProcessFilter()
+        {
+            string q = (ProcessFilterBox.Text ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(q))
+            {
+                ProcessListBox.ItemsSource = _allProcesses;
+                return;
+            }
+            var filtered = new List<RemoteProcessItem>();
+            foreach (var p in _allProcesses)
+            {
+                if (p.Name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    p.Pid.ToString().IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    filtered.Add(p);
+                }
+            }
+            ProcessListBox.ItemsSource = filtered;
+        }
+
+        private void ProcessFilterBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            ApplyProcessFilter();
+        }
+
+        private void ProcessListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (ProcessListBox.SelectedItem is RemoteProcessItem item)
+            {
+                AttachPidBox.Text = item.Pid.ToString();
+            }
+        }
+
+        private void ProcessListBox_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            if (ProcessListBox.SelectedItem is RemoteProcessItem item)
+            {
+                AttachPidBox.Text = item.Pid.ToString();
+                LaunchButton_Click(sender, e);
+            }
+        }
+
+        private void AdbForward_Click(object sender, RoutedEventArgs e)
+        {
+            int.TryParse(PortBox.Text.Trim(), out int port);
+            if (port <= 0 || port > 65535) port = 47110;
+            AutoStartCheck.IsChecked = false;
+            HostBox.Text = "127.0.0.1";
+            FooterHint.Text = $"Running `adb forward tcp:{port} tcp:{port}`...";
+
+            ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
+            {
+                var (ok, msg) = await LaunchConfig.RunAdbForwardAsync(port).ConfigureAwait(false);
+                await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+                FooterHint.Text = ok ? $"✓ {msg}" : $"adb forward failed: {msg}";
+                TriggerAgentPing();
+                if (ok && _attachMode)
+                    TriggerProcessRefresh();
+            }).FileAndForget("ValkyrieDbg/AdbForward");
+        }
+
         private void LaunchButton_Click(object sender, RoutedEventArgs e)
         {
-            if (string.IsNullOrWhiteSpace(ExePathBox.Text))
+            if (_attachMode)
+            {
+                if (!int.TryParse(AttachPidBox.Text.Trim(), out int pid) || pid <= 0)
+                {
+                    MessageBox.Show(this, "Please select a running process or enter a valid numeric PID.", "ValkyrieDbg",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+            else if (string.IsNullOrWhiteSpace(ExePathBox.Text))
             {
                 MessageBox.Show(this, "Please specify an executable to launch.", "ValkyrieDbg",
                     MessageBoxButton.OK, MessageBoxImage.Warning);

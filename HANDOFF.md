@@ -12,8 +12,8 @@
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
 - **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.10) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 178 core cases, 1,802 matrix cases, 38 in-memory C++20 unit tests (~1.7 s)**
-  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (178), `wine` (33), `soak` (8), `matrix` (1,802), `full` (1,980), `wine-ec` (3 × wine on the phone).
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 182 core cases, 1,802 matrix cases, 39 in-memory C++20 unit tests (~1.7 s)**
+  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (182), `wine` (35), `soak` (8), `matrix` (1,802), `full` (1,984), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
@@ -181,13 +181,13 @@ Verified on a Winlator (Proton 9.0 ARM64EC + FEX) phone, wine tier in three conf
 - **VSIX** ships the native agent as `Native\ARM64EC\dbg_agent.exe` (case 65 checks parity when `build-arm64ec` exists).
 - **Agent identification:** both agent builds send the same Hello reply (`X64Arch::kTargetArch`). After the Hello response the agent therefore sends an `agent_info` `EvtDiagLog` (`agent/agent_host_info.hpp`) with its build (`_M_ARM64EC`), Wine version and host via `wine_get_version` / `wine_get_host_version`, and the native machine via `IsWow64Process2`, which reports ARM64 even inside the FEX-emulated x64 agent. The adapter turns it into a Debug Output console line (`dap_detail::FormatAgentInfoLine`). There's no protocol bump: old agents just don't send it, and old adapters only log it.
 
-### 5.2 Remaining
+### 5.2 Remaining / Completed Enhancements
 
-1. Classic ARM64 code that uses x13/x14/x23/x24/x28 (pure ARM64 system DLLs) can't be stepped through precisely: those registers aren't in the ARM64EC context. Stepping falls back to lr.
-2. Exit thunks / `__os_arm64x_check_icall` in step-into: today the adapter single-steps through them as non-source code (≈ 20 instructions). A "step into the resolved x11 target" shortcut would be faster.
-3. **Optional UX enhancements (`adapter/` & `vsix/`):**
-   - Built-in pretty-printers for MSVC `std::string`, `std::vector`, `std::atomic` in `FormatTypedValue`.
-   - Attach-to-PID tab (using `ListProcesses` RPC) and one-click `adb forward` helper inside `ValkyrieDbg` VSIX.
+1. Classic ARM64 code that uses x13/x14/x23/x24/x28 (pure ARM64 system DLLs) can't be stepped through precisely: those registers aren't in `ARM64EC_NT_CONTEXT` (OS/ABI limitation). Stepping falls back to `lr`.
+2. ~~Exit thunks / `__os_arm64x_check_icall` in step-into~~ Done (`adapter/dap_server.inl`): `StepIn` detects `__os_arm64x_check_icall*` / `__os_arm64x_dispatch_call_no_redirect`, reads the resolved target from `X11` (`Arm64EcGpr(regs, 11)`), and plants a one-shot internal BP directly on the callee instead of single-stepping ~20 thunk instructions (unit test 39).
+3. ~~Optional UX enhancements (`adapter/`, `agent/`, `vsix/`)~~ Done:
+   - Built-in MSVC STL pretty-printers in `adapter/dia_symbols.cpp` for `std::string`/`std::wstring` (SSO + heap), `std::vector<T>` (size/capacity + `[0]..[N-1]` Natvis expansion + `vec[i]` eval), and `std::atomic<T>` — all driven by PDB member lookup so Debug/Release/x64/ARM64EC all work (cases 178/179).
+   - `ListProcesses` wire RPC (`MsgType::ListProcesses = 17` via `CreateToolhelp32Snapshot`), `dbg_adapter.exe --list-processes` CLI (cases 180/181), **Attach PID** tab with live filter/picker in the VSIX Launch Dialog, and one-click **`adb forward`** button.
 
 ---
 
@@ -208,4 +208,4 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 6. ~~**Test infra vs `adb forward`.**~~ Done (`v1.0.10`): `alloc_port()` probes `127.0.0.1:<port>` with `SO_EXCLUSIVEADDRUSE` to skip occupied ports, and `tools/wine_target.py` tracks created forwards with `try/except` + `atexit` cleanup.
 7. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
 8. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Still to verify on the phone: double-click start in Winlator, the process panel during a SimpleTri12 session, and `--tier wine-ec` with the window agent as bootstrap.
-9. The §5.2 items (x13/x14/x23/x24/x28 in pure ARM64 code, exit-thunk step-into shortcut, STL pretty-printers, attach-to-PID, `adb forward` helper).
+9. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.

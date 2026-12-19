@@ -46,6 +46,7 @@ public:
     bool GetRegs(uint32_t threadId, X64Regs& outRegs);
     bool ListThreads(std::vector<ThreadInfo>& outThreads);
     bool ListModules(std::vector<ModuleInfo>& outModules);
+    bool ListProcesses(std::vector<ProcessInfo>& outProcs);
 
 private:
     struct PendingCall {

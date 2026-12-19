@@ -63,7 +63,8 @@ namespace ValkyrieDbg
         {
             ThreadHelper.ThrowIfNotOnUIThread();
             var config = LaunchConfig.Load();
-            if (string.IsNullOrWhiteSpace(config.ExecutablePath))
+            bool validConfig = config.AttachMode ? (config.AttachProcessId > 0) : !string.IsNullOrWhiteSpace(config.ExecutablePath);
+            if (!validConfig)
             {
                 ExecuteLaunchDialog(sender, e);
                 return;

@@ -2868,6 +2868,103 @@ void TestAdapter_StackTraceHidesMsvcHiddenLinesB46() {
     CHECK(frames[2].Find("source") != nullptr);
 }
 
+// -----------------------------------------------------------------------------
+// Test 39 (§5.2): ARM64EC StepIn inside __os_arm64x_check_icall jumps straight
+// to the resolved X11 target via a one-shot internal BP instead of stepping ~20
+// thunk instructions.
+// -----------------------------------------------------------------------------
+void TestAdapter_Arm64EcIcallStepInShortcut() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const uint32_t pid = 100, tid = 1000;
+    const uint64_t callerPc = 0x7ff800001010ull;
+    const uint64_t icallThunkPc = 0x7ff800009000ull;
+    const uint64_t resolvedTarget = 0x7ff800004000ull;
+
+    wdbg::X64Regs startRegs{};
+    startRegs.rip = callerPc;
+    startRegs.rsp = 0x9000;
+    client.SetRegs(tid, startRegs);
+
+    wdbg::SourceLocation callerLoc{};
+    callerLoc.valid = true; callerLoc.sourceFile = R"(C:\src\caller.cpp)";
+    callerLoc.functionName = "Caller"; callerLoc.line = 10;
+    callerLoc.address = callerPc; callerLoc.funcStartVA = callerPc; callerLoc.funcLength = 0x40;
+    sym.SetAddressLocation(pid, callerPc, callerLoc);
+    sym.SetLineRange(pid, callerPc, {callerPc, callerPc + 8, callerLoc.sourceFile, 10});
+
+    // Thunk location: no source line, function name = __os_arm64x_check_icall, X11 = resolvedTarget
+    wdbg::X64Regs thunkRegs{};
+    thunkRegs.rip = icallThunkPc;
+    thunkRegs.rsp = 0x9000;
+    CHECK(wdbg::X64Arch::Arm64EcSetGpr(thunkRegs, 11u, resolvedTarget));
+
+    wdbg::SourceLocation thunkLoc{};
+    thunkLoc.valid = false;
+    thunkLoc.functionName = "__os_arm64x_check_icall";
+    thunkLoc.address = icallThunkPc;
+    sym.SetAddressLocation(pid, icallThunkPc, thunkLoc);
+
+    // Callee target has source line 55
+    wdbg::X64Regs targetRegs{};
+    targetRegs.rip = resolvedTarget;
+    targetRegs.rsp = 0x9000;
+    wdbg::SourceLocation targetLoc{};
+    targetLoc.valid = true; targetLoc.sourceFile = R"(C:\src\callee.cpp)";
+    targetLoc.functionName = "Callee::Impl"; targetLoc.line = 55;
+    targetLoc.address = resolvedTarget; targetLoc.funcStartVA = resolvedTarget; targetLoc.funcLength = 0x40;
+    sym.SetAddressLocation(pid, resolvedTarget, targetLoc);
+
+    wdbg::StoppedInfo s0{};
+    s0.reason = wdbg::StopReason::Breakpoint; s0.pid = pid; s0.threadId = tid; s0.address = callerPc;
+    s0.hasRegs = 1; s0.regs = startRegs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    wdbg::Json stepInArgs = wdbg::Json::MakeObject();
+    stepInArgs["threadId"] = tid;
+    CHECK(f.Request("stepIn", stepInArgs)["success"].AsBool());
+
+    // Agent stops inside __os_arm64x_check_icall with X11 = resolvedTarget
+    client.SetRegs(tid, thunkRegs);
+    wdbg::StoppedInfo s1{};
+    s1.reason = wdbg::StopReason::SingleStep; s1.pid = pid; s1.threadId = tid; s1.address = icallThunkPc;
+    s1.hasRegs = 1; s1.regs = thunkRegs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s1));
+
+    // Adapter MUST plant an internal BP at resolvedTarget (X11) and Continue
+    {
+        std::unique_lock<std::mutex> lk(client.m_mtx);
+        CHECK(client.m_cv.wait_for(lk, std::chrono::seconds(2), [&] {
+            return !client.setBpCalls.empty() && !client.continueCalls.empty();
+        }));
+    }
+    CHECK(client.setBpCalls.back().addr == resolvedTarget);
+    CHECK(client.setBpCalls.back().isInternal == true);
+
+    // Simulate hitting the internal BP at resolvedTarget -> adapter removes it and emits DAP `stopped`
+    client.SetRegs(tid, targetRegs);
+    wdbg::StoppedInfo s2{};
+    s2.reason = wdbg::StopReason::InternalBreakpoint; s2.pid = pid; s2.threadId = tid; s2.address = resolvedTarget;
+    s2.hasRegs = 1; s2.regs = targetRegs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s2));
+
+    wdbg::Json e1;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e1, 1));
+    CHECK(e1["body"]["reason"].AsString() == "step");
+    {
+        std::lock_guard<std::mutex> lk(client.m_mtx);
+        CHECK(!client.removeBpCalls.empty());
+        CHECK(client.removeBpCalls.back().addr == resolvedTarget);
+        CHECK(client.removeBpCalls.back().isInternal == true);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2915,6 +3012,7 @@ int main() {
         {"ARM64: LDXR..STXR with many exit branches keeps post-STXR fallthrough (B44)", TestArm64_LdxrStxrManyExitBranchesKeepsFallthroughB44},
         {"Adapter: ARM64EC StepOver callee fallback unwinds return addr instead of [SP] (B45)", TestAdapter_Arm64StepOverCalleeUsesUnwindNotSpB45},
         {"Adapter: stackTrace hides MSVC 0xF00F00/0xFEEFEE lines & snaps to prior line (B46)", TestAdapter_StackTraceHidesMsvcHiddenLinesB46},
+        {"Adapter: ARM64EC StepIn skips __os_arm64x_check_icall directly to X11 target (§5.2)", TestAdapter_Arm64EcIcallStepInShortcut},
     };
 
     int passed = 0;

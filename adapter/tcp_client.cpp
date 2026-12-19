@@ -410,4 +410,21 @@ bool TcpClient::ListModules(std::vector<ModuleInfo>& outModules) {
     return true;
 }
 
+bool TcpClient::ListProcesses(std::vector<ProcessInfo>& outProcs) {
+    outProcs.clear();
+    std::vector<uint8_t> resp;
+    if (!SendRpc(MsgType::ListProcesses, {}, resp)) return false;
+    ByteReader r(resp);
+    uint32_t status = 1;
+    uint32_t count = 0;
+    if (!r.ReadU32(status) || status != 0 || !r.ReadU32(count)) return false;
+    outProcs.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        ProcessInfo pi{};
+        if (!r.ReadU32(pi.pid) || !r.ReadU32(pi.parentPid) || !r.ReadString(pi.exeName)) return false;
+        outProcs.push_back(std::move(pi));
+    }
+    return true;
+}
+
 } // namespace wdbg
