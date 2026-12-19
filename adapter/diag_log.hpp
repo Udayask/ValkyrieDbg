@@ -109,10 +109,11 @@ public:
         line.push_back('\n');
         std::fwrite(line.data(), 1, line.size(), m_file);
 
-        // Always flush errors, warnings, session/bp/pdb/step boundaries so a crash never loses breadcrumbs
+        // Always flush errors, warnings, session/bp/pdb/step boundaries so a crash or hang never loses breadcrumbs
         if (lvl && (std::strcmp(lvl, "err") == 0 || std::strcmp(lvl, "warn") == 0 ||
                     std::strcmp(comp, "session") == 0 || std::strcmp(comp, "pdb") == 0 ||
                     std::strcmp(comp, "bp") == 0 || std::strcmp(comp, "agent") == 0 ||
+                    std::strcmp(comp, "step") == 0 ||
                     msg == "stopped" || msg == "exit")) {
             std::fflush(m_file);
         }

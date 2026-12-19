@@ -90,6 +90,7 @@ private:
         uint32_t tid = 0;
         ThreadHandle handle{};
         uint64_t startAddress = 0;
+        bool inNativeOutsideModule = false; // B43: reached dynamic/trampoline code via native ARM64 soft-step
     };
 
     // Largest BP opcode this arch can patch (x64 0xCC = 1, ARM64 BRK in hybrid ARM64EC images = 4).
@@ -146,8 +147,8 @@ private:
         // every successor of the stepped instruction. `softStepOwned[i]` is false when a BP already sat there.
         uint32_t softStepTid = 0;
         uint32_t softStepCount = 0;
-        std::array<uint64_t, 4> softStepAddrs{};
-        std::array<bool, 4> softStepOwned{};
+        std::array<uint64_t, arm64::Successors::kMax> softStepAddrs{};
+        std::array<bool, arm64::Successors::kMax> softStepOwned{};
         uint64_t softStepCallRet = 0;  // stepped instruction was BL/BLR: its return address (ARM64 pushes none)
         uint64_t lastStepCallRet = 0;  // softStepCallRet of the step that just completed (StepRange step-over)
         uint32_t debuggerOnlyExcCount = 0;  // B35: first-chance 0xC0000008/0xC0000235 seen (reported up to a cap)

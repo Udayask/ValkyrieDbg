@@ -278,10 +278,34 @@ void DapServerT<Traits>::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip,
         }
         m_diag.Info("step", "step_start", d);
     }
-    if (hasRange) {
-        m_client->StepRange(tid, lineStart, lineEnd, funcStart, funcEnd, stepOver, /*freezeOthers=*/true);
-    } else {
-        m_client->SingleStep(tid, true);
+    bool started = hasRange
+                       ? m_client->StepRange(tid, lineStart, lineEnd, funcStart, funcEnd, stepOver, /*freezeOthers=*/true)
+                       : m_client->SingleStep(tid, true);
+    if (!started) {
+        // B40: agent could not arm the step (e.g. non-writable/undecodable native successor) and left the
+        // target paused. Hand control back to Visual Studio cleanly instead of waiting forever for `stopped`.
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_stepMode = StepMode::None;
+            m_tempStepBpAddr = 0;
+        }
+        if (m_diag.IsEnabled()) {
+            Json d = Json::MakeObject();
+            d["pid"] = pid;
+            d["tid"] = tid;
+            d["rip"] = dap_detail::Hex64(rip);
+            m_diag.Error("step", "step_rpc_failed", d);
+        }
+        Json outBody = Json::MakeObject();
+        outBody["category"] = "console";
+        outBody["output"] = "[wine-dbg] Step could not be armed at " + dap_detail::Hex64(rip) +
+                            "; target remains paused.\n";
+        SendEvent("output", outBody);
+        Json stopBody = Json::MakeObject();
+        stopBody["reason"] = "step";
+        stopBody["threadId"] = tid;
+        stopBody["allThreadsStopped"] = true;
+        SendEvent("stopped", stopBody);
     }
 }
 

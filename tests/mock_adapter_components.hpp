@@ -186,22 +186,26 @@ public:
     }
 
     bool SingleStep(uint32_t threadId, bool /*freezeOthers*/) {
+        bool ok = true;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             singleStepCalls.push_back(threadId);
+            ok = !failSingleStep;
         }
         m_cv.notify_all();
-        return true;
+        return ok;
     }
 
     bool StepRange(uint32_t threadId, uint64_t rangeStart, uint64_t rangeEnd,
                    uint64_t funcStart, uint64_t funcEnd, bool stepOver, bool freezeOthers) {
+        bool ok = true;
         {
             std::lock_guard<std::mutex> lk(m_mtx);
             stepRangeCalls.push_back(StepRangeCall{threadId, rangeStart, rangeEnd, funcStart, funcEnd, stepOver, freezeOthers});
+            ok = !failStepRange;
         }
         m_cv.notify_all();
-        return true;
+        return ok;
     }
 
     bool Pause() {
@@ -290,6 +294,8 @@ public:
     std::condition_variable m_cv;
     bool localAgentStarted = false;
     uint32_t helloProtoVer = kProtocolVersion;  // protocol version the fake agent reports in Hello (B30)
+    bool failStepRange = false;
+    bool failSingleStep = false;
     int pauseCalls = 0;
     int terminateCalls = 0;
     int detachCalls = 0;

@@ -17,7 +17,8 @@
 namespace wdbg::arm64 {
 
 struct Successors {
-    uint64_t addr[4]{};
+    static constexpr uint32_t kMax = 8;
+    uint64_t addr[kMax]{};
     uint32_t count = 0;
     bool isCall = false;     // BL / BLR / BLRA*: addr[0] is the callee, returnAddr is pc + 4
     uint64_t returnAddr = 0;
@@ -26,7 +27,7 @@ struct Successors {
         for (uint32_t i = 0; i < count; ++i) {
             if (addr[i] == a) return;
         }
-        if (count < 4) addr[count++] = a;
+        if (count < kMax) addr[count++] = a;
     }
 };
 
@@ -126,10 +127,13 @@ bool DecodeSuccessors(uint64_t pc, std::span<const uint32_t> code, ReadReg&& rea
 
     if (IsLoadExclusive(insn)) {
         // Run to just past the closing store-exclusive; any branch leaving the sequence is also a successor.
+        // Reserve room for the post-STXR fallthrough so conditional exit branches can never evict it.
         for (size_t i = 1; i < code.size() && i <= 16; ++i) {
             const uint64_t ipc = pc + i * 4;
             if (DirectBranchTarget(code[i], ipc, target, conditional, isCall) && !isCall) {
-                if (target < pc || target > ipc) out.Add(target);
+                if (target < pc || target > ipc) {
+                    if (!conditional || out.count + 1 < Successors::kMax) out.Add(target);
+                }
                 if (!conditional) return out.count != 0;  // unconditional exit before the store
                 continue;
             }

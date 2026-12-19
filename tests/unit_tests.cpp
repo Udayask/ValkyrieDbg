@@ -2318,6 +2318,388 @@ void TestAgentGui_ArgsHostLineAndStatusModel() {
     CHECK(!model.Snapshot().clientConnected && changes.load() > 8);
 }
 
+// B40: If ArmSingleStep fails (e.g. undecodable native branch with lr == 0), StepRange/SingleStep must NOT
+// resume the target with frozen siblings and 0 breakpoints — they must restore BP, thaw siblings, and return false.
+// On the adapter side, a failed StepRange RPC must clear step mode and emit `stopped` so VS never hangs.
+void TestAgentAndAdapter_Arm64SoftStepArmFailureDoesNotHangB40() {
+    {
+        AgentFixture f;
+        f.BootToEntry();
+        auto& b = f.session.GetBackend();
+        const auto H = AgentFixture::kProcH;
+        const uint64_t ecBase = 0x7FF900000000ULL;
+        wdbg::ModuleInfo ec{};
+        ec.pid = AgentFixture::kPid;
+        ec.baseAddress = ecBase;
+        ec.imageSize = 0x10000;
+        ec.dllName = "hybrid_ec.dll";
+        ec.codeRanges = {{0x1000, 0x2000, wdbg::CodeKind::Arm64EC}};
+        b.RegisterModule(H, ec);
+
+        const uint64_t A = ecBase + 0x1100;
+        // `br x13` (0xD61F01A0): x13 is not representable in ARM64EC_NT_CONTEXT; with lr = 0, 0 successors exist!
+        const uint32_t brX13 = 0xD61F01A0u;
+        b.WriteRawMemory(H, A, {uint8_t(brX13), uint8_t(brX13 >> 8), uint8_t(brX13 >> 16), uint8_t(brX13 >> 24)});
+
+        const uint32_t sibTid = 1001, sibH = 102;
+        b.SetRegs(sibH, wdbg::X64Regs{});
+
+        CHECK(f.session.Continue(AgentFixture::kTid));
+        {
+            AgentFixture::DebugEvent th{};
+            th.kind = wdbg::OsDebugEventKind::ThreadCreated;
+            th.pid = AgentFixture::kPid; th.tid = sibTid; th.threadHandle = sibH;
+            b.PushEvent(th);
+        }
+        {
+            AgentFixture::DebugEvent ld{};
+            ld.kind = wdbg::OsDebugEventKind::DllLoaded;
+            ld.pid = AgentFixture::kPid; ld.tid = AgentFixture::kTid; ld.imageBase = ecBase;
+            b.PushEvent(ld);
+        }
+        CapturedEvent modEv{};
+        CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+
+        uint32_t bpId = 0;
+        CHECK(f.session.SetBreakpoint(AgentFixture::kPid, A, false, bpId));
+
+        auto r = b.PeekRegs(AgentFixture::kThreadH);
+        r.rip = A;
+        r.x87Low[0] = 0; // lr == 0
+        b.SetRegs(AgentFixture::kThreadH, r);
+        {
+            AgentFixture::DebugEvent ev{};
+            ev.kind = wdbg::OsDebugEventKind::Exception;
+            ev.pid = AgentFixture::kPid; ev.tid = AgentFixture::kTid;
+            ev.exceptionCode = wdbg::kExcCodeBreakpoint; ev.exceptionAddress = A;
+            b.PushEvent(ev);
+        }
+        CapturedEvent st{};
+        CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, st));
+
+        const size_t contBefore = b.GetContinueHistory().size();
+        CHECK(!f.session.StepRange(AgentFixture::kTid, A, A + 16, A, A + 64, true, /*freezeOthers=*/true));
+        // Sibling MUST be thawed (not left suspended!), BP at A MUST remain patched, and target stays paused!
+        CHECK(b.GetSuspendCount(sibH) == 0);
+        CHECK(b.PeekRawByte(H, A) == 0x00 && b.PeekRawByte(H, A + 3) == 0xD4);
+        CHECK(b.GetContinueHistory().size() == contBefore);
+    }
+
+    // Adapter half: failed StepRange RPC emits `stopped` so VS never hangs waiting for a step completion.
+    {
+        AdapterFixture f;
+        auto& client = f.server.GetClient();
+        auto& sym = f.server.GetSymbols();
+        f.InitializeAndLaunch();
+        CHECK(f.Request("configurationDone")["success"].AsBool());
+
+        const uint64_t rip = 0x7FF900001100ULL;
+        wdbg::SourceLocation loc{};
+        loc.valid = true; loc.sourceFile = "C:\\src\\ec.cpp"; loc.functionName = "Fn";
+        loc.line = 10; loc.address = rip; loc.funcStartVA = rip; loc.funcLength = 0x40;
+        sym.SetAddressLocation(100, rip, loc);
+        sym.SetLineRange(100, rip, {rip, rip + 16, loc.sourceFile, 10});
+
+        wdbg::StoppedInfo s0{};
+        s0.reason = wdbg::StopReason::Breakpoint; s0.pid = 100; s0.threadId = 1000; s0.address = rip;
+        s0.hasRegs = 1; s0.regs.rip = rip; s0.regs.rsp = 0x5000001000ULL;
+        client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+        wdbg::Json e0;
+        CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+        client.failStepRange = true;
+        wdbg::Json nextArgs = wdbg::Json::MakeObject();
+        nextArgs["threadId"] = 1000;
+        CHECK(f.Request("next", nextArgs)["success"].AsBool());
+        wdbg::Json e1;
+        CHECK(f.server.GetTransport().WaitForEvent("stopped", e1, 1));
+        CHECK(e1["body"]["reason"].AsString() == "step");
+    }
+}
+
+// B41: A sibling hitting a transient ARM64EC soft-step BRK must be suspended (not livelocked in a 100% CPU loop),
+// and cleanly resumed once the stepping thread reaches its successor and CancelSoftStep removes the BRK.
+void TestAgent_Arm64SoftStepSiblingSuspendedNotLivelockedB41() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+    const auto H = AgentFixture::kProcH;
+    const uint64_t ecBase = 0x7FF900000000ULL;
+    wdbg::ModuleInfo ec{};
+    ec.pid = AgentFixture::kPid;
+    ec.baseAddress = ecBase;
+    ec.imageSize = 0x10000;
+    ec.dllName = "hybrid_ec.dll";
+    ec.codeRanges = {{0x1000, 0x2000, wdbg::CodeKind::Arm64EC}};
+    b.RegisterModule(H, ec);
+
+    const uint64_t A = ecBase + 0x1200;
+    auto put = [&](uint64_t at, uint32_t insn) {
+        b.WriteRawMemory(H, at, {uint8_t(insn), uint8_t(insn >> 8), uint8_t(insn >> 16), uint8_t(insn >> 24)});
+    };
+    put(A, 0xD503201Fu);     // nop
+    put(A + 4, 0xD503201Fu); // nop
+
+    const uint32_t sibTid = 1001, sibH = 102;
+    wdbg::X64Regs sibRegs{};
+    sibRegs.rip = A + 4;
+    b.SetRegs(sibH, sibRegs);
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    {
+        AgentFixture::DebugEvent th{};
+        th.kind = wdbg::OsDebugEventKind::ThreadCreated;
+        th.pid = AgentFixture::kPid; th.tid = sibTid; th.threadHandle = sibH;
+        b.PushEvent(th);
+    }
+    {
+        AgentFixture::DebugEvent ld{};
+        ld.kind = wdbg::OsDebugEventKind::DllLoaded;
+        ld.pid = AgentFixture::kPid; ld.tid = AgentFixture::kTid; ld.imageBase = ecBase;
+        b.PushEvent(ld);
+    }
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, A, false, bpId));
+    auto r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = A;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid; ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeBreakpoint; ev.exceptionAddress = A;
+        b.PushEvent(ev);
+    }
+    CapturedEvent st{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, st));
+
+    // Remove user BP at A so SingleStep(freezeOthers=false) does NOT suspend siblings upfront.
+    CHECK(f.session.RemoveBreakpoint(AgentFixture::kPid, A, false));
+    size_t c0 = b.GetContinueHistory().size();
+    CHECK(f.session.SingleStep(AgentFixture::kTid, /*freezeOthers=*/false));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(b.GetSuspendCount(sibH) == 0);
+
+    // Sibling hits the transient soft-step BRK at A+4 before kTid does -> sibling MUST be suspended!
+    c0 = b.GetContinueHistory().size();
+    {
+        AgentFixture::DebugEvent sibEv{};
+        sibEv.kind = wdbg::OsDebugEventKind::Exception;
+        sibEv.pid = AgentFixture::kPid; sibEv.tid = sibTid;
+        sibEv.exceptionCode = wdbg::kExcCodeBreakpoint; sibEv.exceptionAddress = A + 4;
+        b.PushEvent(sibEv);
+    }
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(b.PeekRegs(sibH).rip == A + 4);
+    CHECK(b.GetSuspendCount(sibH) == 1);
+
+    // Now kTid arrives at A+4 -> soft-step completes, BRK is unpatched, and sibling is resumed!
+    r.rip = A + 4;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent stepEv{};
+        stepEv.kind = wdbg::OsDebugEventKind::Exception;
+        stepEv.pid = AgentFixture::kPid; stepEv.tid = AgentFixture::kTid;
+        stepEv.exceptionCode = wdbg::kExcCodeBreakpoint; stepEv.exceptionAddress = A + 4;
+        b.PushEvent(stepEv);
+    }
+    CapturedEvent st2{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 2, st2));
+    CHECK(ParseStopped(st2.payload).reason == wdbg::StopReason::SingleStep);
+    CHECK(b.GetSuspendCount(sibH) == 0);
+    CHECK(b.PeekRawByte(H, A + 4) == 0x1F);
+}
+
+// B42: Stepping in native ARM64EC code onto a pre-existing user BP must stop with StopReason::Breakpoint
+// (and re-arm the previous BP if stepping off one), never swallow the user BP as an internal SingleStep.
+void TestAgent_Arm64SoftStepPreservesCoLocatedUserBpB42() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+    const auto H = AgentFixture::kProcH;
+    const uint64_t ecBase = 0x7FF900000000ULL;
+    wdbg::ModuleInfo ec{};
+    ec.pid = AgentFixture::kPid;
+    ec.baseAddress = ecBase;
+    ec.imageSize = 0x10000;
+    ec.dllName = "hybrid_ec.dll";
+    ec.codeRanges = {{0x1000, 0x2000, wdbg::CodeKind::Arm64EC}};
+    b.RegisterModule(H, ec);
+
+    const uint64_t A = ecBase + 0x1300;
+    auto put = [&](uint64_t at, uint32_t insn) {
+        b.WriteRawMemory(H, at, {uint8_t(insn), uint8_t(insn >> 8), uint8_t(insn >> 16), uint8_t(insn >> 24)});
+    };
+    put(A, 0xD503201Fu);     // nop
+    put(A + 4, 0xD503201Fu); // nop (second user BP right inside the same line range!)
+    put(A + 8, 0xD503201Fu); // nop
+
+    auto isBrk = [&](uint64_t at) {
+        return b.PeekRawByte(H, at) == 0x00 && b.PeekRawByte(H, at + 1) == 0x00 && b.PeekRawByte(H, at + 2) == 0x3E &&
+               b.PeekRawByte(H, at + 3) == 0xD4;
+    };
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    {
+        AgentFixture::DebugEvent ld{};
+        ld.kind = wdbg::OsDebugEventKind::DllLoaded;
+        ld.pid = AgentFixture::kPid; ld.tid = AgentFixture::kTid; ld.imageBase = ecBase;
+        b.PushEvent(ld);
+    }
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+
+    uint32_t bp1 = 0, bp2 = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, A, false, bp1));
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, A + 4, false, bp2));
+
+    auto r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = A;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid; ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeBreakpoint; ev.exceptionAddress = A;
+        b.PushEvent(ev);
+    }
+    CapturedEvent st1{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, st1));
+    CHECK(ParseStopped(st1.payload).reason == wdbg::StopReason::Breakpoint);
+
+    // StepRange across [A, A+16) where A+4 has user BP2 -> MUST stop with StopReason::Breakpoint at A+4 & re-arm A!
+    size_t c0 = b.GetContinueHistory().size();
+    CHECK(f.session.StepRange(AgentFixture::kTid, A, A + 16, A, A + 64, true, true));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+
+    r.rip = A + 4;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev2{};
+        ev2.kind = wdbg::OsDebugEventKind::Exception;
+        ev2.pid = AgentFixture::kPid; ev2.tid = AgentFixture::kTid;
+        ev2.exceptionCode = wdbg::kExcCodeBreakpoint; ev2.exceptionAddress = A + 4;
+        b.PushEvent(ev2);
+    }
+    CapturedEvent st2{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 2, st2));
+    auto parsed = ParseStopped(st2.payload);
+    CHECK(parsed.reason == wdbg::StopReason::Breakpoint);
+    CHECK(parsed.address == A + 4);
+    CHECK(isBrk(A));     // BP1 re-armed!
+    CHECK(isBrk(A + 4)); // BP2 still armed!
+}
+
+// B43: When a native ARM64EC soft-step enters dynamic/trampoline code outside every loaded module,
+// stepping again from inside that trampoline must stay on software BRK stepping (never set x64 TF!).
+void TestAgent_Arm64SoftStepOutsideModulesStaysNativeB43() {
+    AgentFixture f;
+    f.BootToEntry();
+    auto& b = f.session.GetBackend();
+    const auto H = AgentFixture::kProcH;
+    const uint64_t ecBase = 0x7FF900000000ULL;
+    wdbg::ModuleInfo ec{};
+    ec.pid = AgentFixture::kPid;
+    ec.baseAddress = ecBase;
+    ec.imageSize = 0x10000;
+    ec.dllName = "hybrid_ec.dll";
+    ec.codeRanges = {{0x1000, 0x2000, wdbg::CodeKind::Arm64EC}};
+    b.RegisterModule(H, ec);
+
+    const uint64_t A = ecBase + 0x1400;
+    const uint64_t jit = 0x00005500001000ULL; // outside every loaded module
+    auto put = [&](uint64_t at, uint32_t insn) {
+        b.WriteRawMemory(H, at, {uint8_t(insn), uint8_t(insn >> 8), uint8_t(insn >> 16), uint8_t(insn >> 24)});
+    };
+    put(A, 0xD63F0000u);       // blr x0
+    put(jit, 0xD503201Fu);     // nop
+    put(jit + 4, 0xD503201Fu); // nop
+
+    auto isBrk = [&](uint64_t at) {
+        return b.PeekRawByte(H, at) == 0x00 && b.PeekRawByte(H, at + 1) == 0x00 && b.PeekRawByte(H, at + 2) == 0x3E &&
+               b.PeekRawByte(H, at + 3) == 0xD4;
+    };
+
+    CHECK(f.session.Continue(AgentFixture::kTid));
+    {
+        AgentFixture::DebugEvent ld{};
+        ld.kind = wdbg::OsDebugEventKind::DllLoaded;
+        ld.pid = AgentFixture::kPid; ld.tid = AgentFixture::kTid; ld.imageBase = ecBase;
+        b.PushEvent(ld);
+    }
+    CapturedEvent modEv{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtModuleLoad, 1, modEv));
+
+    uint32_t bpId = 0;
+    CHECK(f.session.SetBreakpoint(AgentFixture::kPid, A, false, bpId));
+    auto r = b.PeekRegs(AgentFixture::kThreadH);
+    r.rip = A;
+    r.rcx = jit; // ARM64EC x0 == rcx
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev{};
+        ev.kind = wdbg::OsDebugEventKind::Exception;
+        ev.pid = AgentFixture::kPid; ev.tid = AgentFixture::kTid;
+        ev.exceptionCode = wdbg::kExcCodeBreakpoint; ev.exceptionAddress = A;
+        b.PushEvent(ev);
+    }
+    CapturedEvent st1{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 1, st1));
+
+    // Step 1: blr x0 into dynamic trampoline `jit`
+    size_t c0 = b.GetContinueHistory().size();
+    CHECK(f.session.SingleStep(AgentFixture::kTid, true));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK(isBrk(jit));
+
+    r.rip = jit;
+    b.SetRegs(AgentFixture::kThreadH, r);
+    {
+        AgentFixture::DebugEvent ev2{};
+        ev2.kind = wdbg::OsDebugEventKind::Exception;
+        ev2.pid = AgentFixture::kPid; ev2.tid = AgentFixture::kTid;
+        ev2.exceptionCode = wdbg::kExcCodeBreakpoint; ev2.exceptionAddress = jit;
+        b.PushEvent(ev2);
+    }
+    CapturedEvent st2{};
+    CHECK(f.collector.WaitFor(wdbg::MsgType::EvtStopped, 2, st2));
+    CHECK(ParseStopped(st2.payload).reason == wdbg::StopReason::SingleStep);
+
+    // Step 2: stepping AGAIN from `jit` (outside all modules!) MUST use BRK at jit+4 and NEVER set EFlags.TF!
+    c0 = b.GetContinueHistory().size();
+    CHECK(f.session.SingleStep(AgentFixture::kTid, true));
+    CHECK(b.WaitForContinueCount(c0 + 1));
+    CHECK((b.PeekRegs(AgentFixture::kThreadH).eflags & wdbg::X64Arch::kTrapFlag) == 0);
+    CHECK(isBrk(jit + 4));
+}
+
+// B44: LDXR...STXR with many conditional exit branches must never evict the post-STXR fallthrough successor.
+void TestArm64_LdxrStxrManyExitBranchesKeepsFallthroughB44() {
+    const uint64_t pc = 0x7FF900001500ULL;
+    // ldxr x0, [x1]; 5x cbnz exiting far away; stxr w2, x0, [x1]
+    const uint32_t seq[] = {
+        0xC85F7C20u, // +0:  ldxr x0, [x1]
+        0xB5000400u, // +4:  cbnz x0, +0x80
+        0xB5000420u, // +8:  cbnz x0, +0x84
+        0xB5000440u, // +12: cbnz x0, +0x88
+        0xB5000460u, // +16: cbnz x0, +0x8C
+        0xB5000480u, // +20: cbnz x0, +0x90
+        0xC8027C20u, // +24: stxr w2, x0, [x1]
+    };
+    wdbg::arm64::Successors s{};
+    auto noReg = [](unsigned, uint64_t&) { return false; };
+    CHECK(wdbg::arm64::DecodeSuccessors(pc, seq, noReg, s));
+    bool hasFallthrough = false;
+    for (uint32_t i = 0; i < s.count; ++i) {
+        if (s.addr[i] == pc + 28) hasFallthrough = true;
+    }
+    CHECK(hasFallthrough);
+    CHECK(s.count == 6);
+}
+
 } // namespace
 
 int main() {
@@ -2358,6 +2740,11 @@ int main() {
         {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
         {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
         {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},
+        {"Agent+Adapter: ARM64EC ArmSingleStep failure thaws siblings & stops cleanly (B40)", TestAgentAndAdapter_Arm64SoftStepArmFailureDoesNotHangB40},
+        {"Agent: ARM64EC sibling hitting transient soft-step BRK is suspended, not livelocked (B41)", TestAgent_Arm64SoftStepSiblingSuspendedNotLivelockedB41},
+        {"Agent: ARM64EC soft-step onto user BP reports Breakpoint & re-arms prior BP (B42)", TestAgent_Arm64SoftStepPreservesCoLocatedUserBpB42},
+        {"Agent: ARM64EC soft-step outside loaded modules stays native BRK (no TF) (B43)", TestAgent_Arm64SoftStepOutsideModulesStaysNativeB43},
+        {"ARM64: LDXR..STXR with many exit branches keeps post-STXR fallthrough (B44)", TestArm64_LdxrStxrManyExitBranchesKeepsFallthroughB44},
     };
 
     int passed = 0;

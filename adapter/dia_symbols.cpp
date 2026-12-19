@@ -1783,7 +1783,8 @@ bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::str
             return false;
         };
 
-        LoadedModule* curMod = FindModuleForVA(frame.pid, frame.rip);
+        const uint64_t scopeVA = frame.scopeVA ? frame.scopeVA : frame.rip;
+        LoadedModule* curMod = FindModuleForVA(frame.pid, scopeVA);
         if (tryGlobalInMod(curMod)) {
             found = true;
             tokIdx = 1;

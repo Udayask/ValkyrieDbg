@@ -510,11 +510,55 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                 m_backend.SetThreadRegs(tIt->second.handle, regs);
             }
             if (ev.tid == proc->softStepTid) {
-                proc->lastStepCallRet = proc->softStepCallRet;
-                CancelSoftStep(*proc);
-                code = kExcCodeSingleStep;
+                // B43: remember if a native soft-step landed in dynamic code outside every loaded module so the
+                // next step doesn't fall back to x64 Trap Flag (which kills native threads under Wine/FEX).
+                if (tIt != proc->threads.end()) {
+                    bool inAnyModule = false;
+                    for (const auto& [base, mod] : proc->modules) {
+                        if (excAddr >= base && excAddr - base < mod.imageSize) {
+                            inAnyModule = true;
+                            break;
+                        }
+                    }
+                    tIt->second.inNativeOutsideModule = !inAnyModule;
+                }
+
+                // B42: if a pre-existing user-visible BP sits at this successor, do not swallow it as an
+                // internal single-step. Re-arm any previous BP we were stepping off first, cancel the soft-step,
+                // and let the normal breakpoint path below report StopReason::Breakpoint.
+                auto existingBp = proc->breakpoints.find(excAddr);
+                const bool hitUserBp = (!softOwned && existingBp != proc->breakpoints.end() &&
+                                        existingBp->second.active && existingBp->second.userVisible);
+                if (hitUserBp) {
+                    if (proc->rearmBpAddr != 0 && ev.tid == proc->rearmThreadId) {
+                        auto rIt = proc->breakpoints.find(proc->rearmBpAddr);
+                        if (rIt != proc->breakpoints.end() && rIt->second.active) {
+                            PatchBreakpointBytes(*proc, proc->rearmBpAddr, OpcodeFor(rIt->second));
+                        }
+                        proc->rearmBpAddr = 0;
+                        proc->rearmThreadId = 0;
+                        proc->rearmResumeAfter = false;
+                    }
+                    CancelSoftStep(*proc);
+                } else {
+                    proc->lastStepCallRet = proc->softStepCallRet;
+                    CancelSoftStep(*proc);
+                    if (!proc->rangeFreezeOthers && proc->rearmBpAddr == 0) {
+                        ResumeSuspendedThreads(*proc);
+                    }
+                    code = kExcCodeSingleStep;
+                }
             } else if (softOwned) {
-                // A sibling ran into a transient step BRK: re-execute the original instruction once it is gone.
+                // B41: A sibling hit a transient step BRK while softStepTid hasn't reached it yet.
+                // Suspend the sibling so it doesn't spin re-executing the still-patched BRK; it will be
+                // resumed once CancelSoftStep removes the BRK.
+                if (tIt != proc->threads.end() && HasThreadHandle(tIt->second.handle) &&
+                    std::find(proc->suspendedThreads.begin(), proc->suspendedThreads.end(), ev.tid) ==
+                        proc->suspendedThreads.end()) {
+                    if (m_backend.SuspendThread(tIt->second.handle)) {
+                        proc->suspendedThreads.push_back(ev.tid);
+                    }
+                }
                 outContinueStatus = ContinueDisposition::Handled;
                 outShouldPause = false;
                 break;
@@ -571,12 +615,26 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         if (recursiveHit && !bpIt->second.userVisible) {
                             PatchBreakpointBytes(*proc, excAddr, bpIt->second.Original());
                             SuspendOtherThreads(*proc, ev.tid);
-                            ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
-                            proc->rearmBpAddr = excAddr;
-                            proc->rearmThreadId = ev.tid;
-                            proc->rearmResumeAfter = true;
-                            outContinueStatus = ContinueDisposition::Handled;
-                            outShouldPause = false;
+                            if (ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs)) {
+                                proc->rearmBpAddr = excAddr;
+                                proc->rearmThreadId = ev.tid;
+                                proc->rearmResumeAfter = true;
+                                outContinueStatus = ContinueDisposition::Handled;
+                                outShouldPause = false;
+                                break;
+                            }
+                            // B40: failed to arm step-over of recursive return BP — abort step cleanly instead of hanging!
+                            ClearRangeStep(*proc);
+                            ResumeSuspendedThreads(*proc);
+                            StoppedInfo stop{};
+                            stop.reason = StopReason::SingleStep;
+                            stop.pid = ev.pid;
+                            stop.threadId = ev.tid;
+                            stop.address = excAddr;
+                            stop.exceptionCode = code;
+                            stop.isFirstChance = 1;
+                            EmitStopped(stop);
+                            outShouldPause = true;
                             break;
                         }
 
@@ -595,10 +653,12 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                             if (proc->rangeFreezeOthers) {
                                 SuspendOtherThreads(*proc, ev.tid);
                             }
-                            ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
-                            outContinueStatus = ContinueDisposition::Handled;
-                            outShouldPause = false;
-                            break;
+                            if (ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs)) {
+                                outContinueStatus = ContinueDisposition::Handled;
+                                outShouldPause = false;
+                                break;
+                            }
+                            // B40: fall through to stop cleanly & thaw siblings if ArmSingleStep failed
                         }
                         ClearRangeStep(*proc);
                         ResumeSuspendedThreads(*proc);
@@ -616,12 +676,15 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                         // Another thread hit our internal StepRange return BP: step it past silently
                         PatchBreakpointBytes(*proc, excAddr, bpIt->second.Original());
                         SuspendOtherThreads(*proc, ev.tid);
-                        if (gotCtx) {
-                            ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
+                        if (gotCtx && ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs)) {
+                            proc->rearmBpAddr = excAddr;
+                            proc->rearmThreadId = ev.tid;
+                            proc->rearmResumeAfter = true;
+                        } else {
+                            // B40: cannot step sibling past return BP — abort StepRange & thaw siblings
+                            ClearRangeStep(*proc);
+                            ResumeSuspendedThreads(*proc);
                         }
-                        proc->rearmBpAddr = excAddr;
-                        proc->rearmThreadId = ev.tid;
-                        proc->rearmResumeAfter = true;
                         outContinueStatus = ContinueDisposition::Handled;
                         outShouldPause = false;
                         break;
@@ -824,10 +887,12 @@ void DebugSessionT<Traits>::HandleDebugEvent(const DebugEvent& ev,
                             outShouldPause = false;
                             break;
                         }
-                        ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs);
-                        outContinueStatus = ContinueDisposition::Handled;
-                        outShouldPause = false;
-                        break;
+                        if (ArmSingleStep(*proc, ev.tid, tIt->second.handle, regs)) {
+                            outContinueStatus = ContinueDisposition::Handled;
+                            outShouldPause = false;
+                            break;
+                        }
+                        // B40: ArmSingleStep failed — fall through to ClearRangeStep + ResumeSuspendedThreads + stop!
                     }
                 }
 
@@ -1182,7 +1247,19 @@ bool DebugSessionT<Traits>::ArmSingleStep(ProcessRecord& proc, uint32_t tid, Thr
                       { Arch::Arm64EcGpr(r, 0u, v) } -> std::convertible_to<bool>;
                   }) {
         const uint64_t ip = Arch::GetIp(regs);
-        if (IsNativeCodeAt(proc, ip)) {
+        auto tIt = proc.threads.find(tid);
+        bool inAnyModule = false;
+        for (const auto& [base, mod] : proc.modules) {
+            if (ip >= base && ip - base < mod.imageSize) {
+                inAnyModule = true;
+                break;
+            }
+        }
+        if (inAnyModule && tIt != proc.threads.end()) {
+            tIt->second.inNativeOutsideModule = false;
+        }
+        const bool outsideNative = (!inAnyModule && tIt != proc.threads.end() && tIt->second.inNativeOutsideModule);
+        if (IsNativeCodeAt(proc, ip, /*outsideModules=*/outsideNative)) {
             CancelSoftStep(proc);
             Registers full = regs;
             m_backend.GetThreadRegs(hThread, full, true);
@@ -1223,7 +1300,16 @@ bool DebugSessionT<Traits>::ArmSingleStep(ProcessRecord& proc, uint32_t tid, Thr
                 Arch::SetSingleStep(regs, false);
                 m_backend.SetThreadRegs(hThread, regs);
             }
-            return proc.softStepCount != 0;
+            if (proc.softStepCount == 0) {
+                proc.softStepTid = 0;
+                proc.softStepCallRet = 0;
+                char diagBuf[160];
+                std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"tid\":%u,\"pc\":\"0x%llx\"}", proc.pid, tid,
+                              static_cast<unsigned long long>(ip));
+                EmitDiag(DiagLevel::Error, "agent", "soft_step_arm_failed", diagBuf);
+                return false;
+            }
+            return true;
         }
     }
     (void)tid;
@@ -1518,10 +1604,14 @@ bool DebugSessionT<Traits>::Continue(uint32_t /*threadId*/) {
                     if (bpIt != proc->breakpoints.end() && bpIt->second.active) {
                         PatchBreakpointBytes(*proc, ip, bpIt->second.Original());
                         SuspendOtherThreads(*proc, tid);
-                        ArmSingleStep(*proc, tid, tIt->second.handle, regs);
-                        proc->rearmBpAddr = ip;
-                        proc->rearmThreadId = tid;
-                        proc->rearmResumeAfter = true;
+                        if (ArmSingleStep(*proc, tid, tIt->second.handle, regs)) {
+                            proc->rearmBpAddr = ip;
+                            proc->rearmThreadId = tid;
+                            proc->rearmResumeAfter = true;
+                        } else {
+                            // B40: failed to arm step-over — do not leave siblings suspended forever!
+                            ResumeSuspendedThreads(*proc);
+                        }
                     } else if (proc->userStepThreadId == 0 && proc->rearmBpAddr == 0) {
                         CancelSoftStep(*proc);
                         if (Arch::IsSingleStepEnabled(regs)) {
@@ -1589,7 +1679,21 @@ bool DebugSessionT<Traits>::SingleStep(uint32_t threadId, bool freezeOthers) {
             proc->userStepThreadId = tid;
         }
 
-        ArmSingleStep(*proc, tid, tIt->second.handle, regs);
+        if (!ArmSingleStep(*proc, tid, tIt->second.handle, regs)) {
+            // B40: failed to arm single-step — restore BP, thaw siblings, stay paused & return error
+            if (proc->rearmBpAddr != 0) {
+                auto rIt = proc->breakpoints.find(proc->rearmBpAddr);
+                if (rIt != proc->breakpoints.end() && rIt->second.active) {
+                    PatchBreakpointBytes(*proc, proc->rearmBpAddr, OpcodeFor(rIt->second));
+                }
+                proc->rearmBpAddr = 0;
+                proc->rearmThreadId = 0;
+                proc->rearmResumeAfter = false;
+            }
+            proc->userStepThreadId = 0;
+            ResumeSuspendedThreads(*proc);
+            return;
+        }
         m_resumeRequested = true;
         ok = true;
     });
@@ -1659,7 +1763,21 @@ bool DebugSessionT<Traits>::StepRange(uint32_t threadId, uint64_t rangeStart, ui
             proc->rearmResumeAfter = false;
         }
 
-        ArmSingleStep(*proc, tid, tIt->second.handle, regs);
+        if (!ArmSingleStep(*proc, tid, tIt->second.handle, regs)) {
+            // B40: failed to arm StepRange — restore BP, clear range state, thaw siblings & return error
+            if (proc->rearmBpAddr != 0) {
+                auto rIt = proc->breakpoints.find(proc->rearmBpAddr);
+                if (rIt != proc->breakpoints.end() && rIt->second.active) {
+                    PatchBreakpointBytes(*proc, proc->rearmBpAddr, OpcodeFor(rIt->second));
+                }
+                proc->rearmBpAddr = 0;
+                proc->rearmThreadId = 0;
+                proc->rearmResumeAfter = false;
+            }
+            ClearRangeStep(*proc);
+            ResumeSuspendedThreads(*proc);
+            return;
+        }
         m_resumeRequested = true;
         ok = true;
     });
