@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Input;
@@ -11,12 +12,26 @@ namespace ValkyrieDbg
     public partial class LaunchDialog : Window
     {
         public LaunchConfig ResultConfig { get; private set; }
+        private readonly LaunchConfig _initialConfig;
 
         public LaunchDialog(LaunchConfig initial)
         {
             InitializeComponent();
-            ApplyConfigToUi(initial ?? new LaunchConfig());
+            _initialConfig = initial ?? new LaunchConfig();
+            ApplyConfigToUi(_initialConfig);
+            UpdateBinarySourceHint();
             Loaded += (_, __) => TriggerAgentPing();
+        }
+
+        private void UpdateBinarySourceHint()
+        {
+            string extDir = Path.GetDirectoryName(typeof(ValkyriePackage).Assembly.Location) ?? string.Empty;
+            LaunchConfig.ResolveNativePaths(extDir, _initialConfig.DevBinariesDir,
+                out string adapterPath, out _, out string adapterSource, out _);
+            if (adapterSource != "bundled VSIX")
+            {
+                FooterHint.Text = $"Using {adapterSource}: {Path.GetDirectoryName(adapterPath)}  •  Ctrl+Shift+Alt+V";
+            }
         }
 
         private void ApplyConfigToUi(LaunchConfig cfg)
@@ -51,7 +66,9 @@ namespace ValkyrieDbg
                 AutoStartAgent = AutoStartCheck.IsChecked == true,
                 FollowChildren = FollowChildrenCheck.IsChecked == true,
                 StopOnEntry = StopOnEntryCheck.IsChecked == true,
-                EnableDapLog = EnableLogCheck.IsChecked == true
+                EnableDapLog = EnableLogCheck.IsChecked == true,
+                StepTimeoutSeconds = _initialConfig.StepTimeoutSeconds,
+                DevBinariesDir = _initialConfig.DevBinariesDir ?? string.Empty
             };
         }
 
@@ -243,6 +260,34 @@ namespace ValkyrieDbg
         {
             DialogResult = false;
             Close();
+        }
+
+        private void OpenAgentFolder_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                string extDir = Path.GetDirectoryName(typeof(ValkyriePackage).Assembly.Location) ?? string.Empty;
+                string nativeDir = Path.Combine(extDir, "Native");
+                string dirToOpen = Directory.Exists(nativeDir) ? nativeDir : string.Empty;
+                if (string.IsNullOrEmpty(dirToOpen))
+                {
+                    string devRel = LaunchConfig.DevBuildPath("Release");
+                    if (!string.IsNullOrEmpty(devRel) && Directory.Exists(devRel))
+                        dirToOpen = devRel;
+                }
+                if (string.IsNullOrEmpty(dirToOpen) || !Directory.Exists(dirToOpen))
+                {
+                    MessageBox.Show(this, "Could not locate the Native agent directory.", "ValkyrieDbg",
+                        MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dirToOpen}\"") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, $"Failed to open agent folder:\n{ex.Message}", "ValkyrieDbg",
+                    MessageBoxButton.OK, MessageBoxImage.Error);
+            }
         }
 
         private void ExportDiagnostics_Click(object sender, RoutedEventArgs e)

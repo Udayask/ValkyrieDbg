@@ -122,6 +122,26 @@
     <Warning Text="build-arm64ec\bin\Release\dbg_agent.exe not found: the VSIX will not contain Native\ARM64EC\dbg_agent.exe. Run tools\build_arm64ec.bat first." />
   </Target>
 
+  <!-- Post-build standalone agents archive next to ValkyrieDbg.vsix so users don't have to unpack the .vsix -->
+  <Target Name="PackageAgentsZip" AfterTargets="Build">
+    <XmlPeek XmlInputPath="source.extension.vsixmanifest"
+             Namespaces="&lt;Namespace Prefix='m' Uri='http://schemas.microsoft.com/developer/vsx-schema/2011' /&gt;"
+             Query="/m:PackageManifest/m:Metadata/m:Identity/@Version">
+      <Output TaskParameter="Result" PropertyName="VsixManifestVersion" />
+    </XmlPeek>
+    <PropertyGroup>
+      <AgentsStageDir>$(IntermediateOutputPath)agents-stage\</AgentsStageDir>
+      <AgentsZipPath>$(TargetDir)ValkyrieDbg-agents-$(VsixManifestVersion).zip</AgentsZipPath>
+    </PropertyGroup>
+    <RemoveDir Directories="$(AgentsStageDir)" Condition="Exists('$(AgentsStageDir)')" />
+    <MakeDir Directories="$(AgentsStageDir)" />
+    <Copy SourceFiles="..\build\bin\Release\dbg_agent.exe" DestinationFolder="$(AgentsStageDir)" Condition="Exists('..\build\bin\Release\dbg_agent.exe')" />
+    <Copy SourceFiles="README.txt" DestinationFolder="$(AgentsStageDir)" Condition="Exists('README.txt')" />
+    <Copy SourceFiles="..\build-arm64ec\bin\Release\dbg_agent.exe" DestinationFolder="$(AgentsStageDir)ARM64EC\" Condition="Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')" />
+    <ZipDirectory SourceDirectory="$(AgentsStageDir)" DestinationFile="$(AgentsZipPath)" Overwrite="true" />
+    <Message Importance="High" Text="Packaged agents zip -> $(AgentsZipPath)" />
+  </Target>
+
   <ItemGroup>
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />

@@ -29,10 +29,15 @@ namespace ValkyrieDbg
         /// mid-line and hands control back (dbg_adapter.exe --step-timeout). 0 = no limit. Default 10.
         /// </summary>
         [DataMember] public int StepTimeoutSeconds { get; set; } = 10;
+        /// <summary>
+        /// Optional explicit folder containing freshly built dbg_adapter.exe / dbg_agent.exe.
+        /// Checked before VALKYRIEDBG_ROOT and the VSIX-bundled Native\ copies.
+        /// </summary>
+        [DataMember] public string DevBinariesDir { get; set; } = string.Empty;
 
         /// <summary>
         /// Optional dev-checkout root (env var VALKYRIEDBG_ROOT, e.g. C:\src\ValkyrieDbg) used for
-        /// first-run defaults and as a fallback location for locally built native binaries.
+        /// first-run defaults and preferred over VSIX-bundled native binaries when present.
         /// </summary>
         public static string DevRoot => (Environment.GetEnvironmentVariable("VALKYRIEDBG_ROOT") ?? string.Empty).Trim();
 
@@ -42,6 +47,56 @@ namespace ValkyrieDbg
             if (string.IsNullOrEmpty(DevRoot)) return string.Empty;
             string dir = Path.Combine(DevRoot, "build", "bin", config);
             return string.IsNullOrEmpty(fileName) ? dir : Path.Combine(dir, fileName);
+        }
+
+        /// <summary>
+        /// Resolves dbg_adapter.exe and dbg_agent.exe in priority order:
+        ///   1. Explicit DevBinariesDir (from LaunchConfig)
+        ///   2. VALKYRIEDBG_ROOT\build\bin\Release
+        ///   3. Bundled &lt;extDir&gt;\Native\
+        /// </summary>
+        public static void ResolveNativePaths(string extDir, string devBinariesDir,
+                                              out string adapterPath, out string agentPath,
+                                              out string adapterSource, out string agentSource)
+        {
+            string bundledDir = Path.Combine(extDir ?? string.Empty, "Native");
+            string bundledAdapter = Path.Combine(bundledDir, "dbg_adapter.exe");
+            string bundledAgent = Path.Combine(bundledDir, "dbg_agent.exe");
+            string explicitDir = (devBinariesDir ?? string.Empty).Trim();
+
+            adapterPath = bundledAdapter;
+            adapterSource = "bundled VSIX";
+            if (!string.IsNullOrEmpty(explicitDir) && File.Exists(Path.Combine(explicitDir, "dbg_adapter.exe")))
+            {
+                adapterPath = Path.Combine(explicitDir, "dbg_adapter.exe");
+                adapterSource = "DevBinariesDir";
+            }
+            else
+            {
+                string devAdapter = DevBuildPath("Release", "dbg_adapter.exe");
+                if (!string.IsNullOrEmpty(devAdapter) && File.Exists(devAdapter))
+                {
+                    adapterPath = devAdapter;
+                    adapterSource = "VALKYRIEDBG_ROOT";
+                }
+            }
+
+            agentPath = bundledAgent;
+            agentSource = "bundled VSIX";
+            if (!string.IsNullOrEmpty(explicitDir) && File.Exists(Path.Combine(explicitDir, "dbg_agent.exe")))
+            {
+                agentPath = Path.Combine(explicitDir, "dbg_agent.exe");
+                agentSource = "DevBinariesDir";
+            }
+            else
+            {
+                string devAgent = DevBuildPath("Release", "dbg_agent.exe");
+                if (!string.IsNullOrEmpty(devAgent) && File.Exists(devAgent))
+                {
+                    agentPath = devAgent;
+                    agentSource = "VALKYRIEDBG_ROOT";
+                }
+            }
         }
 
         public static string SettingsDir => Path.Combine(

@@ -705,6 +705,55 @@ SourceLocation SymbolManager::ResolveAddress(uint32_t pid, uint64_t va) {
     return loc;
 }
 
+bool SymbolManager::FindPreviousRealLine(uint32_t pid, uint64_t va, uint64_t funcStartVA,
+                                         std::string& outFile, uint32_t& outLine) {
+    LoadedModule* mod = FindModuleForVA(pid, va);
+    if (!mod || !mod->diaSession || funcStartVA == 0 || va < funcStartVA) return false;
+
+    const uint64_t span = va - funcStartVA + 1;
+    if (span > 0x1000000u) return false;
+
+    ComPtr<IDiaEnumLineNumbers> lines;
+    if (FAILED(mod->diaSession->findLinesByVA(funcStartVA, static_cast<DWORD>(span), lines.Put())) || !lines) {
+        return false;
+    }
+
+    uint64_t bestVA = 0;
+    uint32_t bestLine = 0;
+    std::string bestFile;
+    bool found = false;
+
+    ComPtr<IDiaLineNumber> ln;
+    ULONG fetched = 0;
+    while (SUCCEEDED(lines->Next(1, ln.Put(), &fetched)) && fetched == 1) {
+        ULONGLONG lva = 0;
+        DWORD lnum = 0;
+        ln->get_virtualAddress(&lva);
+        ln->get_lineNumber(&lnum);
+        if (lva <= va && lnum != 0 && lnum != 0xF00F00u && lnum != 0xFEEFEEu && (!found || lva >= bestVA)) {
+            ComPtr<IDiaSourceFile> srcFile;
+            if (SUCCEEDED(ln->get_sourceFile(srcFile.Put())) && srcFile) {
+                BSTR bFile = nullptr;
+                if (SUCCEEDED(srcFile->get_fileName(&bFile)) && bFile) {
+                    std::string f = BstrToUtf8(bFile);
+                    if (!f.empty()) {
+                        bestVA = lva;
+                        bestLine = lnum;
+                        bestFile = std::move(f);
+                        found = true;
+                    }
+                }
+            }
+        }
+        ln.Reset();
+    }
+
+    if (!found) return false;
+    outFile = std::move(bestFile);
+    outLine = bestLine;
+    return true;
+}
+
 bool SymbolManager::GetLineRangeForAddress(uint32_t pid, uint64_t va, uint64_t& outStartVA, uint64_t& outEndVA,
                                            std::string& outFile, uint32_t& outLine) {
     LoadedModule* mod = FindModuleForVA(pid, va);

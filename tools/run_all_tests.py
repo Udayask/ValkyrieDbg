@@ -36,14 +36,32 @@ _PORT_LOCK = threading.Lock()
 _WINE_SEM = threading.Semaphore(3)
 
 
+def _is_local_port_free(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        # On Windows, SO_EXCLUSIVEADDRUSE ensures bind fails if adb.exe or another process holds the port.
+        excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if excl is not None:
+            s.setsockopt(socket.SOL_SOCKET, excl, 1)
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def alloc_port():
     global NEXT_PORT
     with _PORT_LOCK:
-        p = NEXT_PORT
-        NEXT_PORT += 1
-        if NEXT_PORT > 60000:
-            NEXT_PORT = 47250
-        return p
+        for _ in range(500):
+            p = NEXT_PORT
+            NEXT_PORT += 1
+            if NEXT_PORT > 60000:
+                NEXT_PORT = 47250
+            if _is_local_port_free(p):
+                return p
+        raise RuntimeError("Could not find a free local TCP port in 47250..60000")
 
 
 def _wait_tcp_ready(port, timeout_s=12.0):

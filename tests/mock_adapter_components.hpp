@@ -467,6 +467,32 @@ public:
         return (it != m_addrLocs.end()) ? it->second : SourceLocation{};
     }
 
+    bool FindPreviousRealLine(uint32_t pid, uint64_t va, uint64_t funcStartVA,
+                              std::string& outFile, uint32_t& outLine) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        if (funcStartVA == 0 || va < funcStartVA) return false;
+        const std::string prefix = std::to_string(pid) + ":";
+        bool found = false;
+        uint64_t bestVA = 0;
+        std::string bestFile;
+        uint32_t bestLine = 0;
+        for (const auto& [k, loc] : m_addrLocs) {
+            if (k.rfind(prefix, 0) != 0) continue;
+            if (!loc.valid || loc.funcStartVA != funcStartVA) continue;
+            if (loc.address > va || loc.line == 0 || loc.line == 0xF00F00u || loc.line == 0xFEEFEEu) continue;
+            if (!found || loc.address >= bestVA) {
+                found = true;
+                bestVA = loc.address;
+                bestFile = loc.sourceFile;
+                bestLine = loc.line;
+            }
+        }
+        if (!found) return false;
+        outFile = std::move(bestFile);
+        outLine = bestLine;
+        return true;
+    }
+
     bool GetLineRangeForAddress(uint32_t pid, uint64_t va, uint64_t& outStartVA, uint64_t& outEndVA,
                                 std::string& outFile, uint32_t& outLine) {
         std::lock_guard<std::mutex> lk(m_mtx);

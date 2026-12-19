@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Interop;
 using EnvDTE;
 using EnvDTE80;
+using Microsoft.VisualStudio;
 using Microsoft.VisualStudio.Shell;
 using Microsoft.VisualStudio.Shell.Interop;
 using Task = System.Threading.Tasks.Task;
@@ -77,19 +78,9 @@ namespace ValkyrieDbg
             try
             {
                 string extDir = Path.GetDirectoryName(typeof(ValkyriePackage).Assembly.Location) ?? string.Empty;
-                string adapterPath = Path.Combine(extDir, "Native", "dbg_adapter.exe");
-                string agentPath = Path.Combine(extDir, "Native", "dbg_agent.exe");
-
-                if (!File.Exists(adapterPath))
-                {
-                    string fallback = LaunchConfig.DevBuildPath("Release", "dbg_adapter.exe");
-                    if (!string.IsNullOrEmpty(fallback) && File.Exists(fallback)) adapterPath = fallback;
-                }
-                if (!File.Exists(agentPath))
-                {
-                    string fallback = LaunchConfig.DevBuildPath("Release", "dbg_agent.exe");
-                    if (!string.IsNullOrEmpty(fallback) && File.Exists(fallback)) agentPath = fallback;
-                }
+                LaunchConfig.ResolveNativePaths(extDir, config.DevBinariesDir,
+                    out string adapterPath, out string agentPath,
+                    out string adapterSource, out string agentSource);
 
                 if (!File.Exists(adapterPath))
                 {
@@ -102,6 +93,10 @@ namespace ValkyrieDbg
                         OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
                     return;
                 }
+
+                WriteDebugOutput(
+                    $"[ValkyrieDbg] Adapter ({adapterSource}): {adapterPath}\r\n" +
+                    $"[ValkyrieDbg] Agent   ({agentSource}): {agentPath}\r\n");
 
                 string launchJsonPath = config.WriteDebugAdapterLaunchJson(adapterPath, agentPath);
 
@@ -119,6 +114,25 @@ namespace ValkyrieDbg
                     OLEMSGICON.OLEMSGICON_CRITICAL,
                     OLEMSGBUTTON.OLEMSGBUTTON_OK,
                     OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
+            }
+        }
+
+        private static void WriteDebugOutput(string message)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            try
+            {
+                if (Package.GetGlobalService(typeof(SVsOutputWindow)) is IVsOutputWindow outWin)
+                {
+                    Guid debugPaneGuid = VSConstants.GUID_OutWindowDebugPane;
+                    if (outWin.GetPane(ref debugPaneGuid, out IVsOutputWindowPane pane) == VSConstants.S_OK && pane != null)
+                    {
+                        pane.OutputStringThreadSafe(message);
+                    }
+                }
+            }
+            catch
+            {
             }
         }
     }

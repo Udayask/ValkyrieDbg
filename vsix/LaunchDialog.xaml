@@ -360,7 +360,10 @@
         <DockPanel LastChildFill="True">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right"
                       VerticalAlignment="Center" Margin="12,0,0,0">
-            <Button Content="📦 Export Diagnostics" Style="{StaticResource GhostButton}" Margin="0,0,10,0"
+            <Button Content="📂 Agents" Style="{StaticResource GhostButton}" Margin="0,0,8,0"
+                    ToolTip="Open the folder containing dbg_agent.exe (x64 &amp; ARM64EC) for Wine / Winlator"
+                    Click="OpenAgentFolder_Click"/>
+            <Button Content="📦 Diagnostics" Style="{StaticResource GhostButton}" Margin="0,0,8,0"
                     ToolTip="Bundle recent JSONL flight-recorder logs and launch config into a .zip for bug reports"
                     Click="ExportDiagnostics_Click"/>
             <Button Content="Cancel" Style="{StaticResource GhostButton}" Margin="0,0,10,0"

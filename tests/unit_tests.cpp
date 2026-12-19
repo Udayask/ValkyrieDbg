@@ -2700,6 +2700,174 @@ void TestArm64_LdxrStxrManyExitBranchesKeepsFallthroughB44() {
     CHECK(s.count == 6);
 }
 
+// -----------------------------------------------------------------------------
+// Test 37 (B45): Adapter StepOver callee fallback uses 2-frame unwind on ARM64EC
+// instead of reading x64 [SP] (which holds stack garbage on ARM64).
+// -----------------------------------------------------------------------------
+void TestAdapter_Arm64StepOverCalleeUsesUnwindNotSpB45() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const uint32_t pid = 100, tid = 1000;
+    const uint64_t callerFunc = 0x7ff800001000ull;
+    const uint64_t callerCallSite = 0x7ff800001010ull;
+    const uint64_t callerRetAddr = 0x7ff800001014ull;
+    const uint64_t calleeFunc = 0x7ff800002000ull;
+    const uint64_t calleePc = 0x7ff800002008ull;
+
+    wdbg::X64Regs startRegs{};
+    startRegs.rip = callerCallSite;
+    startRegs.rsp = 0x9000;
+    client.SetRegs(tid, startRegs);
+
+    wdbg::SourceLocation callerLoc{};
+    callerLoc.valid = true;
+    callerLoc.sourceFile = R"(C:\src\d3d12_proxy.cpp)";
+    callerLoc.functionName = "D3D12Proxy::Draw";
+    callerLoc.line = 463;
+    callerLoc.address = callerCallSite;
+    callerLoc.funcStartVA = callerFunc;
+    callerLoc.funcLength = 0x100;
+    sym.SetAddressLocation(pid, callerCallSite, callerLoc);
+    sym.SetLineRange(pid, callerCallSite, {callerCallSite, callerRetAddr, callerLoc.sourceFile, 463});
+
+    // Callee regs after prolog (SP = 0x8FC0 < 0x9000); [SP] contains garbage, NOT retAddr!
+    wdbg::X64Regs calleeRegs{};
+    calleeRegs.rip = calleePc;
+    calleeRegs.rsp = 0x8FC0;
+    const uint64_t garbage = 0xDEAD0000BEEFull;
+    std::vector<uint8_t> gBytes(8);
+    std::memcpy(gBytes.data(), &garbage, 8);
+    client.SetMemory(pid, calleeRegs.rsp, gBytes);
+
+    wdbg::SourceLocation calleeLoc{};
+    calleeLoc.valid = true;
+    calleeLoc.sourceFile = R"(C:\src\vk_shim.cpp)";
+    calleeLoc.functionName = "VkShim::Submit";
+    calleeLoc.line = 12;
+    calleeLoc.address = calleePc;
+    calleeLoc.funcStartVA = calleeFunc;
+    calleeLoc.funcLength = 0x80;
+    sym.SetAddressLocation(pid, calleePc, calleeLoc);
+
+    // 2-frame ARM64EC unwind from calleePc -> callerRetAddr
+    wdbg::UnwoundFrame f0{};
+    f0.pid = pid; f0.rip = calleePc; f0.rsp = calleeRegs.rsp; f0.regs = calleeRegs; f0.loc = calleeLoc; f0.arm64 = true;
+    wdbg::UnwoundFrame f1{};
+    f1.pid = pid; f1.rip = callerRetAddr; f1.rsp = startRegs.rsp; f1.regs = startRegs; f1.loc = callerLoc; f1.arm64 = true;
+    sym.SetUnwindStack(pid, calleePc, {f0, f1});
+
+    wdbg::StoppedInfo s0{};
+    s0.reason = wdbg::StopReason::Breakpoint; s0.pid = pid; s0.threadId = tid; s0.address = callerCallSite;
+    s0.hasRegs = 1; s0.regs = startRegs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    wdbg::Json nextArgs = wdbg::Json::MakeObject();
+    nextArgs["threadId"] = tid;
+    CHECK(f.Request("next", nextArgs)["success"].AsBool());
+
+    // Simulate StepRange stopping inside the ARM64EC callee
+    client.SetRegs(tid, calleeRegs);
+    wdbg::StoppedInfo s1{};
+    s1.reason = wdbg::StopReason::SingleStep; s1.pid = pid; s1.threadId = tid; s1.address = calleePc;
+    s1.hasRegs = 1; s1.regs = calleeRegs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s1));
+
+    {
+        std::unique_lock<std::mutex> lk(client.m_mtx);
+        CHECK(client.m_cv.wait_for(lk, std::chrono::seconds(2), [&] {
+            return !client.setBpCalls.empty() && !client.continueCalls.empty();
+        }));
+    }
+    CHECK(client.setBpCalls.back().addr == callerRetAddr);
+    CHECK(client.setBpCalls.back().addr != garbage);
+    CHECK(client.setBpCalls.back().isInternal == true);
+}
+
+// -----------------------------------------------------------------------------
+// Test 38 (B46): stackTrace never reports MSVC hidden lines 0xF00F00/0xFEEFEE;
+// snaps to the preceding real line in the same function, or omits source/line.
+// -----------------------------------------------------------------------------
+void TestAdapter_StackTraceHidesMsvcHiddenLinesB46() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const uint32_t pid = 100, tid = 1000;
+    const uint64_t f0Start = 0x7ff800010000ull;
+    const uint64_t f0RealVa = 0x7ff800010010ull;
+    const uint64_t f0HiddenVa = 0x7ff800010020ull;
+    const uint64_t f1Start = 0x7ff800020000ull;
+    const uint64_t f1HiddenVa = 0x7ff800020004ull;
+    const uint64_t f2Start = 0x7ff800030000ull;
+    const uint64_t f2RealVa = 0x7ff800030010ull;
+
+    wdbg::X64Regs topRegs{};
+    topRegs.rip = f0HiddenVa;
+    topRegs.rsp = 0x8000;
+    client.SetRegs(tid, topRegs);
+
+    wdbg::SourceLocation f0Real{};
+    f0Real.valid = true; f0Real.sourceFile = R"(C:\src\ShimLog.cpp)"; f0Real.functionName = "ShimLog::Thunk";
+    f0Real.line = 42; f0Real.address = f0RealVa; f0Real.funcStartVA = f0Start;
+    sym.SetAddressLocation(pid, f0RealVa, f0Real);
+
+    wdbg::SourceLocation f0Hidden{};
+    f0Hidden.valid = true; f0Hidden.sourceFile = R"(C:\src\ShimLog.cpp)"; f0Hidden.functionName = "ShimLog::Thunk";
+    f0Hidden.line = 0xF00F00u; f0Hidden.address = f0HiddenVa; f0Hidden.funcStartVA = f0Start;
+    sym.SetAddressLocation(pid, f0HiddenVa, f0Hidden);
+
+    wdbg::SourceLocation f1Hidden{};
+    f1Hidden.valid = true; f1Hidden.sourceFile = R"(C:\src\Generated.cpp)"; f1Hidden.functionName = "CompilerStub";
+    f1Hidden.line = 0xFEEFEEu; f1Hidden.address = f1HiddenVa; f1Hidden.funcStartVA = f1Start;
+    sym.SetAddressLocation(pid, f1HiddenVa, f1Hidden);
+
+    wdbg::SourceLocation f2Real{};
+    f2Real.valid = true; f2Real.sourceFile = R"(C:\src\main.cpp)"; f2Real.functionName = "main";
+    f2Real.line = 99; f2Real.address = f2RealVa; f2Real.funcStartVA = f2Start;
+
+    wdbg::UnwoundFrame uf0{};
+    uf0.pid = pid; uf0.rip = f0HiddenVa; uf0.scopeVA = f0HiddenVa; uf0.loc = f0Hidden;
+    wdbg::UnwoundFrame uf1{};
+    uf1.pid = pid; uf1.rip = f1HiddenVa + 4; uf1.scopeVA = f1HiddenVa; uf1.loc = f1Hidden;
+    wdbg::UnwoundFrame uf2{};
+    uf2.pid = pid; uf2.rip = f2RealVa; uf2.scopeVA = f2RealVa; uf2.loc = f2Real;
+    sym.SetUnwindStack(pid, f0HiddenVa, {uf0, uf1, uf2});
+
+    wdbg::StoppedInfo s0{};
+    s0.reason = wdbg::StopReason::Pause; s0.pid = pid; s0.threadId = tid; s0.address = f0HiddenVa;
+    s0.hasRegs = 1; s0.regs = topRegs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+    wdbg::Json e0;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", e0, 0));
+
+    wdbg::Json stArgs = wdbg::Json::MakeObject();
+    stArgs["threadId"] = tid;
+    wdbg::Json resp = f.Request("stackTrace", stArgs);
+    CHECK(resp["success"].AsBool());
+
+    const auto& frames = resp["body"]["stackFrames"].AsArray();
+    CHECK(frames.size() == 3);
+    // Frame 0 snapped from 0xF00F00 to previous real line 42
+    CHECK(frames[0].Find("line") && frames[0].Find("line")->AsInt() == 42);
+    CHECK(frames[0].Find("source") != nullptr);
+    CHECK(frames[0].Find("source")->Find("path") &&
+          frames[0].Find("source")->Find("path")->AsString() == R"(C:\src\ShimLog.cpp)");
+    // Frame 1 had no previous real line -> line 0 and no source
+    CHECK(frames[1].Find("line") && frames[1].Find("line")->AsInt() == 0);
+    CHECK(frames[1].Find("source") == nullptr);
+    // Frame 2 preserved normal line 99
+    CHECK(frames[2].Find("line") && frames[2].Find("line")->AsInt() == 99);
+    CHECK(frames[2].Find("source") != nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -2745,6 +2913,8 @@ int main() {
         {"Agent: ARM64EC soft-step onto user BP reports Breakpoint & re-arms prior BP (B42)", TestAgent_Arm64SoftStepPreservesCoLocatedUserBpB42},
         {"Agent: ARM64EC soft-step outside loaded modules stays native BRK (no TF) (B43)", TestAgent_Arm64SoftStepOutsideModulesStaysNativeB43},
         {"ARM64: LDXR..STXR with many exit branches keeps post-STXR fallthrough (B44)", TestArm64_LdxrStxrManyExitBranchesKeepsFallthroughB44},
+        {"Adapter: ARM64EC StepOver callee fallback unwinds return addr instead of [SP] (B45)", TestAdapter_Arm64StepOverCalleeUsesUnwindNotSpB45},
+        {"Adapter: stackTrace hides MSVC 0xF00F00/0xFEEFEE lines & snaps to prior line (B46)", TestAdapter_StackTraceHidesMsvcHiddenLinesB46},
     };
 
     int passed = 0;

@@ -26,6 +26,7 @@ Optional Android settings:
     VALK_ANDROID_DRIVE_C         container drive_c path (default: <app data>/files/imagefs/home/xuser/.wine/drive_c)
     ANDROID_SERIAL               standard adb device selector
 """
+import atexit
 import os
 import shlex
 import subprocess
@@ -211,10 +212,44 @@ def deploy_android(force=False):
 
 
 _BOOT_LOCK = threading.Lock()
+_FWD_LOCK = threading.Lock()
+_CREATED_FORWARDS = set()
+
+
+def _add_forward(port):
+    adb("forward", f"tcp:{port}", f"tcp:{port}")
+    with _FWD_LOCK:
+        _CREATED_FORWARDS.add(port)
+
+
+def _remove_forward(port):
+    adb("forward", "--remove", f"tcp:{port}", check=False)
+    with _FWD_LOCK:
+        _CREATED_FORWARDS.discard(port)
+
+
+def _cleanup_created_forwards():
+    with _FWD_LOCK:
+        ports = list(_CREATED_FORWARDS)
+        _CREATED_FORWARDS.clear()
+    for p in ports:
+        try:
+            adb("forward", "--remove", f"tcp:{p}", check=False, timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+atexit.register(_cleanup_created_forwards)
 
 
 def _require_bootstrap():
+    # Only record BOOTSTRAP_PORT for atexit cleanup if this run created the forward.
+    existing = adb("forward", "--list", check=False)
+    had_fwd = f"tcp:{BOOTSTRAP_PORT}" in existing
     adb("forward", f"tcp:{BOOTSTRAP_PORT}", f"tcp:{BOOTSTRAP_PORT}")
+    if not had_fwd:
+        with _FWD_LOCK:
+            _CREATED_FORWARDS.add(BOOTSTRAP_PORT)
     if not device_listening(BOOTSTRAP_PORT):
         raise RuntimeError(
             f"No bootstrap agent listening on the device port {BOOTSTRAP_PORT}. In Winlator run: "
@@ -297,19 +332,22 @@ class _AndroidAgent(_Handle):
     def __init__(self, port, ready_timeout=20.0):
         self.port = port
         self._stopped = False
-        adb("forward", f"tcp:{port}", f"tcp:{port}")
-        android_spawn(WINE_AGENT_DIR_WIN + r"\dbg_agent.exe", ["--console", "--port", str(port)])
-        deadline = time.time() + ready_timeout
-        while time.time() < deadline:
-            if device_listening(port):
-                return
-            time.sleep(0.2)
-        # Triage: is the agent running at all (bind failed / still starting), and who holds the port?
-        procs = adb_shell(f"ps -A -o PID,STAT,ARGS | grep -i 'dbg_agent' | grep -v grep", check=False).strip()
-        socks = adb_shell(f"ss -tanp 2>/dev/null | grep ':{port} '", check=False).strip()
-        self.stop()
-        raise RuntimeError(f"Android Winlator agent failed to listen on port {port}; "
-                           f"agents: [{procs or 'none'}]; sockets on port: [{socks or 'none'}]")
+        _add_forward(port)
+        try:
+            android_spawn(WINE_AGENT_DIR_WIN + r"\dbg_agent.exe", ["--console", "--port", str(port)])
+            deadline = time.time() + ready_timeout
+            while time.time() < deadline:
+                if device_listening(port):
+                    return
+                time.sleep(0.2)
+            # Triage: is the agent running at all (bind failed / still starting), and who holds the port?
+            procs = adb_shell(f"ps -A -o PID,STAT,ARGS | grep -i 'dbg_agent' | grep -v grep", check=False).strip()
+            socks = adb_shell(f"ss -tanp 2>/dev/null | grep ':{port} '", check=False).strip()
+            raise RuntimeError(f"Android Winlator agent failed to listen on port {port}; "
+                               f"agents: [{procs or 'none'}]; sockets on port: [{socks or 'none'}]")
+        except BaseException:
+            self.stop()
+            raise
 
     def poll(self):
         if self._stopped:
@@ -321,7 +359,7 @@ class _AndroidAgent(_Handle):
             return
         self._stopped = True
         _pkill(rf"dbg_agent[.]exe.* --port {self.port}$")
-        adb("forward", "--remove", f"tcp:{self.port}", check=False)
+        _remove_forward(self.port)
 
 
 class _AndroidHost(_Handle):

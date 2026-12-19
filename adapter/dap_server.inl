@@ -955,11 +955,46 @@ void DapServerT<Traits>::HandleStackTrace(int64_t seq, const Json& args) {
     }
 
     auto unwound = m_symbols.UnwindStack(pid, regs, MakeReadMemForPid(pid), maxFrames);
+    struct DisplayLoc {
+        bool valid = false;
+        std::string file;
+        uint32_t line = 0;
+    };
+    std::vector<DisplayLoc> displayLocs;
+    displayLocs.reserve(unwound.size());
+    for (const auto& uf : unwound) {
+        DisplayLoc dl{};
+        dl.valid = uf.loc.valid;
+        dl.file = uf.loc.sourceFile;
+        dl.line = uf.loc.line;
+        if (dl.valid && dap_detail::IsHiddenLine(dl.line)) {
+            // B46: never show MSVC hidden sentinel lines (0xF00F00 / 0xFEEFEE) in stackTrace.
+            // Snap to the nearest preceding real line in the same function, or omit source/line.
+            dl.valid = false;
+            dl.file.clear();
+            dl.line = 0;
+            if constexpr (requires { m_symbols.FindPreviousRealLine(pid, uint64_t{}, uint64_t{}, dl.file, dl.line); }) {
+                const uint64_t queryVA = (uf.scopeVA != 0) ? uf.scopeVA : uf.rip;
+                std::string prevFile;
+                uint32_t prevLine = 0;
+                if (m_symbols.FindPreviousRealLine(pid, queryVA, uf.loc.funcStartVA, prevFile, prevLine) &&
+                    !prevFile.empty() && prevLine != 0 && !dap_detail::IsHiddenLine(prevLine)) {
+                    dl.file = std::move(prevFile);
+                    dl.line = prevLine;
+                    dl.valid = true;
+                }
+            }
+        }
+        displayLocs.push_back(std::move(dl));
+    }
+
     Json framesArr = Json::MakeArray();
 
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
-        for (const auto& uf : unwound) {
+        for (size_t i = 0; i < unwound.size(); ++i) {
+            const auto& uf = unwound[i];
+            const auto& dl = displayLocs[i];
             uint32_t fid = m_nextFrameId++;
             CachedFrame cf{};
             cf.frameId = fid;
@@ -975,13 +1010,13 @@ void DapServerT<Traits>::HandleStackTrace(int64_t seq, const Json& args) {
             Json jf = Json::MakeObject();
             jf["id"] = fid;
             jf["name"] = uf.loc.functionName.empty() ? dap_detail::Hex64(uf.rip) : uf.loc.functionName;
-            jf["line"] = uf.loc.valid ? static_cast<int64_t>(uf.loc.line) : int64_t(0);
-            jf["column"] = uf.loc.valid ? int64_t(1) : int64_t(0);
+            jf["line"] = dl.valid ? static_cast<int64_t>(dl.line) : int64_t(0);
+            jf["column"] = dl.valid ? int64_t(1) : int64_t(0);
             jf["instructionPointerReference"] = dap_detail::Hex64(uf.rip);
-            if (uf.loc.valid) {
+            if (dl.valid) {
                 Json src = Json::MakeObject();
-                src["name"] = std::filesystem::path(uf.loc.sourceFile).filename().string();
-                src["path"] = uf.loc.sourceFile;
+                src["name"] = std::filesystem::path(dl.file).filename().string();
+                src["path"] = dl.file;
                 jf["source"] = std::move(src);
             }
             framesArr.PushBack(std::move(jf));
@@ -1826,24 +1861,40 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
             } else if (curStep == StepMode::StepOver) {
                 bool hasStartLine = !startFile.empty() && startLine != 0;
                 if (hasStartLine) {
-                    bool enteredCallee = (Arch::GetSp(regs) < startRsp) &&
-                                         (loc.funcStartVA != startFuncVA || !loc.valid ||
-                                          (startFuncVA != 0 && Arch::GetIp(regs) == startFuncVA));
-                    if (enteredCallee) {
-                        std::vector<uint8_t> retBuf;
-                        if (m_client->ReadMemory(stepPid, Arch::GetSp(regs), 8, retBuf) && retBuf.size() == 8) {
-                            uint64_t retAddr = 0;
-                            std::memcpy(&retAddr, retBuf.data(), 8);
-                            uint32_t bpId = 0;
-                            if (retAddr != 0 && m_client->SetBreakpoint(stepPid, retAddr, true, bpId)) {
-                                {
-                                    std::lock_guard<std::mutex> lk(m_stateMtx);
-                                    m_tempStepBpAddr = retAddr;
+                    bool outsideStartFunc = (loc.funcStartVA != startFuncVA || !loc.valid ||
+                                             (startFuncVA != 0 && Arch::GetIp(regs) == startFuncVA));
+                    bool enteredCallee = (Arch::GetSp(regs) < startRsp) && outsideStartFunc;
+                    bool checkArm64EntryCallee = (Arch::GetSp(regs) == startRsp) && outsideStartFunc;
+                    if (enteredCallee || checkArm64EntryCallee) {
+                        // B45: Unwind 2 frames to locate the return address (handles ARM64EC where BL uses LR
+                        // instead of [SP], as well as x64 callees that already adjusted SP in their prolog).
+                        uint64_t retAddr = 0;
+                        bool isArm64 = false;
+                        auto frames = m_symbols.UnwindStack(stepPid, regs, MakeReadMemForPid(stepPid), 2);
+                        if (!frames.empty()) {
+                            isArm64 = frames[0].arm64;
+                            if (frames.size() >= 2 && frames[1].rip != 0) {
+                                if (enteredCallee ||
+                                    (isArm64 && startFuncVA != 0 && frames[1].loc.funcStartVA == startFuncVA)) {
+                                    retAddr = frames[1].rip;
                                 }
-                                ClearStoppedCaches();
-                                m_client->Continue(stepTid);
-                                return;
                             }
+                        }
+                        if (retAddr == 0 && enteredCallee && !isArm64) {
+                            std::vector<uint8_t> retBuf;
+                            if (m_client->ReadMemory(stepPid, Arch::GetSp(regs), 8, retBuf) && retBuf.size() == 8) {
+                                std::memcpy(&retAddr, retBuf.data(), 8);
+                            }
+                        }
+                        uint32_t bpId = 0;
+                        if (retAddr != 0 && m_client->SetBreakpoint(stepPid, retAddr, true, bpId)) {
+                            {
+                                std::lock_guard<std::mutex> lk(m_stateMtx);
+                                m_tempStepBpAddr = retAddr;
+                            }
+                            ClearStoppedCaches();
+                            m_client->Continue(stepTid);
+                            return;
                         }
                     }
 

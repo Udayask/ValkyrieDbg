@@ -44,6 +44,8 @@ public:
 
     // Address -> source/function lookup
     SourceLocation ResolveAddress(uint32_t pid, uint64_t va);
+    bool FindPreviousRealLine(uint32_t pid, uint64_t va, uint64_t funcStartVA,
+                              std::string& outFile, uint32_t& outLine);
     bool GetLineRangeForAddress(uint32_t pid, uint64_t va, uint64_t& outStartVA, uint64_t& outEndVA,
                                 std::string& outFile, uint32_t& outLine);
 
