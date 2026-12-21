@@ -223,7 +223,7 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 
 ## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — proposed, for review
 
-Status: design only, nothing implemented yet. Review it against the code before implementation starts. §7.6 lists the assumptions most worth verifying. §7.7 records the first real agent-driven debugging session (2026-12) and the changes it calls for; those changes are folded into §7.3 and marked **(§7.7)**.
+Status: design only, nothing implemented yet. Review it against the code before implementation starts. §7.6 lists the assumptions most worth verifying. §7.7 records the first real agent-driven debugging session (2026-12) and the changes it calls for; those changes are folded into §7.3 and marked **(§7.7)**. §7.8 covers how the server reports ValkyrieDbg's own failures, so another agent can fix them.
 
 ### 7.1 Context
 ValkyrieDbg already runs headless:
@@ -511,6 +511,7 @@ valkyrie-debug/
   skills/valkyrie-debug/SKILL.md  the §7.7 workflow: list_modules/matched check, text-anchored BpSpecs,
                                   run_and_collect vs. step, bounded runs, evaluator limits, debug_stop
   skills/valkyrie-debug/setup.md  first-run: adapter path, adb serial, `adb forward tcp:47110`, profiles file
+  skills/valkyrie-triage/SKILL.md the fixing agent's workflow for §7.8 issue bundles (run in this repo)
   hooks/hooks.json                optional PreToolUse on mcp__valkyrie__debug_launch: check the adb forward
                                   exists (`adb forward --list`), so a missing forward is reported before a launch
 ```
@@ -532,7 +533,8 @@ valkyrie-debug/
   - `run_and_collect`;
   - `BpSpec.text`;
   - unbound-breakpoint reasons;
-  - the exit summary.
+  - the exit summary;
+  - debugger-fault reporting (§7.8; DAP replay is P1).
 - **P1:**
   - `list_modules` with PDB match state, plus the adapter symbol-state change;
   - adapter `readMemory` and `read_memory`;
@@ -543,6 +545,127 @@ valkyrie-debug/
   - `agent busy` diagnosis;
   - `run_to_line`;
   - plugin packaging. Do it once the P0 tool surface is stable, so the skill text doesn't churn.
+
+### 7.8 Reporting debugger faults back to ValkyrieDbg (proposed, P0)
+ValkyrieDbg is new. An agent using it to debug *another* project (d3druntime) will hit ValkyrieDbg bugs, and it is badly placed to notice them:
+- It trusts whatever the debugger shows, the same way a person trusts VS.
+- When something fails, it works around it and moves on. In the field session (§7.7), the evaluator failure became a guess, and a breakpoint that never bound cost several runs before the cause was found.
+
+Workarounds like these leave no record, so the debugger never gets fixed. The MCP server must therefore:
+1. tell the user which debug scenario didn't work, at the time it happens;
+2. leave a self-contained report that a *different* agent, working in this repo, can reproduce and fix without the original session.
+
+The agent doing the debugging only reports. It doesn't try to fix ValkyrieDbg in the middle of someone else's investigation.
+
+#### Classification
+Every failure is put into one class. Only the first two produce a fix report.
+
+| Class | Meaning | Examples | Goes to |
+|---|---|---|---|
+| `debugger_bug` | ValkyrieDbg did the wrong thing | Adapter crash or hang; a step that never completes; a stop on a line other than the breakpoint's; a value that contradicts the target's own log; a breakpoint that is verified but has the wrong address | An issue report |
+| `limitation` | The feature is missing, not broken | No unary `*`; no `readMemory`; no data breakpoints | An issue report, marked `limitation`, used as feature requests |
+| `environment` | The setup is wrong; the user fixes it | Agent not reachable; `adb forward` missing; agent busy; PDB mismatch from a stale deploy; module not loaded | Told to the user with the fix hint. No report |
+| `target` | The debuggee itself misbehaved | Access violation in target code; target exits early | Part of the investigation (exit summary). No report |
+
+The split between `debugger_bug` and `environment` decides who fixes what. When unsure, file `debugger_bug` with `confidence: "suspected"`. A wrong report costs a triage step, but a missing one means the bug stays.
+
+#### Detection
+- **Automatic** (the server files these without being asked; the report has `auto: true`):
+  - the adapter process exits, or its stdout closes, while a session is live;
+  - a DAP request gets no response within its timeout (a hang, unlike a `running` target);
+  - a DAP error response to a request the server built (not a user typo like a bad expression);
+  - `agent connection lost` while the session is live (B47's `terminated` without `exited`);
+  - flight-recorder `err` records, and `warn` records from the `step` / `bp` / `pdb` components, in the session's `session_*.jsonl`; also the agent's `soft_step_arm_failed` and `soft_step_undecodable` diags;
+  - cheap invariant checks done after each stop:
+    - a breakpoint stop whose `frame.line` isn't one of the bound lines of the breakpoints that are set;
+    - a `step_over` that ends in a different function without the original frame returning;
+    - frame 0 `ip` outside every loaded module;
+    - `evaluate(name)` failing for a name that `get_locals` lists in the same frame.
+- **Reported by the agent:** `report_debugger_issue`, for anything semantic the server can't check:
+  - a value that contradicts a log line or the code;
+  - a skipped line;
+  - a missing frame;
+  - a wrong variable type;
+  - a tool that returned success but plainly did nothing.
+
+  The tool descriptions and the plugin skill tell the agent to report *before* working around the problem. They also tell it to re-run the scenario once if that's cheap, and to record `reproduced: n/m`.
+
+#### What every tool result carries
+- When a report is filed (by either route), the result of the tool call that caused it gains a field:
+
+  ```json
+  "debugger_issue": {"id": "VDI-20261221-003", "class": "debugger_bug", "confidence": "suspected", "summary": "step_over did not return after 30 s on ARM64EC frame MyD3D12Device::Initialize", "report": "%LocalAppData%\\ValkyrieDbg\\issues\\VDI-20261221-003\\"}
+  ```
+
+- The agent must tell the user in its next message, in one line, for example: *"ValkyrieDbg issue VDI-20261221-003 recorded: step_over hung on an ARM64EC frame; I continued with breakpoints instead."*
+- The user then knows two things: that part of the conclusion rests on a workaround, and that there is something to hand to the debugger's maintainers.
+- `session_status` lists the session's issues, and `debug_stop` repeats them in its summary, so none is lost when a turn ends early.
+
+#### The report bundle
+The bundle is written to `%LocalAppData%\ValkyrieDbg\issues\<id>\`, next to the flight-recorder logs. It is written at the time of the failure, because the recorder keeps only the last 10 sessions (`PruneOldSessions`).
+
+| File | Content |
+|---|---|
+| `issue.md` | Written for the fixing agent, with these sections: summary; expected vs. observed; class and confidence; `reproduced: n/m`; **scenario**; **steps** (the tool calls, in order); **versions**; **suspect code**. |
+| `tool_calls.jsonl` | Every MCP tool call and result in the session, with sequence numbers and `t_ms`. The server keeps this log anyway. |
+| `dap.jsonl` | Every DAP request, response and event the server exchanged with the adapter: a tap on `DapClient` send/receive, a ring of the last 5,000 messages. |
+| `flight/session_*.jsonl` | A copy of this adapter's flight-recorder session, found by the adapter pid in the file name. If the adapter is alive, the server first asks it to flush: close stdin rather than `terminate()`, since a terminated adapter loses its unflushed tail (CLAUDE.md triage note). |
+| `launch.json`, `breakpoints.json`, `modules.json` | The resolved launch arguments (with the profile expanded), the breakpoint map with bound lines, and a `list_modules` snapshot. |
+| `stop.json` | At the failure, if stopped: StopSummary, `get_stack`, top-frame locals and registers. |
+| `android/` (optional) | Only with `--android-triage` and with `adb` on the PATH: `adb shell` `/proc/<pid>/task/*/{wchan,syscall}` for the agent and target, the standard way to diagnose a phone hang (CLAUDE.md). |
+
+The `issue.md` sections in more detail:
+- **Scenario:** host (local, WSL2 Wine or Winlator); target arch; frame kind (x64, ARM64EC or native ARM64); FEX or not; `followChildren`; target exe and DLLs.
+- **Versions:** adapter, agent (from `agent_info`), protocol, and the git commit for a dev build.
+- **Suspect code:** taken from a symptom → file table kept in the server, for example:
+  - step → `StartLineStep` / `ArmSingleStep`;
+  - evaluate → `EvaluateExpression`;
+  - binding → `FindPdbCandidates`;
+  - stack → `UnwindOneFrame`.
+
+The bundle stays on the machine. It contains target paths, source excerpts and memory values from the user's project. Nothing is uploaded; the user decides what to share. `tools/analyze_log.py` accepts the bundle directory, just as it accepts an Export Diagnostics zip.
+
+#### Tools (added to the §7.3 table)
+| Tool | Args | Does / returns |
+|---|---|---|
+| `report_debugger_issue` | `summary, expected, observed, class="debugger_bug", confidence="suspected", reproduced=None, related_calls=[seq]` | Writes the bundle and fills in everything the agent didn't give: scenario, versions, logs and snapshot. Returns `{id, path}`. It never fails the session. |
+| `list_debugger_issues` | `status=None, since=None` | Lists `{id, class, summary, status, created}` from the issues directory. Used by the fixing agent, and by the user asking "what broke?". |
+
+#### Handing a report to the fixing agent
+- **Status.** Each bundle has a `status` file: `open`, `triaged`, `fixed <commit> B<n>`, `wontfix <reason>`, or `dup <id>`. The fixing agent updates it; the reporting agent never does.
+- **The fixing agent's workflow** goes in a second plugin skill, `valkyrie-triage`, run in this repo. It is also summarized in CLAUDE.md:
+  1. Read `issue.md`, then `python tools\analyze_log.py <bundle>\flight`.
+  2. Re-classify. An `environment` problem that was filed as a bug is closed with a better message in the server's classifier. That is a fix too.
+  3. Reproduce on this repo's own targets first (`test_host` / `fake_d3d12` modes, adding a mode if needed). Fall back to the reported scenario (e.g. SimpleTri12 on the phone) only when the bug depends on it.
+  4. Write the regression first:
+     - adapter or decoder logic → `tests/unit_tests.cpp`;
+     - end-to-end behaviour → a `tools/tests_extended.py` case;
+     - phone-only behaviour → the wine tier.
+  5. Fix it, give it the next **B number**, and record it in the existing style: a §4 invariant item, plus a § section for anything non-trivial (as with §9 B47). Bump the version and set `status: fixed <commit> B<n>`.
+- **DAP replay (P1):** `tools/replay_dap.py <bundle>\dap.jsonl --adapter <path>`.
+  - It re-sends the recorded requests to a fresh adapter in order.
+  - Before each request it waits for the event that preceded it in the recording.
+  - It works against the same target, so the fixing agent can reproduce the failure without the reporting agent's reasoning.
+  - Timing-dependent bugs may not replay. The report says when replay was tried and failed.
+
+#### The field session, re-read with this design
+- The `*job.syncObj->m_pMirror` failure would have been filed as a `limitation` (VDI-…-001). It is in §7.3 now only because a person collected the field notes.
+- The breakpoint stuck at "Pending target DLL load" would have been classified as `environment` (stale DLL, `pdb mismatch`). It would have been told to the user straight away, with no report and no lost runs.
+
+#### Files, verification, priority
+- **Files:**
+  - `tools/valkyrie_mcp.py` (classifier, invariant checks, bundle writer, DAP tap, two tools);
+  - `tools/replay_dap.py` (P1);
+  - `tools/analyze_log.py` (accept a bundle dir);
+  - `CLAUDE.md` (triage workflow);
+  - the plugin's `skills/valkyrie-triage/SKILL.md`.
+- **Verification** (new §7.5 cases):
+  - kill `dbg_adapter.exe` during a stop → the next tool result carries `debugger_issue` with `auto: true`, and the bundle has the flight log, `dap.jsonl` and `stop.json`;
+  - kill the local agent → an auto report whose class matches B47;
+  - `report_debugger_issue` with minimal args → a complete `issue.md`;
+  - `adb forward --remove` before launch → `environment`, and no bundle;
+  - replay a recorded local session → the same stop sequence.
+- **Priority:** P0, together with the live session. The server's first users are also its first testers, and without this their findings are lost.
 
 ---
 
