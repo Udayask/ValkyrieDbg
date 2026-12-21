@@ -16,6 +16,10 @@
 #include <thread>
 #include <vector>
 #include <windows.h>
+#include <tlhelp32.h>
+
+#include <algorithm>
+#include <map>
 
 extern "C" uint32_t D3D12SharedUtilCompute(uint32_t x);
 
@@ -843,6 +847,214 @@ extern "C" FAKE_D3D12_API uint64_t __cdecl FakeD3D12ProfRun(const char* scenario
         return sink;
     }
 
+    return 0;
+}
+
+// -----------------------------------------------------------------------------
+// ValkyrieProf Phase 0, spike 5 (HANDOFF §8.7): a timer sampler without a debugger. SuspendThread ->
+// GetThreadContext -> ResumeThread per thread at `rateHz`, recording where each RIP lands. Lives in this DLL so
+// that it runs as native ARM64EC code with the ARM64EC build (like the ARM64EC agent) and emulated with the x64
+// build (like the x64 agent). pid 0 = this process.
+// -----------------------------------------------------------------------------
+namespace {
+
+struct ProbeModule {
+    uint64_t base = 0;
+    uint64_t end = 0;
+    std::string name;
+};
+
+std::vector<ProbeModule> ProbeSnapshotModules(DWORD pid) {
+    std::vector<ProbeModule> mods;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return mods;
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    for (BOOL ok = Module32FirstW(snap, &me); ok; ok = Module32NextW(snap, &me)) {
+        char name[MAX_PATH * 2] = {};
+        WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, name, sizeof(name), nullptr, nullptr);
+        const uint64_t b = reinterpret_cast<uint64_t>(me.modBaseAddr);
+        mods.push_back(ProbeModule{b, b + me.modBaseSize, name});
+    }
+    CloseHandle(snap);
+    return mods;
+}
+
+struct ProbeThreadStats {
+    DWORD tid = 0;
+    HANDLE h = nullptr;
+    uint64_t attempts = 0, suspendFail = 0, ctxFail = 0, resumeFail = 0, ripZero = 0, sameAsPrev = 0;
+    uint64_t lastRip = 0;
+    std::vector<double> latUs;                       // Suspend .. Resume
+    std::map<std::string, uint64_t> byModule;        // module name (or "<outside modules>") -> samples
+    std::map<std::pair<std::string, uint64_t>, uint64_t> byRva;  // (module, RVA) -> samples
+    bool exited = false;
+};
+
+} // namespace
+
+extern "C" FAKE_D3D12_API int __cdecl FakeD3D12ProbeSample(uint32_t pid, const uint32_t* tids, uint32_t tidCount,
+                                                          uint32_t durationMs, uint32_t rateHz,
+                                                          const char* outPath) {
+    const DWORD self = GetCurrentProcessId();
+    const DWORD target = pid ? pid : self;
+    FILE* out = outPath ? std::fopen(outPath, "w") : nullptr;
+    if (!out) return 1;
+#if defined(_M_ARM64EC)
+    const char* sampler = "arm64ec";
+#elif defined(_M_X64)
+    const char* sampler = "x64";
+#else
+    const char* sampler = "other";
+#endif
+    std::fprintf(out, "probe_sample sampler=%s pid=%lu target=%lu duration_ms=%u rate_hz=%u\n", sampler,
+                 static_cast<unsigned long>(self), static_cast<unsigned long>(target), durationMs, rateHz);
+    std::fflush(out);
+
+    std::vector<DWORD> want;
+    if (tids && tidCount) {
+        want.assign(tids, tids + tidCount);
+    } else {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+                if (te.th32OwnerProcessID == target && te.th32ThreadID != GetCurrentThreadId()) {
+                    want.push_back(te.th32ThreadID);
+                }
+            }
+            CloseHandle(snap);
+        }
+    }
+    std::vector<ProbeThreadStats> ts;
+    for (DWORD tid : want) {
+        ProbeThreadStats st{};
+        st.tid = tid;
+        st.h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+        std::fprintf(out, "thread tid=%lu open=%s err=%lu\n", static_cast<unsigned long>(tid),
+                     st.h ? "ok" : "FAILED", st.h ? 0ul : static_cast<unsigned long>(GetLastError()));
+        if (st.h) ts.push_back(std::move(st));
+    }
+    std::fflush(out);
+    const std::vector<ProbeModule> mods = ProbeSnapshotModules(target);
+    for (const auto& m : mods) {
+        std::fprintf(out, "module %s base=0x%llx size=0x%llx\n", m.name.c_str(),
+                     static_cast<unsigned long long>(m.base), static_cast<unsigned long long>(m.end - m.base));
+    }
+    std::fflush(out);
+    if (ts.empty()) {
+        std::fclose(out);
+        return 2;
+    }
+
+    LARGE_INTEGER freq{}, now{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    const double ticksPerUs = static_cast<double>(freq.QuadPart) / 1e6;
+    const int64_t period = rateHz ? static_cast<int64_t>(freq.QuadPart / rateHz) : freq.QuadPart / 1000;
+    const int64_t start = now.QuadPart;
+    const int64_t end = start + static_cast<int64_t>(freq.QuadPart) * durationMs / 1000;
+    int64_t next = start;
+    int64_t lastProgress = start;
+    size_t rr = 0;
+    uint64_t total = 0;
+    double worstUs = 0.0;
+
+    while (true) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= end) break;
+        if (now.QuadPart < next) {
+            // Sleep(1) can take a 15.6 ms timer tick (Windows default), so only sleep for long gaps.
+            if (next - now.QuadPart > freq.QuadPart / 500) Sleep(1);
+            else SwitchToThread();
+            continue;
+        }
+        next += period;
+        if (next < now.QuadPart - period * 10) next = now.QuadPart;  // fell far behind: don't burst
+
+        ProbeThreadStats& st = ts[rr++ % ts.size()];
+        if (st.exited) continue;
+        DWORD code = 0;
+        if (GetExitCodeThread(st.h, &code) && code != STILL_ACTIVE) {
+            st.exited = true;
+            continue;
+        }
+        ++st.attempts;
+        ++total;
+        LARGE_INTEGER t0{}, t1{};
+        QueryPerformanceCounter(&t0);
+        if (SuspendThread(st.h) == static_cast<DWORD>(-1)) {
+            ++st.suspendFail;
+            continue;
+        }
+        alignas(16) CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        const BOOL got = GetThreadContext(st.h, &ctx);
+        if (ResumeThread(st.h) == static_cast<DWORD>(-1)) ++st.resumeFail;
+        QueryPerformanceCounter(&t1);
+        const double us = static_cast<double>(t1.QuadPart - t0.QuadPart) / ticksPerUs;
+        st.latUs.push_back(us);
+        worstUs = (std::max)(worstUs, us);
+        if (!got) {
+            ++st.ctxFail;
+            continue;
+        }
+        const uint64_t rip = ctx.Rip;
+        if (rip == 0) ++st.ripZero;
+        if (rip == st.lastRip) ++st.sameAsPrev;
+        st.lastRip = rip;
+        std::string modName = "<outside modules>";
+        uint64_t rva = rip;
+        for (const auto& m : mods) {
+            if (rip >= m.base && rip < m.end) {
+                modName = m.name;
+                rva = rip - m.base;
+                break;
+            }
+        }
+        ++st.byModule[modName];
+        ++st.byRva[{modName, rva & ~0xFull}];
+
+        if (t1.QuadPart - lastProgress > freq.QuadPart) {  // a heartbeat, so a wedged sampler is visible
+            lastProgress = t1.QuadPart;
+            std::fprintf(out, "progress t_ms=%.0f samples=%llu worst_us=%.0f\n",
+                         static_cast<double>(t1.QuadPart - start) / ticksPerUs / 1000.0,
+                         static_cast<unsigned long long>(total), worstUs);
+            std::fflush(out);
+        }
+    }
+
+    QueryPerformanceCounter(&now);
+    const double wallMs = static_cast<double>(now.QuadPart - start) / ticksPerUs / 1000.0;
+    std::fprintf(out, "summary wall_ms=%.0f samples=%llu achieved_hz=%.0f worst_us=%.0f\n", wallMs,
+                 static_cast<unsigned long long>(total), wallMs > 0 ? total * 1000.0 / wallMs : 0.0, worstUs);
+    for (auto& st : ts) {
+        std::sort(st.latUs.begin(), st.latUs.end());
+        auto pct = [&](double q) { return st.latUs.empty() ? 0.0 : st.latUs[static_cast<size_t>(q * (st.latUs.size() - 1))]; };
+        std::fprintf(out,
+                     "thread tid=%lu attempts=%llu suspend_fail=%llu ctx_fail=%llu resume_fail=%llu rip_zero=%llu "
+                     "same_as_prev=%llu exited=%d lat_us_p50=%.1f p95=%.1f p99=%.1f max=%.1f\n",
+                     static_cast<unsigned long>(st.tid), static_cast<unsigned long long>(st.attempts),
+                     static_cast<unsigned long long>(st.suspendFail), static_cast<unsigned long long>(st.ctxFail),
+                     static_cast<unsigned long long>(st.resumeFail), static_cast<unsigned long long>(st.ripZero),
+                     static_cast<unsigned long long>(st.sameAsPrev), st.exited ? 1 : 0, pct(0.5), pct(0.95),
+                     pct(0.99), st.latUs.empty() ? 0.0 : st.latUs.back());
+        for (const auto& [name, n] : st.byModule) {
+            std::fprintf(out, "  module %s samples=%llu\n", name.c_str(), static_cast<unsigned long long>(n));
+        }
+        std::vector<std::pair<uint64_t, std::pair<std::string, uint64_t>>> top;
+        for (const auto& [k, n] : st.byRva) top.push_back({n, k});
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (size_t i = 0; i < top.size() && i < 6; ++i) {
+            std::fprintf(out, "  top %s+0x%llx samples=%llu\n", top[i].second.first.c_str(),
+                         static_cast<unsigned long long>(top[i].second.second),
+                         static_cast<unsigned long long>(top[i].first));
+        }
+        CloseHandle(st.h);
+    }
+    std::fprintf(out, "done\n");
+    std::fclose(out);
     return 0;
 }
 

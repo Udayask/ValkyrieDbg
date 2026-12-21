@@ -1,5 +1,7 @@
 #include "fake_d3d12.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,74 @@ void TriggerBenignThreadNameException(const char* name) {
                        reinterpret_cast<ULONG_PTR*>(&info));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+// ValkyrieProf Phase 0, spikes 4 + 5 (HANDOFF §8.7, `--prof probe`). Workers name themselves (Wine forwards
+// thread names to /proc/<pid>/task/<tid>/comm, so adb sees which Linux tid each one is) and dump their own TEB,
+// to find the TEB offset that holds the Linux tid. FakeD3D12ProbeSample then samples them at 1 kHz.
+__declspec(noinline) void ProbeSpinX64(volatile LONG* stop, volatile uint64_t* sink) {
+    uint64_t acc = 0x9E3779B97F4A7C15ULL;
+    while (!*stop) {
+        for (int i = 0; i < 4096; ++i) {
+            acc = (acc ^ (acc >> 7)) * 0xff51afd7ed558ccdULL; // PROBE_SPIN_LINE
+        }
+        *sink = acc;
+    }
+}
+
+void ProbeNameThread(const char* name) {
+    using PfnSetDesc = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    auto setDesc = reinterpret_cast<PfnSetDesc>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"));
+    wchar_t wname[64] = {};
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, 64);
+    if (setDesc) setDesc(GetCurrentThread(), wname);
+    TriggerBenignThreadNameException(name);
+}
+
+struct ProbeSelf {
+    std::string label;
+    DWORD tid = 0;
+    uint64_t teb = 0, stackBase = 0, stackLimit = 0;
+    std::vector<uint8_t> tebBytes;
+};
+
+void ProbeRecordSelf(const char* label, ProbeSelf& out) {
+    const auto* teb = reinterpret_cast<const uint8_t*>(NtCurrentTeb());
+    const auto* tib = reinterpret_cast<const NT_TIB*>(teb);
+    out.label = label;
+    out.tid = GetCurrentThreadId();
+    out.teb = reinterpret_cast<uint64_t>(teb);
+    out.stackBase = reinterpret_cast<uint64_t>(tib->StackBase);
+    out.stackLimit = reinterpret_cast<uint64_t>(tib->StackLimit);
+    MEMORY_BASIC_INFORMATION mbi{};
+    size_t n = 0x1000;
+    if (VirtualQuery(teb, &mbi, sizeof(mbi))) {
+        const size_t avail = static_cast<size_t>(static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize - teb);
+        n = (std::min)(avail, static_cast<size_t>(0x3000));
+    }
+    out.tebBytes.assign(teb, teb + n);
+}
+
+// The [begin, end) RVA of `fn`'s .pdata entry in this image (follows a /INCREMENTAL jmp thunk).
+bool ProbePdataRange(const void* fn, uint32_t& begin, uint32_t& end) {
+    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    const auto* rf = reinterpret_cast<const IMAGE_RUNTIME_FUNCTION_ENTRY*>(base + dir.VirtualAddress);
+    const size_t n = dir.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
+    const auto* p = static_cast<const uint8_t*>(fn);
+    uint32_t rva = static_cast<uint32_t>(p - base);
+    if (p[0] == 0xE9) rva += 5 + *reinterpret_cast<const int32_t*>(p + 1);
+    for (size_t i = 0; i < n; ++i) {
+        if (rf[i].BeginAddress <= rva && rva < rf[i].EndAddress) {
+            begin = rf[i].BeginAddress;
+            end = rf[i].EndAddress;
+            return true;
+        }
+    }
+    return false;
 }
 
 void WorkerRecordLoop(IFakeD3D12Device* device, uint32_t workerId, int loops, bool infinite) {
@@ -78,6 +148,8 @@ int main(int argc, char** argv) {
     bool condLoop = false;
     std::string profScenario;
     uint32_t profDurationMs = 1000;
+    uint32_t profPid = 0;      // --prof probe-remote: the process to sample
+    std::string profOut = "."; // --prof probe*: folder for probe_teb_<pid>.txt / probe_sample_<pid>.txt
     int waitMs = 0;
     std::string echoArg;
     std::string pidFile;  // optional: write our Win32 PID here (used when stdout is unreachable, e.g. Winlator)
@@ -99,6 +171,10 @@ int main(int argc, char** argv) {
             condLoop = true;
         } else if (std::strcmp(argv[i], "--prof") == 0 && i + 1 < argc) {
             profScenario = argv[++i];
+        } else if (std::strcmp(argv[i], "--prof-pid") == 0 && i + 1 < argc) {
+            profPid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--prof-out") == 0 && i + 1 < argc) {
+            profOut = argv[++i];
         } else if (std::strcmp(argv[i], "--prof-ms") == 0 && i + 1 < argc) {
             profDurationMs = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--wait-ms") == 0 && i + 1 < argc) {
@@ -169,6 +245,80 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         FreeLibrary(dll);
         return 0;
+    }
+
+    if (profScenario == "probe" || profScenario == "probe-remote") {
+        using PfnProbe = int(__cdecl*)(uint32_t, const uint32_t*, uint32_t, uint32_t, uint32_t, const char*);
+        auto probe = reinterpret_cast<PfnProbe>(GetProcAddress(dll, "FakeD3D12ProbeSample"));
+        using PfnProfRun = uint64_t(__cdecl*)(const char*, uint32_t);
+        auto run = reinterpret_cast<PfnProfRun>(GetProcAddress(dll, "FakeD3D12ProfRun"));
+        if (!probe || !run) return 25;
+        const std::string me = std::to_string(GetCurrentProcessId());
+        const std::string samplePath = profOut + "\\probe_sample_" + me + ".txt";
+        const uint32_t dur = profDurationMs ? profDurationMs : 10000u;
+        if (profScenario == "probe-remote") {
+            const int rc = probe(profPid, nullptr, 0, dur, 1000, samplePath.c_str());
+            FreeLibrary(dll);
+            return rc;
+        }
+
+        volatile LONG stop = 0;
+        volatile uint64_t sink = 0;
+        HANDLE stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ProbeSelf selves[4];
+        std::atomic<int> ready{0};
+        ProbeRecordSelf("main", selves[0]);
+        std::thread tSpin([&] {
+            ProbeNameThread("probe_x64spin");
+            ProbeRecordSelf("x64spin", selves[1]);
+            ++ready;
+            ProbeSpinX64(&stop, &sink);
+        });
+        std::thread tHot([&] {
+            ProbeNameThread("probe_dllhot");
+            ProbeRecordSelf("dllhot", selves[2]);
+            ++ready;
+            while (!stop) sink = sink + run("hot", 200);
+        });
+        std::thread tWait([&] {
+            ProbeNameThread("probe_wait");
+            ProbeRecordSelf("wait", selves[3]);
+            ++ready;
+            WaitForSingleObject(stopEv, INFINITE);
+        });
+        while (ready.load() < 3) Sleep(5);
+
+        const std::string tebPath = profOut + "\\probe_teb_" + me + ".txt";
+        if (FILE* f = std::fopen(tebPath.c_str(), "w")) {
+            uint32_t b = 0, e = 0;
+            const bool havePdata = ProbePdataRange(reinterpret_cast<const void*>(&ProbeSpinX64), b, e);
+            std::fprintf(f, "probe_teb pid=%s exe_base=0x%llx dll_base=0x%llx spin_rva=[0x%x,0x%x) pdata=%d\n",
+                         me.c_str(), static_cast<unsigned long long>(reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr))),
+                         static_cast<unsigned long long>(reinterpret_cast<uint64_t>(dll)), b, e, havePdata ? 1 : 0);
+            for (const auto& ps : selves) {
+                std::fprintf(f, "thread label=%s tid=%lu teb=0x%llx stack_base=0x%llx stack_limit=0x%llx teb_bytes=%zu\n",
+                             ps.label.c_str(), static_cast<unsigned long>(ps.tid),
+                             static_cast<unsigned long long>(ps.teb), static_cast<unsigned long long>(ps.stackBase),
+                             static_cast<unsigned long long>(ps.stackLimit), ps.tebBytes.size());
+                for (size_t off = 0; off < ps.tebBytes.size(); off += 32) {
+                    std::fprintf(f, "teb %s %04zx ", ps.label.c_str(), off);
+                    for (size_t k = off; k < off + 32 && k < ps.tebBytes.size(); ++k) std::fprintf(f, "%02x", ps.tebBytes[k]);
+                    std::fprintf(f, "\n");
+                }
+            }
+            std::fclose(f);
+        }
+
+        const uint32_t tids[3] = {selves[1].tid, selves[2].tid, selves[3].tid};
+        const int rc = probe(0, tids, 3, dur, 1000, samplePath.c_str());
+        stop = 1;
+        SetEvent(stopEv);
+        tSpin.join();
+        tHot.join();
+        tWait.join();
+        CloseHandle(stopEv);
+        FreeLibrary(dll);
+        return rc;
     }
 
     if (!profScenario.empty()) {
