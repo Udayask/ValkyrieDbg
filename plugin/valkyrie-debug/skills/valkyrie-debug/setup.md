@@ -1,5 +1,19 @@
 # ValkyrieDbg MCP First-Run Setup
 
+## 0. Loading the plugin
+The plugin starts the MCP server from your ValkyrieDbg checkout (`scripts/run_mcp.py` runs `tools/valkyrie_mcp.py`).
+An installed plugin runs from a versioned copy, so it looks for the checkout in this order:
+1. the `VALKYRIEDBG_ROOT` environment variable (set it to the folder that contains `tools/` and `build/`);
+2. the plugin's own location, when it is loaded in place;
+3. the current directory and its parents.
+
+Inside the checkout, load it in place without installing:
+```powershell
+claude --plugin-dir plugin/valkyrie-debug
+```
+From another repository, set `VALKYRIEDBG_ROOT` first. If the `valkyrie` server fails to start, `/mcp` shows the
+launcher's message.
+
 ## 1. Adapter Binary Path
 The MCP server locates `dbg_adapter.exe` in this order:
 1. `--adapter <path>` CLI argument;
@@ -15,6 +29,9 @@ adb forward tcp:47110 tcp:47110
 adb forward --list
 ```
 Then launch `dbg_agent.exe` inside Winlator (prefer the native ARM64EC build on ARM64 devices) and pass `auto_start_agent: false` in your launch profile.
+The plugin's `PreToolUse` hook (`hooks/check_agent.py`) checks, before a `debug_launch`/`debug_attach` with
+`auto_start_agent: false` on `127.0.0.1`, that something listens on the port, and adds a note to the conversation if
+nothing does. It never blocks the call.
 
 ## 3. Project Launch Profiles (`.valkyrie/profiles.json`)
 Create `.valkyrie/profiles.json` in your target repository root (`${worktree}` expands automatically):

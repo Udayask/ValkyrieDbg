@@ -155,9 +155,45 @@ def _truncate_str(s: str, limit: int = 200) -> Tuple[str, bool]:
 class _AdapterFaultError(RuntimeError):
     """Raised when dbg_adapter.exe crashes or times out and an auto issue bundle has been filed."""
 
-    def __init__(self, message: str, issue: Dict[str, Any]) -> None:
+    def __init__(self, message: str, issue: Optional[Dict[str, Any]]) -> None:
         super().__init__(message)
-        self.issue = issue
+        self.issue = issue  # None while the server shuts down (nothing is filed then)
+
+
+class _DapUsageError(RuntimeError):
+    """A DAP error response that is a usage mistake or a known limitation, not a debugger bug (no issue bundle)."""
+
+    def __init__(self, message: str, error_class: str, hint: str) -> None:
+        super().__init__(message)
+        self.error_class = error_class
+        self.hint = hint
+
+
+def _fault_result(state: str, ex: "_AdapterFaultError") -> Dict[str, Any]:
+    res: Dict[str, Any] = {"state": state, "error": str(ex)}
+    if ex.issue is not None:
+        res["debugger_issue"] = ex.issue
+    return res
+
+
+# DAP error messages from dbg_adapter.exe that are not debugger bugs: (substring, class, hint for the caller).
+_DAP_NON_BUG_ERRORS: Tuple[Tuple[str, str, str], ...] = (
+    ("GetRegs failed", "usage",
+     "the thread is not stopped or the thread id is wrong (use list_threads, or wait_for_stop/pause first)"),
+    ("Cannot determine caller return address", "limitation",
+     "no caller frame to return to here (outermost frame, or a native ARM64 frame the unwinder can't walk)"),
+    ("No active process", "usage", "no process is being debugged"),
+)
+
+# §7.8 flight-recorder records that indicate a debugger fault. Everything else is routine or environment:
+# rpc_failed / rpc_slow (an agent RPC the adapter handles), line_step_budget_exhausted (the normal --step-timeout
+# stop), agent_connection_lost (reported by the B47 exit check), agent_connect_failed / auto_start_agent_failed /
+# agent_hello_failed / protocol_version_mismatch (launch errors, returned to the caller as environment), dap
+# `response` warnings (DAP error responses, classified in _dap_request), pdb_guid_mismatch (a stale PDB),
+# exception_break / debugger_only_exception (target exceptions) and launch_failed / attach_failed.
+_FLIGHT_FAULT_MSGS = frozenset({
+    "step_rpc_failed", "filtered_bp_step_lost", "bp_patch_failed", "soft_step_arm_failed", "soft_step_undecodable",
+})
 
 
 class ValkyrieMcpSession:
@@ -213,6 +249,9 @@ class ValkyrieMcpSession:
         self._session_mode: str = ""  # "launch" | "attach" | ""
         self._flight_scan_offset: int = 0
         self._seen_flight_warnings: set[str] = set()
+        self._auto_issue_keys: Dict[str, Dict[str, Any]] = {}  # per-session dedup of auto-filed issues
+        self._last_stop_summary: Optional[Dict[str, Any]] = None
+        self._shutting_down: bool = False
 
     # ------------------------------------------------------------------
     # Internal helpers (caller holds self._lock)
@@ -297,6 +336,7 @@ class ValkyrieMcpSession:
     def _clear_stop_cache(self) -> None:
         self._last_stop_body = None
         self._last_frames = []
+        self._last_stop_summary = None
 
     def _dap_request(self, command: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
         if not self._dap:
@@ -304,7 +344,7 @@ class ValkyrieMcpSession:
         try:
             resp = self._dap.request(command, arguments, timeout=timeout)
         except TimeoutError as ex:
-            issue = self._auto_file_issue(
+            issue = self._auto_fault(
                 summary=f"DAP request '{command}' timed out after {timeout}s",
                 expected=f"DAP response for {command}",
                 observed=str(ex),
@@ -314,7 +354,7 @@ class ValkyrieMcpSession:
         except (OSError, BrokenPipeError) as ex:
             if self._state in ("stopped", "running", "starting"):
                 self._state = "exited"
-                issue = self._auto_file_issue(
+                issue = self._auto_fault(
                     summary=f"dbg_adapter.exe exited unexpectedly during '{command}'",
                     expected=f"DAP response for {command}",
                     observed=f"{type(ex).__name__}: {ex}",
@@ -326,7 +366,7 @@ class ValkyrieMcpSession:
             msg = str(ex)
             if "EOF from dbg_adapter.exe" in msg and self._state in ("stopped", "running", "starting"):
                 self._state = "exited"
-                issue = self._auto_file_issue(
+                issue = self._auto_fault(
                     summary=f"dbg_adapter.exe exited unexpectedly during '{command}'",
                     expected=f"DAP response for {command}",
                     observed=msg,
@@ -339,8 +379,11 @@ class ValkyrieMcpSession:
                 "stackTrace", "scopes", "variables", "threads", "modules",
                 "continue", "next", "stepIn", "stepOut", "pause",
             }
+            for needle, err_class, hint in _DAP_NON_BUG_ERRORS:
+                if needle in msg:
+                    raise _DapUsageError(msg, err_class, hint) from ex
             if command in _server_built and self._state in ("stopped", "running", "starting"):
-                issue = self._auto_file_issue(
+                issue = self._auto_fault(
                     summary=f"DAP request '{command}' returned error response",
                     expected=f"successful DAP response for {command}",
                     observed=msg,
@@ -441,10 +484,14 @@ class ValkyrieMcpSession:
         reason = stop_body.get("reason", "stopped")
 
         frames: List[Dict[str, Any]] = []
+        auto_issues: List[Dict[str, Any]] = []
         if self._last_thread_id is not None and self._dap:
             try:
                 st = self._dap_request("stackTrace", {"threadId": self._last_thread_id, "levels": 20}, timeout=10.0)
                 frames = st.get("body", {}).get("stackFrames", [])
+            except _AdapterFaultError as ex:
+                if ex.issue is not None:
+                    auto_issues.append(ex.issue)
             except Exception:
                 frames = []
         self._last_frames = frames
@@ -497,55 +544,78 @@ class ValkyrieMcpSession:
         if unbound:
             summary["unbound_breakpoints"] = unbound
 
-        # §7.8 cheap post-stop invariant checks + flight-recorder warning scan
-        auto_issue: Optional[Dict[str, Any]] = None
-        if reason == "breakpoint" and top_line > 0 and self._bp_map:
-            bound_lines = {
-                (os.path.normcase(rec["file"]), int(b.get("line") or 0))
-                for rec in self._bp_map.values()
-                for b in rec.get("bound", [])
-                if b.get("verified")
-            }
-            if bound_lines and not self._func_bps and top_src:
-                src_text = "\n".join(summary["source"])
-                if (os.path.normcase(top_src), top_line) not in bound_lines and "__debugbreak" not in src_text:
-                    auto_issue = self._auto_file_issue(
-                        summary=f"Breakpoint stop at {os.path.basename(top_src)}:{top_line} did not match any bound BP line",
-                        expected=f"Stop on one of {sorted({ln for _, ln in bound_lines})}",
-                        observed=f"Stopped at {top_src}:{top_line}",
-                        suspect_hint="breakpoint",
-                    )
+        # §7.8 cheap post-stop invariant checks + flight-recorder fault scan. Each auto issue is filed once per session.
+        bp_issue = self._check_bp_stop_line(reason, top_src, top_line)
+        if bp_issue is not None:
+            auto_issues.append(bp_issue)
+        ip_issue = self._check_ip_in_modules(reason, top_frame.get("ip", ""))
+        if ip_issue is not None:
+            auto_issues.append(ip_issue)
+        auto_issues.extend(self._scan_flight_log_warnings())
+        if auto_issues:
+            summary["debugger_issue"] = auto_issues[0]
+            if len(auto_issues) > 1:
+                summary["debugger_issues"] = auto_issues
 
-        if auto_issue is None and top_frame.get("ip", "").startswith("0x"):
-            try:
-                ip_val = int(top_frame["ip"], 16)
-            except ValueError:
-                ip_val = 0
-            if ip_val != 0:
-                mods_for_ip = self._query_modules_raw()
-                ranges: List[Tuple[int, int]] = []
-                for m in mods_for_ip:
-                    ar = m.get("addressRange") or ""
-                    if "-" in ar:
-                        lo_s, hi_s = ar.split("-", 1)
-                        try:
-                            ranges.append((int(lo_s.strip(), 16), int(hi_s.strip(), 16)))
-                        except ValueError:
-                            pass
-                if ranges and not any(lo <= ip_val < hi for lo, hi in ranges):
-                    auto_issue = self._auto_file_issue(
-                        summary=f"Frame 0 IP {top_frame['ip']} is outside every loaded module",
-                        expected="Frame 0 IP inside a loaded module image range",
-                        observed=f"IP={top_frame['ip']} across {len(ranges)} loaded modules",
-                        suspect_hint="stack",
-                    )
-
-        if auto_issue is None:
-            auto_issue = self._scan_flight_log_warnings()
-        if auto_issue is not None:
-            summary["debugger_issue"] = auto_issue
-
+        self._last_stop_summary = summary
         return summary
+
+    def _check_bp_stop_line(self, reason: str, top_src: str, top_line: int) -> Optional[Dict[str, Any]]:
+        """A `breakpoint` stop must be on a bound BP line. The requested path and the PDB's source path can differ
+        (filename/path-suffix binding: worktrees, a DLL built on another machine), so match the file by name."""
+        if reason != "breakpoint" or top_line <= 0 or not top_src or not self._bp_map or self._func_bps:
+            return None
+        bound_lines = {
+            (os.path.basename(rec["file"]).lower(), int(b.get("line") or 0))
+            for rec in self._bp_map.values()
+            for b in rec.get("bound", [])
+            if b.get("verified")
+        }
+        if not bound_lines or (os.path.basename(top_src).lower(), top_line) in bound_lines:
+            return None
+        # A hard-coded __debugbreak()/DebugBreak() also stops with reason "breakpoint". Only flag the stop when the
+        # source line is readable and has none.
+        excerpt = self._read_source_excerpt(top_src, top_line, radius=0)
+        if not excerpt or "debugbreak" in excerpt[0].lower() or "int 3" in excerpt[0].lower():
+            return None
+        return self._auto_file_issue(
+            summary=f"Breakpoint stop at {os.path.basename(top_src)}:{top_line} did not match any bound BP line",
+            expected=f"Stop on one of {sorted(bound_lines)}",
+            observed=f"Stopped at {top_src}:{top_line}",
+            suspect_hint="breakpoint",
+            dedup_key=f"bp_line:{os.path.basename(top_src).lower()}:{top_line}",
+        )
+
+    def _check_ip_in_modules(self, reason: str, ip_ref: str) -> Optional[Dict[str, Any]]:
+        """After a breakpoint or step stop, frame 0 must be inside a loaded image. Not checked for exceptions or
+        pauses, where a wild IP, Wine's unix side or FEX-translated code are legitimate."""
+        if reason not in ("breakpoint", "step") or not ip_ref.startswith("0x"):
+            return None
+        try:
+            ip_val = int(ip_ref, 16)
+        except ValueError:
+            return None
+        if ip_val == 0:
+            return None
+        ranges: List[Tuple[int, int]] = []
+        for m in self._query_modules_raw():
+            try:
+                base = int(str(m.get("baseAddress") or m.get("addressRange") or "0"), 16)
+                size = int(m.get("imageSize") or 0)
+            except ValueError:
+                return None
+            if base == 0 or size <= 0:
+                return None  # an image of unknown size: can't tell
+            ranges.append((base, base + size))
+        if not ranges or any(lo <= ip_val < hi for lo, hi in ranges):
+            return None
+        return self._auto_file_issue(
+            summary=f"Frame 0 IP {ip_ref} is outside every loaded module after a {reason} stop",
+            expected="Frame 0 IP inside a loaded module image range",
+            observed=f"IP={ip_ref} across {len(ranges)} loaded modules",
+            suspect_hint="stack",
+            dedup_key=f"ip_outside:{reason}",
+        )
 
     def _build_exit_summary(self, file_b47: bool = True) -> Dict[str, Any]:
         if self._state == "exited" and self._last_exit_summary is not None:
@@ -565,14 +635,15 @@ class ValkyrieMcpSession:
         if unbound:
             res["unbound_breakpoints"] = unbound
         if file_b47 and (self._saw_connection_lost or not self._saw_exited_event):
-            issue = self._auto_file_issue(
+            issue = self._auto_fault(
                 summary="Lost connection to dbg_agent while session was live (B47)",
                 expected="Target runs to normal exit or user debug_stop",
                 observed="Received terminated without exited (agent connection lost)",
                 suspect_hint="connection",
             )
             res["connection_lost"] = True
-            res["debugger_issue"] = issue
+            if issue is not None:
+                res["debugger_issue"] = issue
         self._last_exit_summary = res
         return res
 
@@ -634,14 +705,15 @@ class ValkyrieMcpSession:
                 break
             except RuntimeError as ex:
                 if "EOF from dbg_adapter.exe" in str(ex):
-                    issue = self._auto_file_issue(
+                    issue = self._auto_fault(
                         summary="dbg_adapter.exe stdout closed unexpectedly while waiting for target",
                         expected="stopped, exited, or terminated DAP event",
                         observed=str(ex),
                         suspect_hint="connection",
                     )
                     res = self._build_exit_summary(file_b47=False)
-                    res["debugger_issue"] = issue
+                    if issue is not None:
+                        res["debugger_issue"] = issue
                     self._last_exit_summary = res
                     return res
                 raise
@@ -929,8 +1001,17 @@ class ValkyrieMcpSession:
         self._session_issues.append(record)
         return record
 
-    def _auto_file_issue(self, summary: str, expected: str, observed: str, suspect_hint: str = "") -> Dict[str, Any]:
-        return self._write_issue_bundle(
+    def _auto_file_issue(
+        self, summary: str, expected: str, observed: str, suspect_hint: str = "", dedup_key: str = ""
+    ) -> Optional[Dict[str, Any]]:
+        """File an auto-detected debugger_bug bundle. Returns None when the same issue was already filed this session
+        or the MCP server is shutting down (closing the adapter under a pending wait is not a debugger bug)."""
+        if self._shutting_down:
+            return None
+        key = dedup_key or summary
+        if key in self._auto_issue_keys:
+            return None
+        record = self._write_issue_bundle(
             summary=summary,
             expected=expected,
             observed=observed,
@@ -939,55 +1020,64 @@ class ValkyrieMcpSession:
             auto=True,
             suspect_hint=suspect_hint,
         )
+        self._auto_issue_keys[key] = record
+        return record
 
-    def _scan_flight_log_warnings(self) -> Optional[Dict[str, Any]]:
-        """§7.8: Scan new records in this adapter's flight-recorder log for err / step warn / soft-step failures."""
+    def _auto_fault(self, summary: str, expected: str, observed: str, suspect_hint: str = "") -> Optional[Dict[str, Any]]:
+        """Like _auto_file_issue, but returns the earlier record for a repeat (a fault error always names its bundle)."""
+        rec = self._auto_file_issue(summary, expected, observed, suspect_hint)
+        return rec if rec is not None else self._auto_issue_keys.get(summary)
+
+    def _scan_flight_log_warnings(self) -> List[Dict[str, Any]]:
+        """§7.8: Scan new records in this adapter's flight-recorder log for debugger faults (_FLIGHT_FAULT_MSGS)
+        and file one bundle per new fault kind."""
         if not self._adapter_pid or not os.path.isdir(self.log_dir):
-            return None
+            return []
         matches = sorted(
             glob.glob(os.path.join(self.log_dir, f"session_*_{self._adapter_pid}.jsonl")),
             key=os.path.getmtime,
             reverse=True,
         )
         if not matches:
-            return None
-        found: Optional[Tuple[str, str, Dict[str, Any]]] = None
+            return []
+        found: List[Dict[str, Any]] = []
         try:
-            with open(matches[0], "r", encoding="utf-8", errors="replace") as f:
+            with open(matches[0], "rb") as f:
                 f.seek(self._flight_scan_offset)
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    lvl = (rec.get("level") or "").lower()
-                    comp = (rec.get("comp") or "").lower()
-                    msg = rec.get("msg") or ""
-                    is_diag_fault = (
-                        (lvl == "err" and msg not in ("launch_failed", "attach_failed"))
-                        or (lvl == "warn" and comp == "step")
-                        or msg in ("soft_step_arm_failed", "soft_step_undecodable", "filtered_bp_step_lost")
-                    )
-                    if is_diag_fault:
-                        dedup_key = f"{comp}:{msg}"
-                        if dedup_key not in self._seen_flight_warnings:
-                            self._seen_flight_warnings.add(dedup_key)
-                            found = (comp, msg, rec)
-                self._flight_scan_offset = f.tell()
+                data = f.read()
         except OSError:
-            return None
-        if found is None:
-            return None
-        comp, msg, rec = found
-        return self._auto_file_issue(
-            summary=f"Flight recorder {rec.get('level')} in {comp}: {msg}",
-            expected="No flight-recorder errors or step warnings during debug session",
-            observed=json.dumps(rec.get("data") or rec)[:300],
-            suspect_hint=comp or msg,
-        )
+            return []
+        # Only consume complete lines: the adapter may be mid-write of the last record.
+        end = data.rfind(b"\n") + 1
+        self._flight_scan_offset += end
+        for raw in data[:end].splitlines():
+            try:
+                rec = json.loads(raw.decode("utf-8", errors="replace"))
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(rec, dict) or (rec.get("msg") or "") not in _FLIGHT_FAULT_MSGS:
+                continue
+            if (rec.get("lvl") or "").lower() not in ("warn", "err"):
+                continue
+            key = f"{(rec.get('comp') or '').lower()}:{rec.get('msg')}"
+            if key in self._seen_flight_warnings:
+                continue
+            self._seen_flight_warnings.add(key)
+            found.append(rec)
+        issues: List[Dict[str, Any]] = []
+        for rec in found:
+            comp = rec.get("comp") or ""
+            msg = rec.get("msg") or ""
+            issue = self._auto_file_issue(
+                summary=f"Flight recorder {rec.get('lvl')} in {comp}: {msg}",
+                expected="No debugger-fault records in the flight recorder during the session",
+                observed=json.dumps(rec.get("data") or rec)[:300],
+                suspect_hint=comp if comp != "agent" else msg,
+                dedup_key=f"flight:{comp}:{msg}",
+            )
+            if issue is not None:
+                issues.append(issue)
+        return issues
 
     # ------------------------------------------------------------------
     # Public tool implementations
@@ -1047,6 +1137,7 @@ class ValkyrieMcpSession:
             self._session_mode = "launch"
             self._flight_scan_offset = 0
             self._seen_flight_warnings.clear()
+            self._auto_issue_keys.clear()
             self._launch_time = time.monotonic()
             self._agent_info_line = ""
             self._last_exception = None
@@ -1173,6 +1264,7 @@ class ValkyrieMcpSession:
             self._session_mode = "attach"
             self._flight_scan_offset = 0
             self._seen_flight_warnings.clear()
+            self._auto_issue_keys.clear()
             self._launch_time = time.monotonic()
             self._agent_info_line = ""
             self._last_exception = None
@@ -1400,12 +1492,15 @@ class ValkyrieMcpSession:
                 # Stopped!
                 last_stop = ev
                 fr = ev.get("frame") or {}
-                hit_file = _norm_path(fr.get("file", ""))
+                # The stop reports the PDB's source path, which differs from the probe's path when it bound by file
+                # name or path suffix (worktrees, a DLL built elsewhere): match on the file name and the line.
+                hit_base = os.path.basename(fr.get("file", "")).lower()
                 hit_line = int(fr.get("line") or 0)
 
                 matched_probe = None
                 for ps in probe_states:
-                    if ps["active"] and ps["norm_file"] == hit_file and hit_line in (ps["line"], ps["actual_line"]):
+                    if (ps["active"] and os.path.basename(ps["file"]).lower() == hit_base
+                            and hit_line in (ps["line"], ps["actual_line"])):
                         matched_probe = ps
                         break
 
@@ -1539,9 +1634,17 @@ class ValkyrieMcpSession:
         with self._lock:
             if not self._dap:
                 return {"error": "No active debug session"}
+            if cmd in ("next", "stepIn", "stepOut") and self._state != "stopped":
+                return {"state": self._state, "error_class": "usage",
+                        "error": f"{cmd}: the target is not stopped (state={self._state}); call wait_for_stop or pause first"}
             tid = int(thread_id) if thread_id is not None else (self._last_thread_id or 0)
+            try:
+                self._dap_request(cmd, {"threadId": tid}, timeout=15.0)
+            except _DapUsageError as ex:
+                res = {"state": self._state, "error": str(ex), "error_class": ex.error_class, "hint": ex.hint}
+                self._record_tool_call(cmd, {"thread_id": tid, "timeout_s": timeout_s}, res)
+                return res  # the target did not move: keep the stop cache
             self._clear_stop_cache()
-            self._dap_request(cmd, {"threadId": tid}, timeout=15.0)
             self._state = "running"
             res = self._wait_control_event(timeout_s)
             self._record_tool_call(cmd, {"thread_id": tid, "timeout_s": timeout_s}, res)
@@ -1571,27 +1674,42 @@ class ValkyrieMcpSession:
                 return {"error": "run_to_line requires line or text"}
             target_line = int(target_line)
 
+            if self._state not in ("stopped", "running"):
+                return {"state": self._state, "error": f"run_to_line: no live target (state={self._state})"}
+
             key = _norm_path(file)
             prev_rec = self._bp_map.get(key)
             prev_specs: List[Dict[str, Any]] = list(prev_rec["specs"]) if prev_rec else []
-            had_same_line = any(int(sp.get("line") or 0) == target_line for sp in prev_specs)
-            merged_specs = list(prev_specs)
-            if not had_same_line:
-                merged_specs.append({"line": target_line})
+            # Always add our own unconditional BP, even when the line already holds one: a user BP there may be
+            # conditional, hit-counted or a logpoint, and then the run would go past the line.
+            applied = self._apply_breakpoints_for_file(file, prev_specs + [{"line": target_line}])
+            temp = (applied.get("breakpoints") or [{}])[-1]
 
-            self._apply_breakpoints_for_file(file, merged_specs)
-            try:
-                tid = self._last_thread_id or 0
-                self._clear_stop_cache()
-                self._dap_request("continue", {"threadId": tid}, timeout=15.0)
-                self._state = "running"
-                res = self._wait_control_event(timeout_s)
-            finally:
-                if not had_same_line and self._dap is not None and self._state != "exited":
+            def _restore() -> None:
+                if self._dap is not None and self._state != "exited":
                     try:
                         self._apply_breakpoints_for_file(file, prev_specs)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - best effort
                         pass
+
+            # The adapter reports every unbound BP as pending (a DLL that loads later may bind it), so an unverified
+            # temporary BP is not an error, but say so: the run then stops only if such a module loads.
+            pending_warning = ""
+            if not temp.get("verified"):
+                pending_warning = (f"run_to_line: {os.path.basename(file)}:{target_line} is not bound in any loaded "
+                                   f"module ({temp.get('unbound_reason') or temp.get('message') or 'pending'}); "
+                                   "the run stops there only if a module containing it loads")
+            try:
+                if self._state == "stopped":
+                    tid = self._last_thread_id or 0
+                    self._dap_request("continue", {"threadId": tid}, timeout=15.0)
+                    self._clear_stop_cache()
+                    self._state = "running"
+                res = self._wait_control_event(timeout_s)
+            finally:
+                _restore()
+            if pending_warning and isinstance(res, dict):
+                res["warning"] = pending_warning
 
             self._record_tool_call("run_to_line", {"file": file, "line": target_line}, res)
             return res
@@ -1618,8 +1736,9 @@ class ValkyrieMcpSession:
         with self._lock:
             if not self._dap:
                 return {"error": "No active debug session"}
-            if self._state == "stopped" and self._last_stop_body:
-                return self._populate_stop_summary(self._last_stop_body)
+            if self._state == "stopped" and self._last_stop_summary is not None:
+                # Already stopped: answer with the same stop. Don't re-run the post-stop checks (they'd re-file).
+                return dict(self._last_stop_summary)
             res = self._wait_control_event(timeout_s)
             self._record_tool_call("wait_for_stop", {"timeout_s": timeout_s}, res)
             return res
@@ -1709,7 +1828,7 @@ class ValkyrieMcpSession:
             try:
                 resp = self._dap_request("evaluate", {"frameId": fid, "expression": expression}, timeout=10.0)
             except _AdapterFaultError as ex:
-                return {"state": self._state, "error": str(ex), "debugger_issue": ex.issue}
+                return _fault_result(self._state, ex)
             except RuntimeError as ex:
                 return {"error": str(ex)}
             body = resp.get("body") or {}
@@ -1866,7 +1985,9 @@ class ValkyrieMcpSession:
             return {"issues": items[:100]}
 
     def cleanup_on_exit(self) -> None:
-        # Never block up to 600s behind an in-flight FastMCP worker wait when stdin closes (§7 review)
+        # Never block up to 600s behind an in-flight FastMCP worker wait when stdin closes (§7 review). Closing the
+        # adapter under that wait makes it see EOF: that is our shutdown, not a debugger fault, so file nothing.
+        self._shutting_down = True
         acquired = self._lock.acquire(timeout=2.0)
         try:
             if acquired:
@@ -2241,11 +2362,7 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps({
-                            "state": sess._state,
-                            "error": str(ex),
-                            "debugger_issue": ex.issue,
-                        })}],
+                        "content": [{"type": "text", "text": json.dumps(_fault_result(sess._state, ex))}],
                         "isError": True,
                     },
                 })
@@ -2287,7 +2404,7 @@ def _run_fastmcp(sess: ValkyrieMcpSession) -> None:
                 try:
                     return fn(*args, **kwargs)
                 except _AdapterFaultError as ex:
-                    return {"state": sess._state, "error": str(ex), "debugger_issue": ex.issue}
+                    return _fault_result(sess._state, ex)
 
             res = await anyio.to_thread.run_sync(_invoke)
             text = json.dumps(res)

@@ -18,6 +18,7 @@ wdbg::prof::ProfileSessionData MakeSyntheticDemoSession() {
     s.targetName = "synthetic_demo.exe";
     s.agentBuild = "x64";
     s.hostDesc = "Windows (synthetic)";
+    s.nativeMachine = "x64";
     s.sampleRateHz = 1000;
     s.startTimeNs = 0;
     s.endTimeNs = 40000000ULL;
@@ -65,6 +66,9 @@ void PrintUsage() {
                 "Commands:\n"
                 "  report --synthetic [--json]        Print hotspot & EC breakdown summary\n"
                 "  export --synthetic --firefox <out> Export Firefox Profiler JSON\n"
+                "Options:\n"
+                "  --arm64ec   Use the ARM64 host rules (EC thunks, FEX JIT, Wine unix, GPU driver) even when the\n"
+                "              capture doesn't say it ran on an ARM64 host (they are chosen from agent_info otherwise)\n"
                 "  record ...                         (Requires Protocol v5 freeze; see HANDOFF §8.8)\n");
 }
 
@@ -92,11 +96,9 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--firefox") == 0 && i + 1 < argc) firefoxOut = argv[++i];
     }
 
+    // By host machine, not agent build: an x64 agent on an ARM64 phone needs the FEX/Wine/GPU buckets too.
     auto makeClassifier = [&](const wdbg::prof::ProfileSessionData& sess) {
-        if (forceArm64Ec || sess.agentBuild == "arm64ec") {
-            return wdbg::prof::ClassifierTable::CreateWithArm64EcRules();
-        }
-        return wdbg::prof::ClassifierTable::CreateX64Base();
+        return wdbg::prof::SelectClassifier(sess, forceArm64Ec);
     };
 
     if (cmd == "report" && synthetic) {

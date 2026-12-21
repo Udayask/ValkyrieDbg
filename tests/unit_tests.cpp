@@ -3849,6 +3849,39 @@ void TestProfiler_AggregateHotspotsRecursionAndMetrics() {
     CHECK(rep.topWaits[1].reason == "gpu" && rep.topWaits[1].samples == 3);
 }
 
+// Every cross-table index in a Firefox Profiler processed profile must be in range, or the front end throws while
+// building the call tree (stack -> frame -> func -> resource -> lib, string indices, categories).
+void CheckFirefoxIndexRanges(wdbg::Json ff) {  // by value: Json has no const operator[]
+    const int64_t nLibs = static_cast<int64_t>(ff["libs"].AsArray().size());
+    const int64_t nCats = static_cast<int64_t>(ff["meta"]["categories"].AsArray().size());
+    auto inRange = [](const wdbg::Json& v, int64_t n) { return v.IsInt() && v.AsInt() >= 0 && v.AsInt() < n; };
+    for (wdbg::Json t : ff["threads"].AsArray()) {
+        const int64_t nStr = static_cast<int64_t>(t["stringArray"].AsArray().size());
+        auto& rt = t["resourceTable"];
+        auto& ft = t["funcTable"];
+        auto& frt = t["frameTable"];
+        auto& stt = t["stackTable"];
+        const int64_t nRes = rt["length"].AsInt(), nFunc = ft["length"].AsInt();
+        const int64_t nFrame = frt["length"].AsInt(), nStack = stt["length"].AsInt();
+        for (const auto& v : rt["lib"].AsArray()) CHECK(inRange(v, nLibs));
+        for (const auto& v : rt["name"].AsArray()) CHECK(inRange(v, nStr));
+        for (const auto& v : ft["name"].AsArray()) CHECK(inRange(v, nStr));
+        for (const auto& v : ft["fileName"].AsArray()) CHECK(v.IsNull() || inRange(v, nStr));
+        for (const auto& v : ft["resource"].AsArray()) CHECK(v.AsInt() == -1 || inRange(v, nRes));
+        for (const auto& v : frt["func"].AsArray()) CHECK(inRange(v, nFunc));
+        for (const auto& v : frt["category"].AsArray()) CHECK(inRange(v, nCats));
+        const auto& prefixes = stt["prefix"].AsArray();
+        for (size_t i = 0; i < prefixes.size(); ++i) {
+            CHECK(prefixes[i].IsNull() || (prefixes[i].IsInt() && prefixes[i].AsInt() < static_cast<int64_t>(i)));
+        }
+        for (const auto& v : stt["frame"].AsArray()) CHECK(inRange(v, nFrame));
+        for (const auto& v : stt["category"].AsArray()) CHECK(inRange(v, nCats));
+        for (const auto& v : t["samples"]["stack"].AsArray()) CHECK(v.IsNull() || inRange(v, nStack));
+        for (const auto& v : t["markers"]["name"].AsArray()) CHECK(inRange(v, nStr));
+        for (const auto& v : t["markers"]["category"].AsArray()) CHECK(inRange(v, nCats));
+    }
+}
+
 void TestProfiler_ExportFirefoxAndSummaryJson() {
     using namespace wdbg::prof;
     ProfileSessionData s{};
@@ -3900,6 +3933,15 @@ void TestProfiler_ExportFirefoxAndSummaryJson() {
     CHECK(ffJson["meta"]["categories"].AsArray().size() == static_cast<size_t>(EcBucket::Count));
     CHECK(ffJson["meta"].Find("markerSchema") && ffJson["meta"]["markerSchema"].IsArray() &&
           !ffJson["meta"]["markerSchema"].AsArray().empty());
+    // At v48 a schema's field list is `data` (renamed to `fields` by upgrader [55], which reads `.data` unguarded).
+    for (const auto& ms : ffJson["meta"]["markerSchema"].AsArray()) {
+        CHECK(ms.Find("data") && ms.Find("data")->IsArray() && ms.Find("fields") == nullptr);
+    }
+    {
+        const wdbg::Json* f0 = ffJson["meta"]["markerSchema"].AsArray()[0].Find("data");
+        CHECK(f0 && !f0->AsArray().empty() && f0->AsArray()[0].Find("key") &&
+              f0->AsArray()[0].Find("key")->AsString() == "reason");
+    }
     CHECK(ffJson.Find("pages") && ffJson["pages"].IsArray());
     CHECK(ffJson.Find("counters") && ffJson["counters"].IsArray());
     CHECK(ffJson.Find("profilerOverhead") && ffJson["profilerOverhead"].IsArray());
@@ -3953,6 +3995,122 @@ void TestProfiler_ExportFirefoxAndSummaryJson() {
         CHECK(nst->Find(col) && nst->Find(col)->AsArray().size() == 0);
     }
     CHECK(!t0.Find("stringArray")->AsArray().empty());
+    CheckFirefoxIndexRanges(ffJson);
+}
+
+void TestProfiler_FirefoxLibsKeyedByPidAndBase() {
+    // The same DLL name in two processes at different bases: each frame must point at its own process's image.
+    using namespace wdbg::prof;
+    ProfileSessionData s{};
+    s.targetName = "test_launcher.exe";
+    s.agentBuild = "x64";
+    s.nativeMachine = "x64";
+    wdbg::ModuleInfo a{};
+    a.pid = 10; a.baseAddress = 0x180000000ULL; a.imageSize = 0x10000; a.dllName = "fake_d3d12.dll";
+    wdbg::ModuleInfo b = a;
+    b.pid = 11; b.baseAddress = 0x7FF810000000ULL;
+    s.modules = {a, b};
+    ProfSample sa{};
+    sa.pid = 10; sa.tid = 100; sa.timestampNs = 1000000ULL;
+    sa.frames = {ResolvedFrame{a.baseAddress + 0x1234, 10, "fake_d3d12.dll", "Draw", "fake_d3d12.cpp", 10}};
+    ProfSample sb = sa;
+    sb.pid = 11; sb.tid = 200;
+    sb.frames = {ResolvedFrame{b.baseAddress + 0x1234, 11, "fake_d3d12.dll", "Draw", "fake_d3d12.cpp", 10}};
+    s.samples = {sa, sb};
+
+    auto cls = SelectClassifier(s);
+    wdbg::Json ff = ExportFirefoxProfilerJson(s, &cls);
+    CheckFirefoxIndexRanges(ff);
+    std::vector<wdbg::Json> libs = ff["libs"].AsArray();
+    CHECK(libs.size() == 2);
+    const auto& threads = ff["threads"].AsArray();
+    CHECK(threads.size() == 2);
+    for (wdbg::Json t : threads) {
+        const int64_t pid = std::stoll(t["pid"].AsString());
+        // Only this process's modules are resources of its thread.
+        CHECK(t["resourceTable"]["length"].AsInt() == 1);
+        const int64_t res = t["funcTable"]["resource"].AsArray()[0].AsInt();
+        CHECK(res == 0);
+        const int64_t lib = t["resourceTable"]["lib"].AsArray()[static_cast<size_t>(res)].AsInt();
+        const uint64_t start = static_cast<uint64_t>(libs[static_cast<size_t>(lib)]["start"].AsInt());
+        CHECK(start == (pid == 10 ? a.baseAddress : b.baseAddress));
+    }
+
+    // Per-image lib arch from the CHPE code map, not from the agent build.
+    s.modules[0].codeRanges = {{0x1000, 0x4000, wdbg::CodeKind::Arm64EC}, {0x5000, 0x1000, wdbg::CodeKind::X64}};
+    s.modules[1].codeRanges = {{0, 0x10000, wdbg::CodeKind::Arm64}};
+    wdbg::Json ff2 = ExportFirefoxProfilerJson(s, &cls);
+    std::vector<wdbg::Json> libs2 = ff2["libs"].AsArray();
+    CHECK(libs2[0]["arch"].AsString() == "arm64ec");
+    CHECK(libs2[1]["arch"].AsString() == "arm64");
+}
+
+void TestProfiler_ClassifierSelectionSoNamesAndWaitReasons() {
+    using namespace wdbg::prof;
+    // Classifier rules follow the host machine: an x64 agent under FEX on an ARM64 phone gets the ARM64 rules.
+    auto mk = [](const char* build, const char* machine, const char* host) {
+        ProfileSessionData s{};
+        s.agentBuild = build;
+        s.nativeMachine = machine;
+        s.hostDesc = host;
+        return s;
+    };
+    CHECK(SessionOnArm64Host(mk("x64", "arm64", "")));
+    CHECK(!SessionOnArm64Host(mk("x64", "x64", "")));
+    CHECK(SessionOnArm64Host(mk("arm64ec", "", "")));
+    CHECK(SessionOnArm64Host(mk("x64", "", "x64 build (emulated) on Wine 9.0 (Linux, ARM64 host)")));
+    CHECK(!SessionOnArm64Host(mk("x64", "", "Windows 11")));
+    const std::vector<wdbg::ModuleInfo> none;
+    CHECK(SelectClassifier(mk("x64", "arm64", "")).Classify(10, 0x50001000ULL, "", none) == EcBucket::FexJit);
+    CHECK(SelectClassifier(mk("x64", "x64", "")).Classify(10, 0x50001000ULL, "", none) == EcBucket::Unknown);
+    CHECK(SelectClassifier(mk("x64", "x64", ""), /*forceArm64Rules=*/true).Classify(10, 0x50001000ULL, "", none) ==
+          EcBucket::FexJit);
+
+    // Versioned ELF names and full paths (simpleperf / maps importers).
+    CHECK(detail::IsUnixSharedObject("libvulkan.so.1"));
+    CHECK(detail::IsUnixSharedObject("libc.so"));
+    CHECK(detail::IsUnixSharedObject("libfoo.so.1.2.3"));
+    CHECK(!detail::IsUnixSharedObject("fake_d3d12.dll"));
+    CHECK(!detail::IsUnixSharedObject("lib.solid"));
+    CHECK(!detail::IsUnixSharedObject("libx.so.beta"));
+    CHECK(!detail::IsUnixSharedObject(".so"));
+    CHECK(detail::ModuleBaseNameLower("/System/Lib64/LibVulkan.so.1") == "libvulkan.so.1");
+    CHECK(detail::ModuleBaseNameLower("C:\\windows\\system32\\NTDLL.dll") == "ntdll.dll");
+    std::vector<wdbg::ModuleInfo> mods;
+    auto add = [&](uint64_t base, const char* name) {
+        wdbg::ModuleInfo m{};
+        m.pid = 10; m.baseAddress = base; m.imageSize = 0x10000; m.dllName = name;
+        mods.push_back(m);
+    };
+    add(0x7F0000000000ULL, "/vendor/lib64/hw/vulkan.adreno.so");
+    add(0x7F1000000000ULL, "/system/lib64/libvulkan.so.1");
+    add(0x7F2000000000ULL, "/usr/lib/wine/aarch64-unix/ntdll.so");
+    add(0x7F3000000000ULL, "/apex/com.android.runtime/lib64/bionic/libc.so.6");
+    add(0x7F4000000000ULL, "/usr/lib/libwine.so.1");
+    auto ec = ClassifierTable::CreateWithArm64EcRules();
+    CHECK(ec.Classify(10, 0x7F0000000100ULL, "", mods) == EcBucket::GpuDriver);
+    CHECK(ec.Classify(10, 0x7F1000000100ULL, "", mods) == EcBucket::GpuDriver);
+    CHECK(ec.Classify(10, 0x7F2000000100ULL, "", mods) == EcBucket::WineUnix);
+    CHECK(ec.Classify(10, 0x7F3000000100ULL, "", mods) == EcBucket::WineUnix);
+    CHECK(ec.Classify(10, 0x7F4000000100ULL, "", mods) == EcBucket::WineUnix);
+
+    // Off-CPU reasons come from the first frames below the scheduler (a simpleperf leaf is `__schedule`).
+    auto wait = [](std::vector<const char*> fns) {
+        ProfSample s{};
+        s.isOffCpu = true;
+        for (const char* f : fns) s.frames.push_back(ResolvedFrame{0x1000, 10, "", f});
+        return detail::ClassifyWaitReason(s);
+    };
+    CHECK(wait({"__schedule", "schedule_timeout", "kgsl_wait_event", "kgsl_ioctl"}) == "gpu");
+    CHECK(wait({"__schedule", "schedule", "futex_wait_queue", "do_futex"}) == "futex");
+    CHECK(wait({"__schedule", "anon_pipe_read", "vfs_read", "wine_server_call"}) == "wineserver");
+    CHECK(wait({"__schedule", "do_epoll_wait", "__arm64_sys_epoll_pwait"}) == "do_epoll_wait");
+    CHECK(wait({"__schedule", "schedule"}) == "wait");
+    CHECK(wait({}) == "wait");
+    ProfSample tagged{};
+    tagged.waitReason = "Event";
+    tagged.frames.push_back(ResolvedFrame{0x1000, 10, "", "futex_wait"});
+    CHECK(detail::ClassifyWaitReason(tagged) == "Event");  // an importer-supplied reason wins
 }
 
 void TestSymbols_WorktreePathSuffixMatching() {
@@ -4053,6 +4211,9 @@ int main() {
         {"Profiler: AggregateProfile hotspots, recursion guard, line heat, waits & PMU (§8)", TestProfiler_AggregateHotspotsRecursionAndMetrics},
         {"Profiler: Firefox Profiler JSON & Summary JSON/text exporters (§8)", TestProfiler_ExportFirefoxAndSummaryJson},
         {"Symbols+Adapter: worktree path-suffix BP matching & DAP message (§7 P2)", TestSymbols_WorktreePathSuffixMatching},
+        {"Profiler: Firefox libs keyed by (pid, base), per-image lib arch (§8)", TestProfiler_FirefoxLibsKeyedByPidAndBase},
+        {"Profiler: classifier by host machine, .so.N/full-path names, wait reasons below the scheduler (§8)",
+         TestProfiler_ClassifierSelectionSoNamesAndWaitReasons},
     };
 
     int passed = 0;

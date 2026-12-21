@@ -2772,12 +2772,85 @@ def tc193_mcp_agent_drives_session(wine=False, fastmcp=False):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def tc195_mcp_fault_reporting_run_to_line_and_replay():
-    """§7.8 + P2: env non-filing, run_to_line, replay_dap.py, adapter-crash auto-report, and B47 lost-agent auto-report."""
+def _auto_issue_bundles(issues_dir):
+    """Auto-filed (`Auto-detected: True`) §7.8 bundles in issues_dir, as (id, summary) pairs."""
+    out = []
+    if not os.path.isdir(issues_dir):
+        return out
+    for d in sorted(os.listdir(issues_dir)):
+        md = os.path.join(issues_dir, d, "issue.md")
+        if not os.path.isfile(md):
+            continue
+        txt = open(md, encoding="utf-8", errors="replace").read()
+        if "**Auto-detected:** `True`" in txt:
+            out.append((d, txt.splitlines()[0]))
+    return out
+
+
+def _tc195_flight_scan_in_process():
+    """§7.8 flight-recorder scan: real fault records file one bundle each; routine/environment records file none."""
+    import valkyrie_mcp  # tools/ is on sys.path
+    tmp = tempfile.mkdtemp(prefix="valk_mcp_scan_")
+    try:
+        sess = valkyrie_mcp.ValkyrieMcpSession(
+            adapter_path=ADAPTER_EXE, issues_dir=os.path.join(tmp, "issues"), log_dir=os.path.join(tmp, "logs"))
+        os.makedirs(sess.log_dir)
+        sess._adapter_pid = 4242
+        log = os.path.join(sess.log_dir, "session_20260101_000000_4242.jsonl")
+
+        def rec(comp, lvl, msg):
+            return json.dumps({"comp": comp, "lvl": lvl, "msg": msg, "data": {"k": 1}}) + "\n"
+
+        routine = [("step", "warn", "line_step_budget_exhausted"), ("rpc", "err", "rpc_failed"),
+                   ("rpc", "warn", "rpc_slow"), ("session", "warn", "agent_connection_lost"),
+                   ("dap", "warn", "response"), ("pdb", "warn", "pdb_guid_mismatch"),
+                   ("session", "err", "agent_connect_failed"), ("session", "err", "protocol_version_mismatch"),
+                   ("agent", "warn", "exception_break"), ("agent", "warn", "debugger_only_exception"),
+                   ("agent", "err", "launch_failed"), ("bp", "warn", "condition")]
+        with open(log, "w", encoding="utf-8") as f:
+            for r in routine:
+                f.write(rec(*r))
+        got = sess._scan_flight_log_warnings()
+        got = got if isinstance(got, list) else ([got] if got else [])
+        assert not got, f"routine flight records must not file issues: {got}"
+
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(rec("step", "err", "step_rpc_failed"))
+            f.write(rec("agent", "warn", "soft_step_undecodable"))
+            f.write(rec("info_only", "info", "stopped"))
+        got = sess._scan_flight_log_warnings()
+        got = got if isinstance(got, list) else ([got] if got else [])
+        msgs = sorted(i["summary"] for i in got)
+        assert len(got) == 2 and {m.rsplit(": ", 1)[-1] for m in msgs} == {"step_rpc_failed", "soft_step_undecodable"}, msgs
+
+        with open(log, "a", encoding="utf-8") as f:  # the same fault again: already reported this session
+            f.write(rec("step", "err", "step_rpc_failed"))
+        got = sess._scan_flight_log_warnings()
+        got = got if isinstance(got, list) else ([got] if got else [])
+        assert not got, got
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tc195_mcp_fault_reporting_both_servers():
+    """Case 195 through the stdlib JSON-RPC server, then FastMCP when installed, plus the in-process flight scan."""
+    _tc195_flight_scan_in_process()
+    tc195_mcp_fault_reporting_run_to_line_and_replay()
+    try:
+        import mcp.server.fastmcp  # noqa: F401
+    except Exception:
+        print("    [195] mcp not installed: FastMCP pass skipped (pip install -r tools/requirements-mcp.txt)")
+        return
+    tc195_mcp_fault_reporting_run_to_line_and_replay(fastmcp=True)
+
+
+def tc195_mcp_fault_reporting_run_to_line_and_replay(fastmcp=False):
+    """§7.8 + P2: env non-filing, no false auto-reports (normal stops, worktree path binding, usage errors),
+    run_to_line over a false-condition BP, replay_dap.py, adapter-crash auto-report, and B47 lost-agent auto-report."""
     tmp_dir = tempfile.mkdtemp(prefix="valk_mcp_78_")
     issues_dir = os.path.join(tmp_dir, "issues")
     log_dir = os.path.join(tmp_dir, "logs")
-    client = _StdioMcpClient(issues_dir, log_dir)
+    client = _StdioMcpClient(issues_dir, log_dir, fastmcp=fastmcp)
     agent_proc = None
     try:
         # 1. Environment error (unreachable agent, auto_start_agent=False) -> class='environment', NO issue bundle!
@@ -2808,18 +2881,29 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay():
             "stop_on_entry": True,
             "timeout_s": 20.0,
         })
-        assert st1["state"] == "stopped", st1
+        assert st1["state"] == "stopped" and "debugger_issue" not in st1, st1
+        # A never-true conditional BP on the target line must not stop run_to_line from stopping there.
+        fc = client.call_tool("set_breakpoints", {"file": FAKE_D3D12_CPP, "specs": [
+            {"line": find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;"),
+             "condition": "vertexCountPerInstance == 12345"}]})
+        assert len(fc["breakpoints"]) == 1, fc
         rtl = client.call_tool("run_to_line", {
             "file": FAKE_D3D12_CPP,
             "text": "rec.vertexCount = vertexCountPerInstance;",
             "timeout_s": 20.0,
         })
         assert rtl["state"] == "stopped" and "DrawInstanced" in rtl["frame"]["function"], rtl
+        assert "debugger_issue" not in rtl, rtl
         # Inspect locals + evaluate before stepping so dap.jsonl includes scopes/variables/frameId/varRef for replay!
         locs_rtl = client.call_tool("get_locals", {"frame_index": 0, "depth": 1})
         assert any(v["name"] == "rec" for v in locs_rtl["locals"]), locs_rtl
+        # A usage error (stepping a thread id that doesn't exist) is an error result, not an auto-filed debugger bug.
+        bad_step = client.call_tool("step_over", {"thread_id": 999999, "timeout_s": 5.0})
+        assert bad_step.get("error") and "debugger_issue" not in bad_step, bad_step
+        assert not _auto_issue_bundles(issues_dir), _auto_issue_bundles(issues_dir)
         step_res = client.call_tool("step_over", {"timeout_s": 15.0})
         assert step_res["state"] == "stopped" and step_res["frame"]["line"] != rtl["frame"]["line"], step_res
+        assert "debugger_issue" not in step_res, step_res
 
         # Record a bundle to get dap.jsonl and verify stop.json has locals & registers
         rep_iss = client.call_tool("report_debugger_issue", {
@@ -2869,6 +2953,43 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay():
         assert ub_list and ub_list[0]["reason"] == "module not loaded yet", st_ub
         client.call_tool("debug_stop", {"mode": "terminate"})
 
+        # 2c. Worktree checkout: BPs/probes set on a copy of the source (different path than the PDB's) bind by path
+        # suffix, stop without a false "stop did not match any bound BP" auto-report, and count as probe hits.
+        wt_cpp = os.path.join(tmp_dir, "wt", "test_harness", "fake_d3d12.cpp")
+        os.makedirs(os.path.dirname(wt_cpp))
+        shutil.copy2(FAKE_D3D12_CPP, wt_cpp)
+        port_wt = _port()
+        st_wt = client.call_tool("debug_launch", {
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "3", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "target_dlls": "test_host.exe,fake_d3d12.dll",
+            "symbol_paths": [DBG_DIR],
+            "port": port_wt,
+            "auto_start_agent": True,
+            "breakpoints": [{"file": wt_cpp, "text": "rec.vertexCount = vertexCountPerInstance;"}],
+            "timeout_s": 20.0,
+        })
+        assert st_wt["state"] == "stopped" and st_wt["reason"] == "breakpoint", st_wt
+        assert "DrawInstanced" in st_wt["frame"]["function"], st_wt
+        assert "debugger_issue" not in st_wt, st_wt
+        # Re-asking a stopped session for its stop must not re-run (and re-file) the post-stop checks.
+        again_wt = client.call_tool("wait_for_stop", {"timeout_s": 2.0})
+        assert again_wt["state"] == "stopped" and "debugger_issue" not in again_wt, again_wt
+        rc_wt = client.call_tool("run_and_collect", {
+            "probes": [{"bp": {"file": wt_cpp, "text": "rec.vertexCount = vertexCountPerInstance;"},
+                        "evaluate": ["vertexCountPerInstance"], "max_hits": 1}],
+            "timeout_s": 20.0,
+            "then": "stop",
+        })
+        assert rc_wt["total_hits"] == 1 and rc_wt["state"] == "stopped", rc_wt
+        assert rc_wt["probes"][0]["rows"][0]["values"]["vertexCountPerInstance"].startswith("36"), rc_wt
+        client.call_tool("set_breakpoints", {"file": wt_cpp, "specs": []})
+        ex_wt = client.call_tool("continue_execution", {"timeout_s": 15.0})
+        assert ex_wt["state"] == "exited" and ex_wt["exit_code"] == 0, ex_wt
+        client.call_tool("debug_stop", {"mode": "terminate"})
+        assert not _auto_issue_bundles(issues_dir), f"normal sessions filed auto issues: {_auto_issue_bundles(issues_dir)}"
+
         # 3. Kill dbg_adapter.exe mid-stop -> next tool call returns debugger_issue (auto=True) + full bundle
         port2 = _port()
         st2 = client.call_tool("debug_launch", {
@@ -2882,7 +3003,7 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay():
             "breakpoints": [{"file": FAKE_D3D12_CPP, "text": "rec.vertexCount = vertexCountPerInstance;"}],
             "timeout_s": 20.0,
         })
-        assert st2["state"] == "stopped", st2
+        assert st2["state"] == "stopped" and "debugger_issue" not in st2, st2
         sstat = client.call_tool("session_status")
         adapter_pid = sstat.get("adapter_pid")
         assert adapter_pid and int(adapter_pid) > 0, sstat
@@ -3095,5 +3216,5 @@ EXTENDED_TESTS = [
     ("194. [Wine 9.0] [MCP] Agent drives Wine session (BpSpec.text, */&/cast, read_memory, step)",
      lambda: tc193_mcp_agent_drives_session(wine=True)),
     ("195. [MCP §7.8 + P2] Auto-reports (adapter crash, B47 agent kill), env non-filing, run_to_line & replay_dap.py",
-     tc195_mcp_fault_reporting_run_to_line_and_replay),
+     tc195_mcp_fault_reporting_both_servers),
 ]

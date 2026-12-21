@@ -45,6 +45,29 @@ inline bool Contains(const std::string& s, const char* needle) {
     return s.find(needle) != std::string::npos;
 }
 
+// Lower-case file name of a module path ("/system/lib64/libvulkan.so.1" -> "libvulkan.so.1"). simpleperf and
+// /proc/<pid>/maps importers report full paths; the agent reports PE file names.
+inline std::string ModuleBaseNameLower(const std::string& path) {
+    const size_t cut = path.find_last_of("/\\");
+    return ToLowerAscii(cut == std::string::npos ? path : path.substr(cut + 1));
+}
+
+// "x.so", "x.so.1", "x.so.1.2.3" (a versioned ELF shared object). `n` is a lower-case file name.
+inline bool IsUnixSharedObject(const std::string& n) {
+    const size_t pos = n.rfind(".so");
+    if (pos == std::string::npos || pos == 0) return false;
+    // The last ".so" must be followed by nothing, or by ".<digits>" groups only.
+    size_t i = pos + 3;
+    if (i == n.size()) return true;
+    // A later ".so" can't exist (rfind), so check that the tail is a version suffix.
+    while (i < n.size()) {
+        if (n[i] != '.' || i + 1 >= n.size() || !std::isdigit(static_cast<unsigned char>(n[i + 1]))) return false;
+        ++i;
+        while (i < n.size() && std::isdigit(static_cast<unsigned char>(n[i]))) ++i;
+    }
+    return true;
+}
+
 } // namespace detail
 
 class ClassifierTable {
@@ -76,7 +99,7 @@ public:
         // 2. Emulator runtime DLLs / shared libraries
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
-            std::string n = detail::ToLowerAscii(ctx.module->dllName);
+            std::string n = detail::ModuleBaseNameLower(ctx.module->dllName);
             if (detail::Contains(n, "libfexcore") || detail::Contains(n, "xtajit64") || detail::Contains(n, "xtajit")) {
                 out = EcBucket::EmulatorRuntime;
                 return true;
@@ -87,9 +110,10 @@ public:
         //    stay in Wine PE / Wine Unix (preserving d3d12 -> winevulkan -> Wine unix -> GPU driver).
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
-            std::string n = detail::ToLowerAscii(ctx.module->dllName);
-            bool isSo = (n.size() >= 3 && n.substr(n.size() - 3) == ".so");
-            if (detail::StartsWith(n, "wine") || n == "ntdll.dll" || n == "ntdll.so") {
+            std::string n = detail::ModuleBaseNameLower(ctx.module->dllName);
+            bool isSo = detail::IsUnixSharedObject(n);
+            if (detail::StartsWith(n, "wine") || detail::StartsWith(n, "libwine") || n == "ntdll.dll" ||
+                n == "ntdll.so") {
                 out = isSo ? EcBucket::WineUnix : EcBucket::WinePe;
                 return true;
             }
@@ -98,7 +122,7 @@ public:
         // 4. GPU driver modules (anchored matches — does not swallow winevulkan)
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
-            std::string n = detail::ToLowerAscii(ctx.module->dllName);
+            std::string n = detail::ModuleBaseNameLower(ctx.module->dllName);
             if (detail::StartsWith(n, "vulkan.") || detail::StartsWith(n, "vulkan_") ||
                 detail::StartsWith(n, "libvulkan") || detail::StartsWith(n, "libgles") ||
                 detail::Contains(n, "kgsl") || detail::Contains(n, "adreno")) {
@@ -107,11 +131,10 @@ public:
             }
             return false;
         });
-        // 5. Remaining Wine / Linux unix .so libraries
+        // 5. Remaining Wine / Linux unix .so / .so.N libraries
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
-            std::string n = detail::ToLowerAscii(ctx.module->dllName);
-            if (n.size() >= 3 && n.substr(n.size() - 3) == ".so") {
+            if (detail::IsUnixSharedObject(detail::ModuleBaseNameLower(ctx.module->dllName))) {
                 out = EcBucket::WineUnix;
                 return true;
             }
@@ -178,5 +201,22 @@ public:
 private:
     std::vector<ClassifyRuleFn> m_customRules;
 };
+
+// ARM64: see HANDOFF §8 — the FEX/Wine/GPU buckets depend on the *host* machine, not on the agent build: an x64
+// agent under FEX on an ARM64 phone (agentBuild "x64", nativeMachine "arm64") samples the same emulated stack as
+// the native ARM64EC agent.
+inline bool SessionOnArm64Host(const ProfileSessionData& s) {
+    const std::string m = detail::ToLowerAscii(s.nativeMachine);
+    if (m == "arm64" || m == "aarch64") return true;
+    if (!m.empty()) return false;  // known non-ARM host
+    if (detail::ToLowerAscii(s.agentBuild) == "arm64ec") return true;
+    const std::string h = detail::ToLowerAscii(s.hostDesc);  // older captures: only the host line is known
+    return detail::Contains(h, "arm64") || detail::Contains(h, "aarch64");
+}
+
+inline ClassifierTable SelectClassifier(const ProfileSessionData& s, bool forceArm64Rules = false) {
+    return (forceArm64Rules || SessionOnArm64Host(s)) ? ClassifierTable::CreateWithArm64EcRules()
+                                                       : ClassifierTable::CreateX64Base();
+}
 
 } // namespace wdbg::prof

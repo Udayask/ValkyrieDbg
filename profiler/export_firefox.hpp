@@ -71,20 +71,33 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
         fReason["label"] = "Wait Reason";
         fReason["format"] = "string";
         fields.PushBack(std::move(fReason));
-        ws["fields"] = std::move(fields);
+        // v48 names the field list `data`; upgrader [55] renames it to `fields` and calls `markerSchema.data.filter`
+        // unguarded, so writing `fields` at v48 makes profiler.firefox.com throw while loading the file.
+        ws["data"] = std::move(fields);
         markerSchema.PushBack(std::move(ws));
     }
     meta["markerSchema"] = std::move(markerSchema);
     root["meta"] = std::move(meta);
 
-    // 2. Libs table
+    // 2. Libs table: one lib per ModuleInfo, i.e. per (pid, baseAddress). The same DLL in two processes (launcher and
+    // child both load at the same names, and under Wine at the same bases) is two libs.
     Json libs = Json::MakeArray();
-    std::unordered_map<std::string, int64_t> modNameToLibIdx;
+    const bool arm64Host = SessionOnArm64Host(session);
     for (size_t li = 0; li < session.modules.size(); ++li) {
         const auto& m = session.modules[li];
         Json jl = Json::MakeObject();
-        // ARM64: see HANDOFF §8 — derive lib arch from session.agentBuild / PE hybrid codeRanges.
-        std::string arch = (!m.codeRanges.empty() || session.agentBuild == "arm64ec") ? "arm64ec" : "x86_64";
+        // ARM64: see HANDOFF §8 — arch per image from its CHPE code map: any ARM64EC range -> arm64ec, only ARM64
+        // ranges -> arm64 (pure ARM64 PE), an ELF .so on an ARM64 host -> aarch64, otherwise an x64 PE.
+        std::string arch = "x86_64";
+        if (!m.codeRanges.empty()) {
+            const bool anyEc = std::any_of(m.codeRanges.begin(), m.codeRanges.end(),
+                                           [](const CodeRange& r) { return r.kind == CodeKind::Arm64EC; });
+            const bool allArm64 = std::all_of(m.codeRanges.begin(), m.codeRanges.end(),
+                                              [](const CodeRange& r) { return r.kind == CodeKind::Arm64; });
+            arch = anyEc ? "arm64ec" : (allArm64 ? "arm64" : "x86_64");
+        } else if (arm64Host && detail::IsUnixSharedObject(detail::ModuleBaseNameLower(m.dllName))) {
+            arch = "aarch64";
+        }
         jl["arch"] = arch;
         jl["name"] = m.dllName;
         jl["path"] = m.dllName;
@@ -95,10 +108,28 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
         jl["start"] = static_cast<int64_t>(m.baseAddress);
         jl["end"] = static_cast<int64_t>(m.baseAddress + m.imageSize);
         libs.PushBack(std::move(jl));
-        if (!m.dllName.empty()) {
-            modNameToLibIdx[detail::ToLowerAscii(m.dllName)] = static_cast<int64_t>(li);
-        }
     }
+    // Lib of a frame: the module of the frame's process that contains its VA. Importers that only know the module
+    // name (va == 0) fall back to the name, within the same process.
+    auto findLibIdx = [&](const ResolvedFrame& fr, uint32_t pid) -> int64_t {
+        const uint32_t fpid = fr.pid ? fr.pid : pid;
+        for (size_t li = 0; li < session.modules.size(); ++li) {
+            const auto& m = session.modules[li];
+            if ((fpid == 0 || m.pid == fpid) && fr.va >= m.baseAddress && fr.va - m.baseAddress < m.imageSize) {
+                return static_cast<int64_t>(li);
+            }
+        }
+        if (fr.va == 0 && !fr.moduleName.empty()) {
+            const std::string want = detail::ModuleBaseNameLower(fr.moduleName);
+            for (size_t li = 0; li < session.modules.size(); ++li) {
+                const auto& m = session.modules[li];
+                if ((fpid == 0 || m.pid == fpid) && detail::ModuleBaseNameLower(m.dllName) == want) {
+                    return static_cast<int64_t>(li);
+                }
+            }
+        }
+        return -1;
+    };
     root["libs"] = std::move(libs);
     root["pages"] = Json::MakeArray();
     root["profilerOverhead"] = Json::MakeArray();
@@ -147,13 +178,14 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
             return id;
         };
 
-        // resourceTable: one entry per loaded module (type 1 = library)
+        // resourceTable: one entry per module of this thread's process (type 1 = library)
         Json resLib = Json::MakeArray();
         Json resName = Json::MakeArray();
         Json resHost = Json::MakeArray();
         Json resType = Json::MakeArray();
         std::unordered_map<int64_t, int64_t> libToResIdx;
         for (size_t li = 0; li < session.modules.size(); ++li) {
+            if (tb.pid != 0 && session.modules[li].pid != 0 && session.modules[li].pid != tb.pid) continue;
             int64_t rid = static_cast<int64_t>(libToResIdx.size());
             libToResIdx[static_cast<int64_t>(li)] = rid;
             resLib.PushBack(static_cast<int64_t>(li));
@@ -177,24 +209,23 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
         Json funcRelevantForJs = Json::MakeArray();
         Json funcResource = Json::MakeArray();
         auto internFunc = [&](const ResolvedFrame& fr) -> int64_t {
-            std::string k = detail::MakeFuncKey(fr);
+            const int64_t libIdx = findLibIdx(fr, tb.pid);
+            // Same name in two images of one process (e.g. two copies of a DLL): keep them apart by lib.
+            std::string k = detail::MakeFuncKey(fr) + "@" + std::to_string(libIdx);
             auto it = funcMap.find(k);
             if (it != funcMap.end()) return it->second;
             int64_t id = static_cast<int64_t>(funcMap.size());
             funcMap[k] = id;
-            funcName.PushBack(intern(fr.functionName.empty() ? k : fr.functionName));
+            funcName.PushBack(intern(fr.functionName.empty() ? detail::MakeFuncKey(fr) : fr.functionName));
             funcFile.PushBack(fr.sourceFile.empty() ? Json() : Json(intern(fr.sourceFile)));
             funcLine.PushBack(fr.line ? Json(static_cast<int64_t>(fr.line)) : Json());
             funcCol.PushBack(Json());
             funcIsJs.PushBack(false);
             funcRelevantForJs.PushBack(false);
             int64_t resId = -1;
-            if (!fr.moduleName.empty()) {
-                auto mit = modNameToLibIdx.find(detail::ToLowerAscii(fr.moduleName));
-                if (mit != modNameToLibIdx.end()) {
-                    auto rit = libToResIdx.find(mit->second);
-                    if (rit != libToResIdx.end()) resId = rit->second;
-                }
+            if (libIdx >= 0) {
+                auto rit = libToResIdx.find(libIdx);
+                if (rit != libToResIdx.end()) resId = rit->second;
             }
             funcResource.PushBack(resId);
             return id;
@@ -217,7 +248,8 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
                 b = classifier->ClassifyFrame(fr, pid, session.modules);
             }
             outCat = static_cast<int64_t>(b);
-            std::string k = detail::MakeFuncKey(fr) + ":" + std::to_string(fr.line) + ":" + std::to_string(outCat);
+            std::string k = detail::MakeFuncKey(fr) + "@" + std::to_string(findLibIdx(fr, pid)) + ":" +
+                            std::to_string(fr.line) + ":" + std::to_string(outCat);
             auto it = frameMap.find(k);
             if (it != frameMap.end()) return it->second;
             int64_t id = static_cast<int64_t>(frameMap.size());

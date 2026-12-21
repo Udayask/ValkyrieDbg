@@ -127,23 +127,40 @@ inline bool AccumulateCounters(const std::vector<ProfCounterValue>& counters, De
     return any;
 }
 
+// Kernel scheduler frames that sit on top of every blocked stack (a simpleperf/ETW off-CPU leaf is `__schedule`).
+inline bool IsSchedulerFrame(const std::string& fnLower) {
+    for (const char* p : {"__schedule", "schedule", "preempt_schedule", "io_schedule", "__switch_to",
+                          "context_switch", "finish_task_switch", "__traceiter_sched", "kiswapcontext",
+                          "kiswapthread", "kicommitthreadwait"}) {
+        if (StartsWith(fnLower, p)) return true;
+    }
+    return false;
+}
+
+// Classifies an off-CPU sample by the first frames below the scheduler, leaf first (§8.3 wait reasons).
 inline std::string ClassifyWaitReason(const ProfSample& s) {
     if (!s.waitReason.empty()) return s.waitReason;
-    if (!s.frames.empty()) {
-        std::string fn = detail::ToLowerAscii(s.frames[0].functionName);
-        std::string mod = detail::ToLowerAscii(s.frames[0].moduleName);
-        if (detail::Contains(fn, "futex") || detail::Contains(fn, "ntwaitfor") || detail::Contains(fn, "sleep")) {
-            return "futex";
+    constexpr size_t kMaxFrames = 12;
+    std::string firstNamed;
+    for (size_t i = 0; i < s.frames.size() && i < kMaxFrames; ++i) {
+        const std::string fn = detail::ToLowerAscii(s.frames[i].functionName);
+        if (IsSchedulerFrame(fn)) continue;
+        const std::string mod = detail::ModuleBaseNameLower(s.frames[i].moduleName);
+        if (detail::Contains(fn, "kgsl") || detail::Contains(fn, "vkqueue") || detail::Contains(fn, "vkwaitfor") ||
+            detail::Contains(mod, "kgsl")) {
+            return "gpu";
         }
+        // Wine's client blocks reading the wineserver pipe (`anon_pipe_read` in the kernel stack).
         if (detail::Contains(fn, "wineserver") || detail::Contains(fn, "server_call") || detail::Contains(fn, "pipe")) {
             return "wineserver";
         }
-        if (detail::Contains(fn, "kgsl") || detail::Contains(fn, "vkqueue") || detail::Contains(mod, "kgsl")) {
-            return "gpu";
+        if (detail::Contains(fn, "futex") || detail::Contains(fn, "ntwaitfor") || detail::Contains(fn, "sleep") ||
+            detail::Contains(fn, "nanosleep")) {
+            return "futex";
         }
-        if (!s.frames[0].functionName.empty()) return s.frames[0].functionName;
+        if (firstNamed.empty() && !s.frames[i].functionName.empty()) firstNamed = s.frames[i].functionName;
     }
-    return "wait";
+    return firstNamed.empty() ? std::string("wait") : firstNamed;
 }
 
 inline std::string MakeFuncKey(const ResolvedFrame& f) {
@@ -209,6 +226,8 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
         }
 
         if (s.frames.empty()) {
+            // ARM64: see HANDOFF §8 — an ARM64EC thread's CONTEXT maps the native PC onto Rip (X64Arch::Arm64EcGpr),
+            // so regs.rip is the sample PC for native and emulated code alike; s.codeKind says which it was.
             EcBucket b = classifier ? classifier->Classify(s.pid, s.regs.rip, "", session.modules, nullptr, &s.codeKind)
                                     : EcBucket::Unknown;
             auto& bs = bucketMap[static_cast<uint8_t>(b)];

@@ -3,7 +3,7 @@
     "valkyrie": {
       "command": "python",
       "args": [
-        "${CLAUDE_PLUGIN_ROOT}/../../tools/valkyrie_mcp.py"
+        "${CLAUDE_PLUGIN_ROOT}/scripts/run_mcp.py"
       ]
     }
   }

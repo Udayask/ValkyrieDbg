@@ -160,8 +160,10 @@ struct ProfSample {
 
 struct ProfileSessionData {
     std::string targetName;
-    std::string agentBuild;
-    std::string hostDesc;
+    std::string agentBuild;     // agent_info "build": "x64" | "arm64ec"
+    std::string hostDesc;       // human-readable host line (agent_info), e.g. "Wine 9.0 (Linux, ARM64 host)"
+    std::string nativeMachine;  // agent_info "nativeMachine": "x64" | "arm64" | "" (unknown). An x64 agent under
+                                // FEX on an ARM64 phone reports "arm64", which selects the ARM64 classifier rules.
     uint32_t sampleRateHz = 1000;
     uint64_t startTimeNs = 0;
     uint64_t endTimeNs = 0;
