@@ -23,7 +23,7 @@ cmake --build build --config Release
 cmake --build build --config RelWithDebInfo           :: needed by the /O2 optimized-debugging cases (71-79)
 ```
 
-Outputs land in `build\bin\<Config>\` (`msdia140.dll` is copied beside `dbg_adapter.exe`).
+Outputs land in `build\bin\<Config>\` (`msdia140.dll` is copied beside `dbg_adapter.exe`). The DIA symbolizer, unwinders and TCP client are the `valk_symbols` static library (`adapter/CMakeLists.txt`), linked by both `dbg_adapter` and the profiler CLI `valk_prof` (`profiler/`).
 
 ARM64EC flavour (needs the "MSVC ARM64EC build tools" VS component; any prompt): `tools\build_arm64ec.bat` → `build-arm64ec\bin\` with the native `dbg_agent.exe` (Release) and ARM64EC `fake_d3d12`/`fake_dxgi` (Debug) and `fake_d3d12_opt` (RelWithDebInfo). The adapter, VSIX, `test_host` and `test_launcher` stay x64.
 
@@ -41,7 +41,7 @@ msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /p:Platform=
 The Python suite uses `dbg_adapter.exe` / `dbg_agent.exe` / `unit_tests.exe` from `build\bin\Release` and `test_host.exe` / `test_launcher.exe` / fake DLLs from `build\bin\Debug` (and `/O2` targets from `build\bin\RelWithDebInfo`). **Build all three configs before running it.**
 
 ```bat
-build\bin\Release\unit_tests.exe                         :: 39 in-memory C++20 unit tests (~1.7 s), no CLI args
+build\bin\Release\unit_tests.exe                         :: 51 in-memory C++20 unit tests (~3 s), no CLI args
 python tools\run_all_tests.py --tier smoke --jobs 8      :: tiers: unit | smoke | core (default) | wine | wine-ec | soak | matrix | full
 python tools\run_all_tests.py "113." --jobs 1            :: single case: positional case-insensitive substring filter on the case name
 python tools\run_all_tests.py "DLL reload" --fail-fast
@@ -49,7 +49,7 @@ python tools\run_all_tests.py --list-counts
 ```
 
 - Unit-test gotcha: `DapServerT` runs on its own thread in `AdapterFixture` and sends a DAP response *before* issuing the agent call (e.g. `HandleNext` → `SendResponse` → `StartLineStep`). After `f.Request(...)`, use the mock's `WaitFor*Count` helpers (`tests/mock_adapter_components.hpp`) before asserting on `singleStepCalls` / `continueCalls` / `setBpCalls`. Don't read those vectors directly.
-- Where cases live: unit tests are in the `cases[]` table in `tests/unit_tests.cpp` `main()`. Python cases 01–70 are in `tools/run_all_tests.py` (`ALL_TESTS`), 71–181 are in `tools/tests_extended.py` (`EXTENDED_TESTS`), and the declarative combinatorial matrix is in `tools/tests_matrix.py`. Smoke/soak membership is the `SMOKE_NUMS` / `SOAK_NUMS` sets in `run_all_tests.py`.
+- Where cases live: unit tests are in the `cases[]` table in `tests/unit_tests.cpp` `main()`. Python cases 01–70 are in `tools/run_all_tests.py` (`ALL_TESTS`), 71–194 are in `tools/tests_extended.py` (`EXTENDED_TESTS`), and the declarative combinatorial matrix is in `tools/tests_matrix.py`. Smoke/soak membership is the `SMOKE_NUMS` / `SOAK_NUMS` sets in `run_all_tests.py`.
 - Wine tiers run `wine` (not `wine64`) via `wsl` in WSL2 Ubuntu. WSL (`/mnt/c/...`) and Wine (`Z:\mnt\c\...`) paths are derived from the checkout location via `to_wsl_path` / `to_wine_z_path` in `tools/e2e_test.py`, so any drive-letter checkout works. The VSIX's dev defaults come from the optional `VALKYRIEDBG_ROOT` env var (`LaunchConfig.DevBuildPath`). At launch, `LaunchConfig.ResolveNativePaths` picks the adapter/agent from the dialog's dev binaries folder (`DevBinariesDir`), then `VALKYRIEDBG_ROOT\build\bin\Release`, then the bundled `<ext>\Native\`, and prints the chosen paths to Debug Output. Pointing it at `build\bin\Release` means an adapter fix needs only a rebuild, not a VSIX reinstall (stop debugging first, since a running `dbg_adapter.exe` can't be overwritten).
 - `dbg_adapter.exe` options: `--log <file>` / `--log-dir <dir>`, `--verbose-log`, `--step-timeout <seconds>` (also `/steptimeout:<n>`; how long one F10/F11 may keep stepping a single source line before stopping mid-line, default 10, 0 = no limit; the VSIX passes `StepTimeoutSeconds`). `--list-processes [--host H] [--port P]` prints the agent machine's processes as JSON (`ListProcesses` RPC, used by the VSIX Attach tab) and exits.
 - Flight-recorder triage: `python tools\analyze_log.py <logs dir | session_*.jsonl | ValkyrieDbg_Diagnostics_*.zip> [--tail N] [--json]`.
@@ -69,7 +69,7 @@ The Wine-backed cases (`--tier wine`, and `[wine|` matrix cases) can target the 
   - `DebugBreakProcess` against a thread spinning in emulated code kills the target.
   - `SuspendThread` on a sibling that is mid-dispatch of its own int3 can block the agent (case 64).
   - Proton maps a child EXE into its parent as an image during `CreateProcess` (B28: EXE images are never targets).
-- Triage on the phone: `adb shell` runs as root, so `/proc/<pid>/task/*/{wchan,syscall}` shows where agent/target threads block (`anon_pipe_read` = waiting on wineserver). The flight recorder only flushes `stopped`/`exit`/warn/err/`session`/`pdb`/`bp`/`agent` records, so a `terminate()`d adapter loses its unflushed tail; closing its stdin lets a non-wedged adapter exit and flush. Agent `EvtDiagLog` (`agent` comp) is always flushed, so temporary agent-side breadcrumbs are the reliable probe.
+- Triage on the phone: `adb shell` runs as root, so `/proc/<pid>/task/*/{wchan,syscall}` shows where agent/target threads block (`anon_pipe_read` = waiting on wineserver). The flight recorder only flushes `stopped`/`exit`/warn/err/`session`/`pdb`/`bp`/`agent`/`step` records, so a `terminate()`d adapter loses its unflushed tail; closing its stdin lets a non-wedged adapter exit and flush. Agent `EvtDiagLog` (`agent` comp) is always flushed, so temporary agent-side breadcrumbs are the reliable probe.
 
 ## Architecture
 
@@ -89,6 +89,8 @@ The Wine-backed cases (`--tier wine`, and `[wine|` matrix cases) can target the 
 - The adapter owns symbols and DAP semantics: DIA PDB loading (`dia_symbols.cpp`), x64 `.pdata`/`.xdata` unwinding, locals and expression eval, source↔address BP binding, the per-stop 4 KB memory page cache, and the StepOut/Pause logic.
 - Connection loss (B47): if the agent socket closes without the adapter calling `Disconnect()`, `TcpClient` fires the connection-lost callback, and `DapServerT::HandleAgentConnectionLost` (via the event queue) prints a "Lost connection to the agent" line and sends `terminated`, at most once per session. The socket has keepalive (~15 s for a half-open peer).
 - Diagnostics: `adapter/diag_log.hpp` is the always-on JSONL flight recorder (`%LocalAppData%\ValkyrieDbg\logs\session_*.jsonl`, last 10 kept). It interleaves agent `EvtDiagLog` events. `adapter/json.hpp` is the in-house JSON library.
+- `profiler/` is ValkyrieProf (HANDOFF §8): OS-free headers (`profile_model.hpp`, plug-in `classify.hpp`, `aggregate.hpp`, Firefox Profiler and summary exporters) unit-tested with synthetic samples, plus `valk_prof.exe` (`report`/`export --synthetic`; `record` waits for protocol v5, so `kProtocolVersion` stays 4 until the §8.7 phone spikes are done). `test_host --prof hot|mem|thunk|wait [--prof-ms N]` runs the benchmark workloads.
+- `tools/valkyrie_mcp.py` is the MCP server for agent-driven debugging (HANDOFF §7), registered in `.mcp.json`. It drives `dbg_adapter.exe` through `DapClient` (`tools/e2e_test.py`); it uses FastMCP when `tools/requirements-mcp.txt` is installed and a built-in stdlib JSON-RPC server otherwise (`--stdlib-stdio` forces it). §7.8 issue bundles go to `%LocalAppData%\ValkyrieDbg\issues` and stay on the machine; `tools/replay_dap.py` replays a bundle's DAP transcript. The adapter supports DAP `readMemory` and `modules` for it.
 - `test_harness/` contains the debug targets: `test_host.exe` (flags such as `--edge 1..24`, `--opt`, `--noexp`, `--reload-dll`, `--crash`), `test_launcher.exe` (`--grandchild`, `--dual`), and fake DLLs (`fake_d3d12`, `/O2` `fake_d3d12_opt`, `fake_dxgi`, zero-export `fake_noexp`). Add new debugger scenarios here and drive them from a Python case.
 
 ## Critical invariants (do not regress — full rationale in HANDOFF.md §4)
@@ -103,6 +105,7 @@ The Wine-backed cases (`--tier wine`, and `[wine|` matrix cases) can target the 
 - **Never set the Trap Flag on a thread in native ARM64EC code**: under Wine/FEX the thread silently exits. Arm every step through `ArmSingleStep` (TF for x64 code, temporary successor BRKs for native code) and cancel with `CancelSoftStep` wherever TF would be cleared. A 0xCC written into native code doesn't trap either; it corrupts the instruction, so BP opcodes are always chosen per address (`OpcodeFor`/`IsNativeCodeAt`).
 - **Caller frames are scoped at the call instruction** (`UnwoundFrame::scopeVA`: `rip - 1`, or `pc - 4` in native code; B34). MSVC's ARM64 register live ranges end right after the `BL`, so looking up locals at the return address shows the caller's d8–d15/x19–x28 locals as `<unreadable>`.
 - **ARM64 `BL` pushes nothing**: call detection (StepRange step-over: `lastStepCallRet`) and StepOut's "real return" test (`m_stepOutCallerSp`) must not assume an x64-style return address at `[SP]` or SP+8 after return. PAC-signed return addresses are stripped with `VaMaskFor(highest mapped address)`, because Android kernels often use a 39-bit VA.
+- **Call the symbol engine only through `Symbols()->` in `DapServerT` (B48).** Both the DAP request thread and the event worker use it, and DIA's `SymbolManager` has no lock. The proxy holds `m_symMtx` for one call; don't hold it across a handler, and keep the order `m_stateMtx` → `m_symMtx` → `m_memCacheMtx`.
 - **Internal vs user breakpoints are ref-counted.** Removing an internal BP (`isInternal = true`) must not delete a co-located user BP.
 - **DLL unload purges BPs** in `[base, base+imageSize)`. The adapter then resets `verified = false` so the BPs re-bind on reload.
 - **VS DebugAdapterHost quirks:**

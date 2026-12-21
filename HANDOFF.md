@@ -10,9 +10,9 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.12) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.13) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 195 core cases, 1,802 matrix cases, 50 in-memory C++20 unit tests (~2.2 s)**
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 195 core cases, 1,802 matrix cases, 51 in-memory C++20 unit tests (~3 s)**
   - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (195), `wine` (41), `soak` (8), `matrix` (1,802), `full` (1,997), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
@@ -165,6 +165,7 @@ tools/
 37. **Hidden lines filtered in `stackTrace` (`B46`, `adapter/dia_symbols.cpp`, `adapter/dap_server.inl`):** When a stack frame lands on an MSVC hidden line (`0xF00F00` / `0xFEEFEE`), `HandleStackTrace` calls `SymbolManager::FindPreviousRealLine` to snap to the nearest preceding non-hidden source line in the same function (or omits `source`/`line` if none exists), matching Visual Studio while keeping raw DIA lines intact for `B38` stepping.
 38. **Filtered breakpoint hits must not kill a step in progress (§10, `ResumeAfterFilteredHit`):** the agent cancels its StepRange (`ClearRangeStep`) whenever *any* user BP traps, on any thread. A hit whose condition is false, whose hit count isn't reached, or that is a logpoint is resumed by the adapter. If an F10/F11 was in flight it must be rebuilt: an internal return BP in the stepping frame when the stepping thread is inside a callee, a "step" stop if it already reached a new line, otherwise `StartLineStep` again. StepOut and adapter-planted callee BPs (`m_tempStepBpAddr != 0`) survive in the agent, so those just `Continue`. A user BP co-located with our own step BP is handed back to the step logic as `InternalBreakpoint`. Regression: case 187 and unit test "false-condition BP inside a stepped-over call keeps the F10 alive".
 39. **A lost agent connection ends the DAP session (`B47`, `adapter/tcp_client.cpp`, `HandleAgentConnectionLost`):** when `TcpClient::ReaderLoop` exits without `Disconnect()` having been called (`m_closingByUs`), it calls the connection-lost callback. The callback only enqueues a `connectionLost` item on the event queue, behind any queued `EvtProcessExit`. If the session is live (launch/attach succeeded) and no `terminated` was sent yet (`m_terminatedSent`), the adapter logs `session`/`agent_connection_lost` (warn, always flushed), prints "Lost connection to the agent at host:port …" to Debug Output and sends `terminated`. It sends no `exited`, because the exit code is unknown. Before this, VS stayed in the session forever after a phone reboot, agent crash/Kill or `adb forward --remove`. The socket also has keepalive (5 s idle, 1 s interval), so a half-open connection (peer lost power, no RST) is detected in ~15 s. Regression: case 182 (agent killed while stopped and while running) and unit test "agent connection lost ends the DAP session (B47)".
+40. **Symbol engine calls are serialized (`B48`, `DapServerT::Symbols()`):** the DIA `SymbolManager` has no lock, yet the DAP request thread (`stackTrace`/`variables`/`evaluate`/`setBreakpoints`) and the event worker (module load/unload, BP re-binding, stepping, breakpoint conditions) both call it. `setBreakpoints` while the target runs could race `OnModuleLoad` inserting into `m_modules`, and condition evaluation registers variable handles concurrently with VS requests. Every call now goes through `Symbols()->...`, a proxy holding a recursive mutex for the full expression only (never across a handler). Lock order `m_stateMtx` → `m_symMtx` → `m_memCacheMtx`: the ReadMemFn callbacks take only the page-cache lock plus agent RPCs, which the TCP reader thread completes without symbols. Regression: unit test `TestAdapter_SymbolEngineCallsAreSerializedB48` (the mock's overlap probe sees two threads inside the engine without the lock).
 
 ---
 
@@ -208,16 +209,33 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 6. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
 7. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
 8. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
-9. ~~**Agentic debugging (MCP server):**~~ **P0 + P1 + §7.8 implemented & verified locally + WSL2 Wine** (`tools/valkyrie_mcp.py`, `tools/replay_dap.py`, DAP `readMemory`/`modules`, evaluator `*`/`&`/casts, cases 193–194, unit test 47). Remaining: P2 (worktree suffix binding, `run_to_line`, Claude Code plugin packaging) and phone `wine-ec` run.
+9. ~~**Agentic debugging (MCP server):**~~ **P0 + P1 + §7.8 implemented** (`90c55e6`; verified locally and on the phone, with the fixes and open items listed in §7; `tools/valkyrie_mcp.py`, `tools/replay_dap.py`, DAP `readMemory`/`modules`, evaluator `*`/`&`/casts, cases 193–194, unit test 47). Remaining: P2 (worktree suffix binding, `run_to_line`, Claude Code plugin packaging). The Wine case 194 passes on the phone in all three `wine-ec` combinations.
 10. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** **§8.8 Step 1 (x64 core) done** (`valk_symbols` static library, `profiler/` core + Firefox/summary exporters + `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50, draft Protocol v5 spec below). Waiting on Phase 0 phone spikes (§8.7) before freezing Protocol v5 (`kProtocolVersion` remains `4`).
 11. ~~**B47: the DAP session doesn't end when the agent connection is lost**~~ Done (§9, §4 item 39). The phone repro (Break All → `adb reboot`) hasn't been run yet.
-12. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done (§10). Local + **WSL2 Wine 9.0 cases 188–192 verified** (193/193 core green). Still to try in VS on the real Adreno `d3d12.dll` and phone `wine-ec` (after `wine_target.py deploy`).
+12. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done (§10). Wine cases 188–192 pass on the phone in all three `--tier wine-ec` combinations (2026-12-21, after `90c55e6`). Still to try in VS on the real Adreno `d3d12.dll`.
 
 ---
 
 ## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — P0 + P1 + §7.8 implemented
 
-Status: **P0 + P1 + §7.8 implemented and verified** (Windows + WSL2 Wine 9.0, cases 193–194, unit test 47; uncommitted in working tree per user request). Includes FastMCP (`async` + `anyio.to_thread.run_sync`) with a zero-dependency pure-stdlib JSON-RPC 2.0 MCP stdio fallback, DAP `readMemory` + `modules` (PDB match state), unary `*`/`&` and C pointer casts in `EvaluateExpression`, `run_and_collect`, `BpSpec.text`, launch profiles (`.valkyrie/profiles.json`), §7.8 issue bundles (`report_debugger_issue` / `list_debugger_issues` + `analyze_log.py` bundle support), and `tools/replay_dap.py`. Remaining: P2 (worktree suffix binding, `run_to_line`, plugin packaging) and phone `wine-ec` run.
+Status: **P0 + P1 + §7.8 implemented and verified** (`90c55e6`; Windows case 193 and unit test 47; Gemini reported the Wine case 194 passing on its machine). Includes FastMCP (`async` + `anyio.to_thread.run_sync`) with a zero-dependency pure-stdlib JSON-RPC 2.0 MCP stdio fallback, DAP `readMemory` + `modules` (PDB match state), unary `*`/`&` and C pointer casts in `EvaluateExpression`, `run_and_collect`, `BpSpec.text`, launch profiles (`.valkyrie/profiles.json`), §7.8 issue bundles (`report_debugger_issue` / `list_debugger_issues` + `analyze_log.py` bundle support), and `tools/replay_dap.py`. Remaining: P2 (worktree suffix binding, `run_to_line`, plugin packaging).
+
+**Verification of `90c55e6` (ARM64 side).** Phone `--tier wine-ec --jobs 1` (2026-12-21): all three combinations OK (x64/x64 35 pass + 6 XFAIL + case 64 XPASS; arm64ec/x64 34 + 7 XFAIL; arm64ec/arm64ec 38 + 3 XFAIL), including 188–192 and the MCP Wine case 194. Locally, case 193 passes, and now runs the same session through the stdlib server and through FastMCP (the `.mcp.json` default). Fixed after review:
+- FastMCP mode crashed on the first `tools/list` with mcp 1.28 (string annotations under `from __future__ import annotations`, and a `Dict` return annotation that turned on structured output); error results now carry `isError`.
+- The stdlib server read stdin as cp1252 on Windows (garbled non-ASCII paths; bytes such as 0x9D killed it). It is UTF-8 now and answers parse errors and batches instead of dropping them.
+- `debug_launch`/`debug_attach` leaked the adapter (and its auto-started agent) on any error other than `RuntimeError` after the process started.
+- `run_and_collect` replaced every breakpoint in a probed file with the probes; it now keeps the user's breakpoints and restores them on return (`callers: 0` no longer becomes 3).
+- After the session ended, waits blocked for the full timeout and then reported `running`, and every later wait filed another auto issue; the exit summary is now sticky and auto issues are filed once.
+- The bundle writer iterated the DAP ring while the reader thread appended to it; children no longer inherit the MCP stdin (`adb shell` could swallow frames).
+- Condition grammar: unary `*` / `&` on names now works in breakpoint conditions (`*p == 3`, `*&i == 5`); C casts stay watch/hover only.
+
+Still open:
+- A tool whose DAP request triggers an auto issue returns only `{"error": ...}`, without the `debugger_issue` field §7.8 promises.
+- §7.8 detections not implemented: auto-filing on DAP error responses, scanning flight-recorder `err`/`warn` records, post-stop invariant checks (a stub). The Android bundle captures only `ps`, not `/proc/<pid>/task/*/{wchan,syscall}`; `stop.json` has no locals/registers.
+- The flight-log copy in a bundle isn't flushed first (close the adapter's stdin) and falls back to the newest `session_*.jsonl`, which may be the user's VS session.
+- Unbound-reason diagnosis falls back to all modules when the target DLL isn't loaded yet, so it says "no matching PDB (ntdll…)" instead of "module not loaded yet".
+- `tools/replay_dap.py` can't get past the first stop: it replays recorded `threadId`/`frameId`/`variablesReference` values (they differ per run) and aborts on the first failed request.
+- Cleanup gaps: in FastMCP mode `cleanup_on_exit` waits for an in-flight wait (up to 600 s); `debug_attach` detaches a previous *launch* session, leaving its target running.
 
 ### 7.1 Context
 ValkyrieDbg already runs headless:
@@ -665,7 +683,7 @@ The bundle stays on the machine. It contains target paths, source excerpts and m
 
 ## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Step 1 (x64 core) done, v5 drafted
 
-Status: **§8.8 Step 1 implemented and verified** (`valk_symbols` static library extracted in `adapter/CMakeLists.txt`; `profiler/` core model, plug-in `ClassifierTable`, recursion-safe `AggregateProfile` with per-cluster PMU metrics & line heat, Firefox Profiler + Summary exporters, `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50; uncommitted in working tree). Protocol stays at **v4** until Phase 0 spikes (§8.7) complete on the phone.
+Status: **§8.8 Step 1 implemented and verified** (`valk_symbols` static library extracted in `adapter/CMakeLists.txt`; `profiler/` core model, plug-in `ClassifierTable`, recursion-safe `AggregateProfile` with per-cluster PMU metrics & line heat, Firefox Profiler + Summary exporters, `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50; `90c55e6`). Protocol stays at **v4** until Phase 0 spikes (§8.7) complete on the phone.
 
 ### 8.1 Context
 There is no VTune-class profiler for ARM64EC code:
@@ -942,11 +960,26 @@ These keep the ARM64 layers additive, so the core doesn't have to be rewritten:
 
 Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit that the other side verifies before building on it.
 
+#### Step 1 review (x64 hand-off `90c55e6`, verified by the ARM64 side)
+Builds in all configs and ARM64EC; `valk_prof report|export --synthetic` runs; unit tests 48–50 pass; `--tier core` shows no regressions from the `valk_symbols` split. The Debug `unit_tests` build needed `/bigobj` (C1128, fixed in `tests/CMakeLists.txt`). For the x64 implementer to fix before step 4 builds on the core:
+1. **Confirmed: profiler.firefox.com cannot load the Firefox export.** It claims processed `preprocessedProfileVersion: 48`, so the site runs every upgrader from 49 up. The v52 upgrader calls `profile.meta.markerSchema.map(...)` unguarded and `meta.markerSchema` isn't written (TypeError). Later upgraders also read `thread.markers`, `frameTable.implementation`, `thread.resourceTable` and `thread.nativeSymbols`, none of which are written. Emit a complete shape or (simpler, more stable) the Gecko format, and add a test that checks the required tables and columns. **Acceptance: the file loads in profiler.firefox.com.**
+2. **Confirmed: sample weights are 10⁶× too large.** `weightType: "tracing-ms"` with `weightNs` written as is (1000000 per 1 ms sample). Write ms, or use `weightType: "samples"`.
+3. **Confirmed: empty PMU blocks.** `aggregate.hpp` creates `pmuByCluster[cluster]` (and the global map) for samples without counters, so the summary shows `ipc: 0` etc. for every hotspot. Only touch the map when the sample has counters.
+4. Line heat is keyed by line number only and filed under the function's first source file, so inlined `inl.h:10` and `f.cpp:10` merge. Key by `(sourceFile, line)`.
+5. Call edges are counted per occurrence (`{A,B,A,B}` counts B→A twice in one sample) and can exceed 100%. The inclusive-time recursion guard itself is correct.
+6. Off-CPU samples drop their frames, so a wait can't be classified by its leaf frame (§8.3); in the Firefox export they look like CPU samples, and samples aren't time-sorted per thread.
+7. Counter ids: L1I/L1D TLB refills (8, 9) are dropped, so TLB MPKI can't be produced, and raw ARMv8 event numbers would collide with `CounterKind` values. Importers must map raw events to `CounterKind`.
+8. `main.cpp` always uses the ARM64EC rule table, so on x64 any VA outside the module list becomes "FEX JIT".
+9. Contract 6: no `// ARM64: see HANDOFF §8` markers in `profiler/`. Candidates: the kernel cutoff `0xFFFF800000000000` (misses the arm64 Linux linear map at `0xFFFF0000…`), the kernel branch setting `CodeKind::Arm64` on x64, and the Firefox `libs` arch guessed from a non-empty `codeRanges`. `ResolvedFrame::codeKind` is never read (contract 4).
+10. Summary JSON: buckets are keyed by display name (add stable ids); call edges, top waits and the global PMU aren't exported; tie order isn't stable.
+11. The ARM64-side classifier rules Gemini drafted (ours to own): `Contains("vulkan")` puts `winevulkan.dll`/`.so` in GPU Driver, which breaks the d3d12 → winevulkan → Wine unix → driver chain (anchor the match, Wine rules first); `#`-prefixed names are classed as EC thunks, but in ARM64EC `#foo` is the native body (the §8.3 table says the same and needs correcting too).
+12. Tests mostly check lengths and ranges. Add exact-number checks for the bucket breakdown, call edges, `main`'s total, wait reasons, classifier precedence and range boundaries, and the Firefox column consistency and weight units.
+
 #### Draft Protocol v5 Wire Layout (PROPOSED — NOT YET MERGED; `kProtocolVersion` stays `4` until Phase 0 spikes finish)
 
-All frames use the existing single-`send()` 12-byte `FrameHeader` (`kWireMagic`, `MsgType`, `flags`, `seq`, `payloadSize`), little-endian `ByteWriter`/`ByteReader` encoding:
+All frames use the existing single-`send()` 16-byte `FrameHeader` (`kWireMagic`, `MsgType`, `flags`, `seq`, `payloadSize`), little-endian `ByteWriter`/`ByteReader` encoding:
 
-- **`ProfModules = 18`:**
+- **`ProfModules = 18`** (review note: the existing `ListModules = 14` already returns `ModuleInfo` with `codeRanges`; reuse it unless a profiling-specific field is needed, and drop this request before the v5 freeze):
   - Request: `u32 pid`
   - Response: `u32 status` (`0 = ok`), `u32 count`, `count × ModuleInfo` (same `WriteModuleInfo` layout including `codeRanges`!)
 - **`ProfThreads = 19`:**
@@ -1100,7 +1133,7 @@ Data tips and Autos arrive as `evaluate` requests. `EvaluateExpression` resolves
 - **Cost:** a filtered hit is a full agent round trip (stop event, regs, locals, Continue), about 1–7 ms on the phone. A conditional BP in a hot loop slows the target accordingly. Agent-side pre-filtering of simple `reg/mem <op> const` conditions would remove the round trip, but needs a protocol bump.
 - **Known gaps:**
   - When a *different* thread's filtered hit cancels an in-flight StepRange and the stepping thread is still on its start line, the adapter re-issues `StartLineStep`, which freezes the hit thread with IP back on the BP. When it's thawed it traps again, so that one hit is evaluated twice (hit count +1, logpoint printed twice).
-  - The symbol engine has no lock of its own. Condition evaluation runs on the event thread, as rebinds already did, while VS can't query the stopped state.
+  - ~~The symbol engine has no lock of its own.~~ Fixed by B48 (§4 item 40).
   - VS's "When changed" condition isn't expressible in DAP.
 
 ### 10.4 Tests

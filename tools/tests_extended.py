@@ -10,6 +10,7 @@ Covers all 21 audited bugs (B1-B21):
   - Category 14 (146-160): Expanded Live WSL2 Wine 9.0 Matrix & 50-step Wine Soak
 """
 
+import collections
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -2472,6 +2474,10 @@ def tc185_conditional_breakpoints(wine=False):
     assert stops == [14, 16, 18], stops
     stops, _, _ = _run_cond_session(wine, [{"line": ln, "condition": "mode == FakeMode::On && (i & 3) == 0 || negOne != -1"}])
     assert stops == [12, 16], stops
+    # unary * / & in a condition (folded into the name path and dereferenced by EvaluateExpression).
+    # C casts are not part of the condition grammar (watch/hover only).
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "condition": "*&i == 5 || *&negOne != -1"}])
+    assert stops == [5], stops
 
 
 def tc186_hit_count_logpoint_and_bad_condition(wine=False):
@@ -2537,24 +2543,29 @@ def tc187_step_over_call_with_false_condition_bp(wine=False):
 class _StdioMcpClient:
     """Minimal MCP JSON-RPC 2.0 stdio client driving tools/valkyrie_mcp.py as a real subprocess."""
 
-    def __init__(self, issues_dir, log_dir):
+    def __init__(self, issues_dir, log_dir, fastmcp=False):
         mcp_script = os.path.join(ROOT, "tools", "valkyrie_mcp.py")
+        cmd = [
+            sys.executable,
+            mcp_script,
+            "--adapter", ADAPTER_EXE,
+            "--source-root", ROOT,
+            "--issues-dir", issues_dir,
+            "--log-dir", log_dir,
+        ]
+        if not fastmcp:
+            cmd.append("--stdlib-stdio")
         self.proc = subprocess.Popen(
-            [
-                sys.executable,
-                mcp_script,
-                "--adapter", ADAPTER_EXE,
-                "--source-root", ROOT,
-                "--issues-dir", issues_dir,
-                "--log-dir", log_dir,
-                "--stdlib-stdio",
-            ],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
         )
+        # Drain stderr (CLAUDE.md: never leave a pipe unread). FastMCP logs a line per request there.
+        self._stderr_tail = collections.deque(maxlen=200)
+        threading.Thread(target=lambda: [self._stderr_tail.append(l) for l in self.proc.stderr], daemon=True).start()
         self._id = 1
         r = self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
         assert "serverInfo" in r, r
@@ -2573,15 +2584,20 @@ class _StdioMcpClient:
         msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
         self.proc.stdin.write(json.dumps(msg) + "\n")
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        assert line, f"EOF from valkyrie_mcp.py; stderr={self.proc.stderr.read()}"
-        resp = json.loads(line)
+        while True:
+            line = self.proc.stdout.readline()
+            assert line, f"EOF from valkyrie_mcp.py; stderr={''.join(self._stderr_tail)}"
+            resp = json.loads(line)
+            if resp.get("id") == rid:  # skip server notifications (FastMCP may send log/progress messages)
+                break
         assert "error" not in resp, resp
         return resp["result"]
 
     def call_tool(self, name, arguments=None):
         res = self.rpc("tools/call", {"name": name, "arguments": arguments or {}})
         text = res["content"][0]["text"]
+        if res.get("isError") and not text.lstrip().startswith("{") and "{" in text:
+            text = text[text.index("{"):]  # FastMCP prefixes "Error executing tool <name>: "
         return json.loads(text)
 
     def close(self):
@@ -2595,13 +2611,24 @@ class _StdioMcpClient:
             self.proc.kill()
 
 
-def tc193_mcp_agent_drives_session(wine=False):
+def tc193_mcp_both_servers():
+    """Case 193 through the stdlib JSON-RPC server, then through FastMCP (the `.mcp.json` default) when installed."""
+    tc193_mcp_agent_drives_session()
+    try:
+        import mcp.server.fastmcp  # noqa: F401
+    except Exception:
+        print("    [193] mcp not installed: FastMCP pass skipped (pip install -r tools/requirements-mcp.txt)")
+        return
+    tc193_mcp_agent_drives_session(fastmcp=True)
+
+
+def tc193_mcp_agent_drives_session(wine=False, fastmcp=False):
     """§7: Real MCP stdio session (launch, BpSpec.text, list_modules, evaluate */&/cast, read_memory, step, run_and_collect, §7.8 issue bundle)."""
     tmp_dir = tempfile.mkdtemp(prefix="valk_mcp_test_")
     issues_dir = os.path.join(tmp_dir, "issues")
     log_dir = os.path.join(tmp_dir, "logs")
     wine_proc = None
-    client = _StdioMcpClient(issues_dir, log_dir)
+    client = _StdioMcpClient(issues_dir, log_dir, fastmcp=fastmcp)
     try:
         tools = client.rpc("tools/list")["tools"]
         tool_names = {t["name"] for t in tools}
@@ -2703,6 +2730,10 @@ def tc193_mcp_agent_drives_session(wine=False):
                 "timeout_s": 15.0,
             })
             assert st2["state"] == "stopped", st2
+            # A user breakpoint in the probed file must survive run_and_collect (setBreakpoints replaces the file).
+            ub = client.call_tool("set_breakpoints", {"file": FAKE_D3D12_CPP, "specs": [
+                {"text": "// COND_AFTER_CALL", "condition": "i == 7"}]})
+            assert len(ub["breakpoints"]) == 1, ub
             rc = client.call_tool("run_and_collect", {
                 "probes": [{
                     "bp": {"file": FAKE_D3D12_CPP, "text": "// COND_LOOP_BP"},
@@ -2711,12 +2742,25 @@ def tc193_mcp_agent_drives_session(wine=False):
                     "callers": 2,
                 }],
                 "timeout_s": 20.0,
-                "then": "continue",
+                "then": "stop",
             })
             assert rc["total_hits"] == 5, rc
             vals = [int(row["values"]["i"]) for row in rc["probes"][0]["rows"]]
             assert vals == [0, 1, 2, 3, 4], vals
-            assert rc.get("exit", {}).get("exit_code") == 0, rc
+            assert rc["state"] == "stopped", rc
+            # Probes are gone and the user's i == 7 breakpoint is back: the next stop is there, not the probe line.
+            nxt = client.call_tool("continue_execution", {"timeout_s": 15.0})
+            assert nxt["state"] == "stopped", nxt
+            assert "COND_AFTER_CALL" in open(FAKE_D3D12_CPP, encoding="utf-8").read().splitlines()[
+                int(nxt["frame"]["line"]) - 1], nxt
+            assert str(client.call_tool("evaluate", {"expression": "i"}).get("value")).startswith("7"), nxt
+            client.call_tool("set_breakpoints", {"file": FAKE_D3D12_CPP, "specs": []})
+            ex2 = client.call_tool("continue_execution", {"timeout_s": 15.0})
+            assert ex2["state"] == "exited" and ex2["exit_code"] == 0, ex2
+            # The session has ended: later waits answer at once with the same exit (no 600 s wait, no "running").
+            t0 = time.time()
+            again = client.call_tool("wait_for_stop", {"timeout_s": 30.0})
+            assert again["state"] == "exited" and time.time() - t0 < 5.0, again
             client.call_tool("debug_stop", {"mode": "terminate"})
     finally:
         client.close()
@@ -2868,7 +2912,7 @@ EXTENDED_TESTS = [
     ("192. [Wine 9.0] [UX] F10 over a call whose callee has a false-condition BP / logpoint",
      lambda: tc187_step_over_call_with_false_condition_bp(wine=True)),
     ("193. [MCP] Agent drives local session (BpSpec.text, */&/cast, read_memory, run_and_collect, §7.8 bundle)",
-     tc193_mcp_agent_drives_session),
+     tc193_mcp_both_servers),
     ("194. [Wine 9.0] [MCP] Agent drives Wine session (BpSpec.text, */&/cast, read_memory, step)",
      lambda: tc193_mcp_agent_drives_session(wine=True)),
 ]

@@ -185,6 +185,7 @@ class ValkyrieMcpSession:
         self._last_exit_code: Optional[int] = None
         self._saw_exited_event: bool = False
         self._saw_connection_lost: bool = False
+        self._last_exit_summary: Optional[Dict[str, Any]] = None
 
         # Per-file breakpoint tracking: norm_path -> {"file": str, "specs": [...], "bound": [...]}
         self._bp_map: Dict[str, Dict[str, Any]] = {}
@@ -473,6 +474,8 @@ class ValkyrieMcpSession:
         return summary
 
     def _build_exit_summary(self) -> Dict[str, Any]:
+        if self._state == "exited" and self._last_exit_summary is not None:
+            return dict(self._last_exit_summary)  # already ended: don't re-file the same auto issue
         self._state = "exited"
         self._clear_stop_cache()
         new_out, _ = self._new_output_since_last_stop(cap=20)
@@ -496,12 +499,17 @@ class ValkyrieMcpSession:
             )
             res["connection_lost"] = True
             res["debugger_issue"] = issue
+        self._last_exit_summary = res
         return res
 
     def _wait_control_event(self, timeout_s: float) -> Dict[str, Any]:
         """Wait for the next stopped / exited / terminated event, returning StopSummary, exit summary, or running."""
         if not self._dap:
             return {"state": self._state, "error": "No active debug session"}
+        if self._state == "exited" and self._last_exit_summary is not None:
+            # The session already ended (exit, adapter EOF, lost agent): answer at once instead of waiting out the
+            # timeout and reporting a dead target as "running".
+            return dict(self._last_exit_summary)
         timeout_s = max(0.1, min(float(timeout_s), 600.0))
         deadline = time.monotonic() + timeout_s
 
@@ -560,6 +568,7 @@ class ValkyrieMcpSession:
                     )
                     res = self._build_exit_summary()
                     res["debugger_issue"] = issue
+                    self._last_exit_summary = res
                     return res
                 raise
             if msg.get("type") == "event":
@@ -570,8 +579,9 @@ class ValkyrieMcpSession:
                 if self._saw_exited_event:
                     return self._build_exit_summary()
 
-        self._state = "running"
-        return {"state": "running", "t_ms": self._elapsed_ms()}
+        if self._state != "stopped":  # a timed-out wait on a stopped target must not report it as running
+            self._state = "running"
+        return {"state": self._state, "t_ms": self._elapsed_ms()}
 
     def _apply_breakpoints_for_file(self, file_path: str, specs: List[Dict[str, Any]]) -> Dict[str, Any]:
         dap_bps: List[Dict[str, Any]] = []
@@ -717,10 +727,10 @@ class ValkyrieMcpSession:
 
         # Write tool_calls.jsonl & dap.jsonl
         with open(os.path.join(bdir, "tool_calls.jsonl"), "w", encoding="utf-8") as f:
-            for tc in self._tool_calls:
+            for tc in list(self._tool_calls):
                 f.write(json.dumps(tc) + "\n")
         with open(os.path.join(bdir, "dap.jsonl"), "w", encoding="utf-8") as f:
-            for dm in self._dap_ring:
+            for dm in list(self._dap_ring):  # snapshot: the DapClient reader thread appends concurrently
                 f.write(json.dumps(dm) + "\n")
 
         # Write launch.json, breakpoints.json, modules.json, stop.json
@@ -762,7 +772,8 @@ class ValkyrieMcpSession:
             adir = os.path.join(bdir, "android")
             os.makedirs(adir, exist_ok=True)
             try:
-                r = subprocess.run(["adb", "shell", "ps -A -o PID,STAT,NAME"], capture_output=True, text=True, timeout=5)
+                r = subprocess.run(["adb", "shell", "ps -A -o PID,STAT,NAME"], capture_output=True, text=True, timeout=5,
+                                   stdin=subprocess.DEVNULL)  # never let a child read the MCP stdin
                 with open(os.path.join(adir, "ps.txt"), "w", encoding="utf-8") as f:
                     f.write(r.stdout)
             except Exception:
@@ -890,6 +901,7 @@ class ValkyrieMcpSession:
             self._last_exit_code = None
             self._saw_exited_event = False
             self._saw_connection_lost = False
+            self._last_exit_summary: Optional[Dict[str, Any]] = None
             self._bp_map.clear()
             self._func_bps.clear()
             self._clear_stop_cache()
@@ -931,14 +943,15 @@ class ValkyrieMcpSession:
             try:
                 self._dap_request("initialize", {"adapterID": "wine-dll-dbg"}, timeout=10.0)
                 self._dap_request("launch", launch_payload, timeout=20.0)
-            except RuntimeError as ex:
+            except (RuntimeError, TimeoutError) as ex:
                 err_txt = str(ex)
                 self._stop_locked(mode="terminate")
                 # Classify connection/environment errors cleanly (§7.8: no bug bundle for environment errors)
                 if "Could not connect to dbg_agent" in err_txt:
                     hint = (
-                        f"Agent not reachable at {host}:{port}. "
-                        "On Android run `adb forward tcp:{p} tcp:{p}` and start dbg_agent.exe inside Winlator."
+                        f"Agent not reachable at {host}:{port}. Start dbg_agent.exe on the target "
+                        "(or pass auto_start_agent=true for a local one). For Winlator, start it inside Winlator "
+                        "and run `adb forward tcp:{p} tcp:{p}`."
                     ).format(p=port)
                     return {"state": "idle", "class": "environment", "error": hint, "raw": err_txt}
                 if "Hello handshake failed" in err_txt:
@@ -950,31 +963,36 @@ class ValkyrieMcpSession:
                     }
                 return {"state": "idle", "class": "environment", "error": err_txt}
 
-            self._dap.wait_event("initialized", timeout=15.0)
-            self._drain_buffered_events()
+            try:
+                self._dap.wait_event("initialized", timeout=15.0)
+                self._drain_buffered_events()
 
-            # Group initial breakpoints by file and set BEFORE configurationDone!
-            bound_summary: List[Dict[str, Any]] = []
-            by_file: Dict[str, List[Dict[str, Any]]] = {}
-            for sp in (breakpoints or []):
-                fp = sp.get("file", "")
-                if fp:
-                    by_file.setdefault(fp, []).append(sp)
-            for fp, specs in by_file.items():
-                bound_summary.append(self._apply_breakpoints_for_file(fp, specs))
+                # Group initial breakpoints by file and set BEFORE configurationDone!
+                bound_summary: List[Dict[str, Any]] = []
+                by_file: Dict[str, List[Dict[str, Any]]] = {}
+                for sp in (breakpoints or []):
+                    fp = sp.get("file", "")
+                    if fp:
+                        by_file.setdefault(fp, []).append(sp)
+                for fp, specs in by_file.items():
+                    bound_summary.append(self._apply_breakpoints_for_file(fp, specs))
 
-            if function_breakpoints:
-                fb_resp = self._dap_request(
-                    "setFunctionBreakpoints",
-                    {"breakpoints": [{"name": n} for n in function_breakpoints]},
-                    timeout=10.0,
-                )
-                self._func_bps = [
-                    {"name": function_breakpoints[i], **b}
-                    for i, b in enumerate(fb_resp.get("body", {}).get("breakpoints", []))
-                ]
+                if function_breakpoints:
+                    fb_resp = self._dap_request(
+                        "setFunctionBreakpoints",
+                        {"breakpoints": [{"name": n} for n in function_breakpoints]},
+                        timeout=10.0,
+                    )
+                    self._func_bps = [
+                        {"name": function_breakpoints[i], **b}
+                        for i, b in enumerate(fb_resp.get("body", {}).get("breakpoints", []))
+                    ]
 
-            self._dap_request("configurationDone", {}, timeout=15.0)
+                self._dap_request("configurationDone", {}, timeout=15.0)
+            except Exception as ex:  # noqa: BLE001 - never leave the adapter/agent running on a failed start
+                self._stop_locked(mode="terminate")
+                return {"state": "idle", "class": "debugger_bug",
+                        "error": f"Session start failed after launch: {ex}"}
             self._state = "running"
             res = self._wait_control_event(timeout_s)
             res["bound_breakpoints"] = bound_summary
@@ -1004,6 +1022,7 @@ class ValkyrieMcpSession:
             self._last_exit_code = None
             self._saw_exited_event = False
             self._saw_connection_lost = False
+            self._last_exit_summary: Optional[Dict[str, Any]] = None
             self._bp_map.clear()
             self._func_bps.clear()
             self._clear_stop_cache()
@@ -1037,35 +1056,40 @@ class ValkyrieMcpSession:
             try:
                 self._dap_request("initialize", {"adapterID": "wine-dll-dbg"}, timeout=10.0)
                 self._dap_request("attach", attach_payload, timeout=20.0)
-            except RuntimeError as ex:
+            except (RuntimeError, TimeoutError) as ex:
                 err_txt = str(ex)
                 self._stop_locked(mode="detach")
                 return {"state": "idle", "class": "environment", "error": err_txt}
 
-            self._dap.wait_event("initialized", timeout=15.0)
-            self._drain_buffered_events()
+            try:
+                self._dap.wait_event("initialized", timeout=15.0)
+                self._drain_buffered_events()
 
-            bound_summary: List[Dict[str, Any]] = []
-            by_file: Dict[str, List[Dict[str, Any]]] = {}
-            for sp in (breakpoints or []):
-                fp = sp.get("file", "")
-                if fp:
-                    by_file.setdefault(fp, []).append(sp)
-            for fp, specs in by_file.items():
-                bound_summary.append(self._apply_breakpoints_for_file(fp, specs))
+                bound_summary: List[Dict[str, Any]] = []
+                by_file: Dict[str, List[Dict[str, Any]]] = {}
+                for sp in (breakpoints or []):
+                    fp = sp.get("file", "")
+                    if fp:
+                        by_file.setdefault(fp, []).append(sp)
+                for fp, specs in by_file.items():
+                    bound_summary.append(self._apply_breakpoints_for_file(fp, specs))
 
-            if function_breakpoints:
-                fb_resp = self._dap_request(
-                    "setFunctionBreakpoints",
-                    {"breakpoints": [{"name": n} for n in function_breakpoints]},
-                    timeout=10.0,
-                )
-                self._func_bps = [
-                    {"name": function_breakpoints[i], **b}
-                    for i, b in enumerate(fb_resp.get("body", {}).get("breakpoints", []))
-                ]
+                if function_breakpoints:
+                    fb_resp = self._dap_request(
+                        "setFunctionBreakpoints",
+                        {"breakpoints": [{"name": n} for n in function_breakpoints]},
+                        timeout=10.0,
+                    )
+                    self._func_bps = [
+                        {"name": function_breakpoints[i], **b}
+                        for i, b in enumerate(fb_resp.get("body", {}).get("breakpoints", []))
+                    ]
 
-            self._dap_request("configurationDone", {}, timeout=15.0)
+                self._dap_request("configurationDone", {}, timeout=15.0)
+            except Exception as ex:  # noqa: BLE001 - never leave the adapter attached on a failed start
+                self._stop_locked(mode="detach")
+                return {"state": "idle", "class": "debugger_bug",
+                        "error": f"Session start failed after attach: {ex}"}
             self._state = "running"
             res = self._wait_control_event(timeout_s)
             res["bound_breakpoints"] = bound_summary
@@ -1081,7 +1105,8 @@ class ValkyrieMcpSession:
     ) -> Dict[str, Any]:
         procs: List[Dict[str, Any]] = []
         if local:
-            r = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=10)
+            r = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=10,
+                               stdin=subprocess.DEVNULL)
             if r.returncode != 0:
                 return {"error": r.stderr.strip() or "tasklist failed", "processes": []}
             for row in csv.reader(io.StringIO(r.stdout)):
@@ -1091,6 +1116,7 @@ class ValkyrieMcpSession:
             r = subprocess.run(
                 [self.adapter_path, "--list-processes", "--host", host, "--port", str(port)],
                 capture_output=True,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 timeout=10,
             )
@@ -1169,7 +1195,7 @@ class ValkyrieMcpSession:
                     "spec": {**bp, "line": int(line)},
                     "evaluate": list(pr.get("evaluate") or []),
                     "max_hits": max(1, int(pr.get("max_hits", 20) or 20)),
-                    "callers": max(0, int(pr.get("callers", 3) or 3)),
+                    "callers": max(0, int(3 if pr.get("callers") is None else pr.get("callers"))),
                     "hits": 0,
                     "rows": [],
                     "active": True,
@@ -1177,9 +1203,20 @@ class ValkyrieMcpSession:
                 probe_states.append(pstate)
                 by_file.setdefault(fp, []).append((idx, pstate["spec"]))
 
+            # setBreakpoints replaces a file's whole set, so keep the user's own breakpoints in each probed file
+            # alongside the probes, and put back exactly the user's set when we return.
+            user_specs: Dict[str, List[Dict[str, Any]]] = {
+                fp: list((self._bp_map.get(_norm_path(fp)) or {}).get("specs", [])) for fp in by_file
+            }
+
+            def _apply_with_probes(fp: str) -> Dict[str, Any]:
+                active = [ps["spec"] for ps in probe_states if ps["active"] and ps["file"] == fp]
+                return self._apply_breakpoints_for_file(fp, user_specs[fp] + active)
+
             for fp, items in by_file.items():
-                applied = self._apply_breakpoints_for_file(fp, [sp for _, sp in items])
-                for (pidx, _), binfo in zip(items, applied.get("breakpoints", [])):
+                applied = _apply_with_probes(fp)
+                probe_bound = applied.get("breakpoints", [])[len(user_specs[fp]):]
+                for (pidx, _), binfo in zip(items, probe_bound):
                     if binfo.get("line"):
                         probe_states[pidx]["actual_line"] = int(binfo["line"])
 
@@ -1245,15 +1282,21 @@ class ValkyrieMcpSession:
                 # If this probe hit its cap, deactivate it and update that file's breakpoints
                 if matched_probe["hits"] >= matched_probe["max_hits"]:
                     matched_probe["active"] = False
-                    fp = matched_probe["file"]
-                    still_active = [ps["spec"] for ps in probe_states if ps["active"] and ps["file"] == fp]
-                    self._apply_breakpoints_for_file(fp, still_active)
+                    _apply_with_probes(matched_probe["file"])
 
                 all_capped = all(not ps["active"] for ps in probe_states)
                 if stop_after_hits is not None and total_hits >= int(stop_after_hits):
                     break
                 if all_capped and then == "stop":
                     break
+
+            # Remove the probes (restore the user's breakpoints) unless the session is gone.
+            if self._dap is not None and self._state != "exited":
+                for fp in by_file:
+                    try:
+                        self._apply_breakpoints_for_file(fp, user_specs[fp])
+                    except Exception:  # noqa: BLE001 - best effort; the result below still reports the hits
+                        pass
 
             res: Dict[str, Any] = {
                 "state": self._state,
@@ -1887,6 +1930,14 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
         for (name, desc, _fn, schema) in specs
     ]
 
+    # MCP stdio is UTF-8. Piped stdin/stdout default to the ANSI code page (cp1252) on Windows, which garbles
+    # non-ASCII paths and raises UnicodeDecodeError (killing the server) on bytes such as 0x9D in "❌".
+    for stream in (sys.stdin, sys.stdout):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace", newline="\n")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
     def write_msg(obj: Dict[str, Any]) -> None:
         sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
         sys.stdout.flush()
@@ -1898,6 +1949,10 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
         try:
             req = json.loads(raw_line)
         except json.JSONDecodeError:
+            write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            continue
+        if not isinstance(req, dict):  # JSON-RPC batches are not used by MCP clients
+            write_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             continue
         req_id = req.get("id")
         method = req.get("method", "")
@@ -1912,7 +1967,7 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
                 "result": {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "valkyrie-dbg", "version": "1.0.12"},
+                    "serverInfo": {"name": "valkyrie-dbg", "version": "1.0.13"},
                 },
             })
         elif method == "ping":
@@ -1927,7 +1982,7 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
                 write_msg({
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32601, "message": f"Unknown tool: {tname}"},
+                    "error": {"code": -32602, "message": f"Unknown tool: {tname}"},
                 })
                 continue
             try:
@@ -1964,12 +2019,24 @@ def _run_fastmcp(sess: ValkyrieMcpSession) -> None:
     mcp = FastMCP("valkyrie-dbg")
 
     # Wrap every sync session method in an async worker-thread call so long waits never stall stdio (§7.6 #1).
+    try:
+        from mcp.server.fastmcp.exceptions import ToolError  # type: ignore
+    except Exception:  # older mcp: any exception becomes an isError result
+        ToolError = RuntimeError  # type: ignore[misc,assignment]
+
     def _wrap(fn: Callable[..., Dict[str, Any]]):
-        sig = inspect.signature(fn)
+        # `from __future__ import annotations` leaves the annotations as strings, and FastMCP does not re-evaluate a
+        # supplied __signature__, so resolve them here (else pydantic: "debug_launchArguments is not fully defined").
+        # The tools return a JSON string, so declare `str`: a Dict return annotation turns on structured output and
+        # every call then fails output validation.
+        sig = inspect.signature(fn, eval_str=True).replace(return_annotation=str)
 
         async def _async_tool(*args: Any, **kwargs: Any) -> str:
             res = await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
-            return json.dumps(res)
+            text = json.dumps(res)
+            if isinstance(res, dict) and res.get("error"):
+                raise ToolError(text)  # surfaces as isError=true, like the stdlib server
+            return text
 
         _async_tool.__name__ = fn.__name__
         _async_tool.__signature__ = sig  # type: ignore[attr-defined]

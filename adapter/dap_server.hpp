@@ -195,6 +195,25 @@ private:
     uint32_t LookupPidForThread(uint32_t tid);
     void ClearStoppedCaches();
 
+    // B48: the symbol engine (DIA SymbolManager) is not thread-safe, and both the DAP request thread (stackTrace,
+    // variables, evaluate, setBreakpoints) and the event worker (module load/unload, BP re-binding, stepping,
+    // breakpoint conditions) call it. Every call goes through Symbols(): the returned proxy holds m_symMtx until
+    // the end of the full expression, e.g. `Symbols()->UnwindStack(...)`. Hold it only for the call, never across
+    // a handler. Lock order: m_stateMtx -> m_symMtx -> m_memCacheMtx (the ReadMemFn callbacks a symbol call makes
+    // take only m_memCacheMtx plus agent RPCs, which the TCP reader thread completes without symbols). Recursive,
+    // because a condition's resolve callback re-enters EvaluateExpression.
+    class LockedSymbols {
+    public:
+        LockedSymbols(std::recursive_mutex& m, SymbolEngine& s) : m_lk(m), m_s(s) {}
+        SymbolEngine* operator->() const noexcept { return &m_s; }
+
+    private:
+        std::unique_lock<std::recursive_mutex> m_lk;
+        SymbolEngine& m_s;
+    };
+    LockedSymbols Symbols() { return LockedSymbols(m_symMtx, m_symbols); }
+    std::recursive_mutex m_symMtx;
+
     DiagLogger m_diag;
     std::atomic<int64_t> m_dapSeq{1};
     std::atomic<bool> m_running{true};

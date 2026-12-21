@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <thread>
 
 namespace wdbg {
 
@@ -414,6 +415,7 @@ public:
     }
 
     bool OnModuleLoad(const ModuleInfo& mod, const ReadMemFn& /*readMem*/, PdbLoadReport* outReport = nullptr) {
+        OverlapProbe probe(*this);
         std::lock_guard<std::mutex> lk(m_mtx);
         ++moduleLoadCount;
         m_loadedMods[Key(mod.pid, mod.baseAddress)] = mod;
@@ -450,6 +452,7 @@ public:
     }
 
     std::vector<ResolvedBpSite> ResolveSourceLineAll(const std::string& filePath, uint32_t line) {
+        OverlapProbe probe(*this);
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = m_sourceSites.find(filePath + ":" + std::to_string(line));
         if (it == m_sourceSites.end()) return {};
@@ -580,6 +583,12 @@ public:
     }
 
     std::atomic<int> frameLocalsCalls{0};
+    // B48 overlap probe: when overlapProbeMs > 0, OnModuleLoad and ResolveSourceLineAll sleep that long *outside*
+    // m_mtx while counting calls in flight, so two adapter threads entering the engine at once show up in
+    // maxInFlight (the real DIA SymbolManager has no internal lock).
+    std::atomic<int> overlapProbeMs{0};
+    std::atomic<int> inFlight{0};
+    std::atomic<int> maxInFlight{0};
     std::atomic<bool> lastHexDisplay{false};  // valfmt::HexDisplayFlag() seen by the last locals/eval call
     int moduleLoadCount = 0;
     int moduleUnloadCount = 0;
@@ -589,6 +598,24 @@ public:
     std::vector<uint8_t> lastExpandedReadData;
 
 private:
+    struct OverlapProbe {
+        explicit OverlapProbe(MockSymbolEngine& e) : eng(e) {
+            const int ms = eng.overlapProbeMs.load();
+            if (ms <= 0) return;
+            active = true;
+            const int now = ++eng.inFlight;
+            int prev = eng.maxInFlight.load();
+            while (now > prev && !eng.maxInFlight.compare_exchange_weak(prev, now)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+        ~OverlapProbe() {
+            if (active) --eng.inFlight;
+        }
+        MockSymbolEngine& eng;
+        bool active = false;
+    };
+
     static std::string Key(uint32_t pid, uint64_t va) {
         return std::to_string(pid) + ":" + std::to_string(va);
     }

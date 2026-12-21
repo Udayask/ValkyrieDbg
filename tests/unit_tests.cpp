@@ -3071,6 +3071,10 @@ void TestCondExpr_PrecedenceConversionsAndErrors() {
         {"f", Value::Float(1.5)},
         {"this->m_count", Value::Int(3)},
         {"FakeMode::On", Value::UInt(1, 1)},
+        {"*pi", Value::Int(3)},
+        {"**ppi", Value::Int(4)},
+        {"&i", Value::UInt(0x1000, 8)},
+        {"*this->m_next", Value::Int(5)},
     };
     ResolveFn resolve = [&](const std::string& path, Value& out, std::string& err) {
         auto it = vars.find(path);
@@ -3111,6 +3115,15 @@ void TestCondExpr_PrecedenceConversionsAndErrors() {
     CHECK(value("~0").AsI64() == -1);
     CHECK(truthy("!p"));
     CHECK(truthy("p == nullptr"));
+    // Unary * / & fold into the name path handed to the resolver (EvaluateExpression dereferences it).
+    CHECK(truthy("*pi == 3"));
+    CHECK(value("2 * *pi").AsI64() == 6);   // binary then unary
+    CHECK(value("*pi * 2").AsI64() == 6);
+    CHECK(truthy("**ppi == 4"));
+    CHECK(truthy("&i == 0x1000"));
+    CHECK(truthy("i & 1 && *this->m_next == 5"));  // binary & is still binary
+    CHECK(fails("*(i + 1)", "applies only to a name"));
+    CHECK(fails("*", "incomplete"));
     CHECK(truthy("this->m_count >= 3"));
     CHECK(truthy("FakeMode::On == 1"));
     CHECK(truthy("f > 1 && f < 2.0"));
@@ -3511,6 +3524,62 @@ void TestAdapter_AgentConnectionLostEndsSessionB47() {
     }
 }
 
+// B48: the DAP request thread (setBreakpoints) and the event worker (module loads) must never be inside the symbol
+// engine at the same time; DapServerT serializes every call through Symbols().
+void TestAdapter_SymbolEngineCallsAreSerializedB48() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& symbols = f.server.GetSymbols();
+    CHECK(f.Request("initialize")["success"].AsBool());
+    wdbg::Json launch = wdbg::Json::MakeObject();
+    launch["program"] = "C:\\app\\test.exe";
+    launch["autoStartAgent"] = false;
+    launch["host"] = "127.0.0.1";
+    launch["port"] = 47110;
+    CHECK(f.Request("launch", launch)["success"].AsBool());
+    wdbg::Json initEv;
+    CHECK(f.server.GetTransport().WaitForEvent("initialized", initEv));
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    symbols.overlapProbeMs = 2;
+    constexpr int kMods = 30;
+    std::thread loader([&] {
+        for (int i = 0; i < kMods; ++i) {
+            wdbg::ModuleInfo mod{};
+            mod.pid = 100;
+            mod.baseAddress = 0x7ff800000000ULL + static_cast<uint64_t>(i) * 0x100000ULL;
+            mod.imageSize = 0x10000;
+            mod.dllName = "mod" + std::to_string(i) + ".dll";
+            wdbg::ByteWriter w;
+            w.WriteModuleInfo(mod);
+            client.EmitAgentEvent(wdbg::MsgType::EvtModuleLoad, w);
+        }
+    });
+    for (int i = 0; i < kMods; ++i) {
+        wdbg::Json src = wdbg::Json::MakeObject();
+        src["path"] = "C:\\src\\b48.cpp";
+        wdbg::Json bps = wdbg::Json::MakeArray();
+        wdbg::Json bp = wdbg::Json::MakeObject();
+        bp["line"] = static_cast<int64_t>(10 + i);
+        bps.PushBack(std::move(bp));
+        wdbg::Json args = wdbg::Json::MakeObject();
+        args["source"] = std::move(src);
+        args["breakpoints"] = std::move(bps);
+        CHECK(f.Request("setBreakpoints", args)["success"].AsBool());
+    }
+    loader.join();
+
+    // Wait until the event worker has processed every load (`modules` reads the adapter's own module list).
+    int64_t total = 0;
+    for (int spin = 0; spin < 400 && total < kMods; ++spin) {
+        total = f.Request("modules")["body"]["totalModules"].AsInt(0);
+        if (total < kMods) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    symbols.overlapProbeMs = 0;
+    CHECK(total == kMods);
+    CHECK(symbols.maxInFlight.load() == 1);
+}
+
 void TestAdapter_ReadMemoryAndModulesRequests() {
     AdapterFixture f;
     auto& client = f.server.GetClient();
@@ -3813,6 +3882,7 @@ int main() {
         {"Adapter: false-condition BP inside a stepped-over call keeps the F10 alive", TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep},
         {"Adapter: agent connection lost ends the DAP session (B47)", TestAdapter_AgentConnectionLostEndsSessionB47},
         {"Adapter: DAP readMemory (base64) & modules (PDB state) requests (§7)", TestAdapter_ReadMemoryAndModulesRequests},
+        {"Adapter: symbol engine calls serialized across DAP and event threads (B48)", TestAdapter_SymbolEngineCallsAreSerializedB48},
         {"Profiler: ClassifierTable x64 base & ARM64EC/FEX/GPU/Wine plug-in buckets (§8)", TestProfiler_ClassifierAndPlugInBuckets},
         {"Profiler: AggregateProfile hotspots, recursion guard, line heat, waits & PMU (§8)", TestProfiler_AggregateHotspotsRecursionAndMetrics},
         {"Profiler: Firefox Profiler JSON & Summary JSON/text exporters (§8)", TestProfiler_ExportFirefoxAndSummaryJson},

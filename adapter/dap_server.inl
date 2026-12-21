@@ -304,10 +304,10 @@ void DapServerT<Traits>::StartLineStep(uint32_t pid, uint32_t tid, uint64_t rip,
     uint64_t lineStart = 0, lineEnd = 0;
     std::string lineFile;
     uint32_t lineNum = 0;
-    SourceLocation loc = m_symbols.ResolveAddress(pid, rip);
+    SourceLocation loc = Symbols()->ResolveAddress(pid, rip);
     uint64_t funcStart = loc.funcStartVA;
     uint64_t funcEnd = (loc.funcStartVA != 0 && loc.funcLength != 0) ? (loc.funcStartVA + loc.funcLength) : 0;
-    bool hasRange = m_symbols.GetLineRangeForAddress(pid, rip, lineStart, lineEnd, lineFile, lineNum) &&
+    bool hasRange = Symbols()->GetLineRangeForAddress(pid, rip, lineStart, lineEnd, lineFile, lineNum) &&
                     lineEnd > lineStart;
     if (m_diag.IsEnabled()) {
         Json d = Json::MakeObject();
@@ -398,7 +398,7 @@ int DapServerT<Traits>::Run() {
     m_transport.Init();
 
     std::string diaErr;
-    bool diaOk = m_symbols.Init(diaErr);
+    bool diaOk = Symbols()->Init(diaErr);
 
     if (m_diag.IsEnabled()) {
         char selfPath[MAX_PATH]{};
@@ -407,7 +407,7 @@ int DapServerT<Traits>::Run() {
         hdr["version"] = std::string(kValkyrieVersion);
         hdr["protocolVersion"] = kProtocolVersion;
         hdr["adapterPath"] = std::string(selfPath);
-        hdr["msdiaPath"] = m_symbols.GetLoadedMsdiaPath();
+        hdr["msdiaPath"] = Symbols()->GetLoadedMsdiaPath();
         hdr["diaOk"] = diaOk;
         if (!diaOk) hdr["diaErr"] = diaErr;
         hdr["verbose"] = m_diag.IsVerbose();
@@ -604,7 +604,7 @@ void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cm
     if (const Json* prog = args.Find("program"); prog && prog->IsString() && !prog->AsString().empty()) {
         symPaths.push_back(std::filesystem::path(prog->AsString()).parent_path().string());
     }
-    m_symbols.SetSymbolSearchPaths(symPaths);
+    Symbols()->SetSymbolSearchPaths(symPaths);
 
     if (autoStart) {
         std::string startErr;
@@ -790,7 +790,7 @@ void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
             }
 
             std::string failReason;
-            auto sites = m_symbols.ResolveSourceLineAll(srcPath, reqLine);
+            auto sites = Symbols()->ResolveSourceLineAll(srcPath, reqLine);
             if (!sites.empty()) {
                 for (const auto& s : sites) {
                     uint32_t agentBpId = 0;
@@ -882,7 +882,7 @@ void DapServerT<Traits>::HandleSetFunctionBreakpoints(int64_t seq, const Json& a
 
             uint32_t targetPid = 0;
             uint64_t va = 0;
-            if (!name.empty() && m_symbols.ResolveFunction(name, targetPid, va)) {
+            if (!name.empty() && Symbols()->ResolveFunction(name, targetPid, va)) {
                 uint32_t agentBpId = 0;
                 if (m_client->SetBreakpoint(targetPid, va, false, agentBpId)) {
                     fb.boundPid = targetPid;
@@ -918,7 +918,7 @@ template <AdapterTraits Traits>
 bool DapServerT<Traits>::TryArmEntryPointBreakpoint(uint32_t pid, bool requireTargetExe) {
     uint64_t entryVA = 0;
     bool isTargetExe = false;
-    if (!m_symbols.ResolveEntryPoint(pid, MakeReadMemForPid(pid), entryVA, isTargetExe)) {
+    if (!Symbols()->ResolveEntryPoint(pid, MakeReadMemForPid(pid), entryVA, isTargetExe)) {
         return false;
     }
     if (requireTargetExe && !isTargetExe) {
@@ -1002,7 +1002,7 @@ void DapServerT<Traits>::ClearStoppedCaches() {
     m_regsScopeToFrame.clear();
     m_nextFrameId = 1;
     m_nextScopeRef = 1;
-    m_symbols.ResetVariableHandles();
+    Symbols()->ResetVariableHandles();
 }
 
 template <AdapterTraits Traits>
@@ -1145,7 +1145,7 @@ void DapServerT<Traits>::HandleStackTrace(int64_t seq, const Json& args) {
         return;
     }
 
-    auto unwound = m_symbols.UnwindStack(pid, regs, MakeReadMemForPid(pid), maxFrames);
+    auto unwound = Symbols()->UnwindStack(pid, regs, MakeReadMemForPid(pid), maxFrames);
     struct DisplayLoc {
         bool valid = false;
         std::string file;
@@ -1168,7 +1168,7 @@ void DapServerT<Traits>::HandleStackTrace(int64_t seq, const Json& args) {
                 const uint64_t queryVA = (uf.scopeVA != 0) ? uf.scopeVA : uf.rip;
                 std::string prevFile;
                 uint32_t prevLine = 0;
-                if (m_symbols.FindPreviousRealLine(pid, queryVA, uf.loc.funcStartVA, prevFile, prevLine) &&
+                if (Symbols()->FindPreviousRealLine(pid, queryVA, uf.loc.funcStartVA, prevFile, prevLine) &&
                     !prevFile.empty() && prevLine != 0 && !dap_detail::IsHiddenLine(prevLine)) {
                     dl.file = std::move(prevFile);
                     dl.line = prevLine;
@@ -1286,7 +1286,7 @@ void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
         if (cf.localsComputed && cf.cachedLocalsHex == hex) {
             locals = cf.cachedLocals;
         } else {
-            locals = m_symbols.GetFrameLocals(cf.frame, MakeReadMemForPid(cf.pid));
+            locals = Symbols()->GetFrameLocals(cf.frame, MakeReadMemForPid(cf.pid));
             std::lock_guard<std::mutex> lk(m_stateMtx);
             if (auto it = m_framesById.find(cf.frameId); it != m_framesById.end()) {
                 it->second.localsComputed = true;
@@ -1315,12 +1315,12 @@ void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
         }
         if (!shown) Arch::ForEachDisplayRegister(cf.frame.regs, emitReg);
     } else if (ref >= 1000) {
-        uint32_t activePid = m_symbols.GetExpandableHandlePid(ref);
+        uint32_t activePid = Symbols()->GetExpandableHandlePid(ref);
         if (activePid == 0) {
             std::lock_guard<std::mutex> lk(m_stateMtx);
             activePid = m_lastStoppedPid;
         }
-        auto children = m_symbols.ExpandVariableHandle(ref, MakeReadMemForPid(activePid));
+        auto children = Symbols()->ExpandVariableHandle(ref, MakeReadMemForPid(activePid));
         for (const auto& v : children) appendVar(v);
     }
 
@@ -1353,7 +1353,7 @@ void DapServerT<Traits>::HandleEvaluate(int64_t seq, const Json& args) {
     }
 
     if (!cf.localsComputed || cf.cachedLocalsHex != hex) {
-        auto locals = m_symbols.GetFrameLocals(cf.frame, MakeReadMemForPid(cf.pid));
+        auto locals = Symbols()->GetFrameLocals(cf.frame, MakeReadMemForPid(cf.pid));
         cf.localsComputed = true;
         cf.cachedLocalsHex = hex;
         cf.cachedLocals = locals;
@@ -1366,7 +1366,7 @@ void DapServerT<Traits>::HandleEvaluate(int64_t seq, const Json& args) {
     }
 
     VariableView res{};
-    if (!m_symbols.EvaluateExpression(cf.frame, expr, MakeReadMemForPid(cf.pid), res, &cf.cachedLocals)) {
+    if (!Symbols()->EvaluateExpression(cf.frame, expr, MakeReadMemForPid(cf.pid), res, &cf.cachedLocals)) {
         SendResponse(seq, "evaluate", false, Json::MakeObject(), "Could not evaluate: " + expr);
         return;
     }
@@ -1410,7 +1410,7 @@ void DapServerT<Traits>::HandleNext(int64_t seq, const Json& args) {
         return;
     }
 
-    SourceLocation loc = m_symbols.ResolveAddress(pid, Arch::GetIp(regs));
+    SourceLocation loc = Symbols()->ResolveAddress(pid, Arch::GetIp(regs));
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         m_stepMode = StepMode::StepOver;
@@ -1445,7 +1445,7 @@ void DapServerT<Traits>::HandleStepIn(int64_t seq, const Json& args) {
         return;
     }
 
-    SourceLocation loc = m_symbols.ResolveAddress(pid, Arch::GetIp(regs));
+    SourceLocation loc = Symbols()->ResolveAddress(pid, Arch::GetIp(regs));
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         m_stepMode = StepMode::StepIn;
@@ -1480,7 +1480,7 @@ void DapServerT<Traits>::HandleStepOut(int64_t seq, const Json& args) {
         return;
     }
 
-    auto frames = m_symbols.UnwindStack(pid, regs, MakeReadMemForPid(pid), 2);
+    auto frames = Symbols()->UnwindStack(pid, regs, MakeReadMemForPid(pid), 2);
     if (frames.size() < 2 || frames[1].rip == 0) {
         SendResponse(seq, "stepOut", false, Json::MakeObject(), "Cannot determine caller return address");
         return;
@@ -1586,7 +1586,7 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
     }
 
     for (auto& bp : toResolveSrc) {
-        auto sites = m_symbols.ResolveSourceLineAll(bp.sourcePath, bp.requestedLine);
+        auto sites = Symbols()->ResolveSourceLineAll(bp.sourcePath, bp.requestedLine);
         bool newlyVerified = false;
         uint32_t primaryLine = bp.actualLine;
         for (const auto& s : sites) {
@@ -1644,7 +1644,7 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
     for (auto& fb : toResolveFunc) {
         uint32_t targetPid = 0;
         uint64_t va = 0;
-        if (m_symbols.ResolveFunction(fb.name, targetPid, va)) {
+        if (Symbols()->ResolveFunction(fb.name, targetPid, va)) {
             uint32_t agentBpId = 0;
             if (m_client->SetBreakpoint(targetPid, va, false, agentBpId)) {
                 {
@@ -1688,7 +1688,7 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
         ModuleInfo mod{};
         if (r.ReadModuleInfo(mod)) {
             PdbLoadReport rep{};
-            bool pdbLoaded = m_symbols.OnModuleLoad(mod, MakeReadMemForPid(mod.pid), &rep);
+            bool pdbLoaded = Symbols()->OnModuleLoad(mod, MakeReadMemForPid(mod.pid), &rep);
             {
                 std::lock_guard<std::mutex> lk(m_stateMtx);
                 TrackedModule tm{};
@@ -1769,7 +1769,7 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
         uint32_t imgSize = 0;
         if (r.ReadU32(pid) && r.ReadU64(base)) {
             r.ReadU32(imgSize);
-            m_symbols.OnModuleUnload(pid, base);
+            Symbols()->OnModuleUnload(pid, base);
 
             // Reset breakpoints bound inside the unloaded DLL so reloading re-binds them cleanly!
             std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -2087,7 +2087,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
         };
 
         if (gotRegs) {
-            SourceLocation loc = m_symbols.ResolveAddress(stepPid, Arch::GetIp(regs));
+            SourceLocation loc = Symbols()->ResolveAddress(stepPid, Arch::GetIp(regs));
 
             if (curStep == StepMode::StepOut) {
                 std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -2104,7 +2104,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
                         // instead of [SP], as well as x64 callees that already adjusted SP in their prolog).
                         uint64_t retAddr = 0;
                         bool isArm64 = false;
-                        auto frames = m_symbols.UnwindStack(stepPid, regs, MakeReadMemForPid(stepPid), 2);
+                        auto frames = Symbols()->UnwindStack(stepPid, regs, MakeReadMemForPid(stepPid), 2);
                         if (!frames.empty()) {
                             isArm64 = frames[0].arm64;
                             if (frames.size() >= 2 && frames[1].rip != 0) {
@@ -2265,7 +2265,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
                 if (t.pid != stop.pid || t.threadId == stop.threadId) continue;
                 Registers regs{};
                 if (m_client->GetRegs(t.threadId, regs)) {
-                    SourceLocation loc = m_symbols.ResolveAddress(t.pid, Arch::GetIp(regs));
+                    SourceLocation loc = Symbols()->ResolveAddress(t.pid, Arch::GetIp(regs));
                     if (loc.valid) {
                         reportThreadId = t.threadId;
                         std::lock_guard<std::mutex> lk(m_stateMtx);
@@ -2275,7 +2275,7 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
                         break;
                     }
                     if (stackMatchTid == 0) {
-                        auto frames = m_symbols.UnwindStack(t.pid, regs, MakeReadMemForPid(t.pid), 8);
+                        auto frames = Symbols()->UnwindStack(t.pid, regs, MakeReadMemForPid(t.pid), 8);
                         for (const auto& fr : frames) {
                             if (fr.loc.valid) {
                                 stackMatchTid = t.threadId;
@@ -2388,7 +2388,7 @@ template <AdapterTraits Traits>
 bool DapServerT<Traits>::ResolveConditionName(const UnwoundFrame& frame, const std::vector<VariableView>& locals,
                                               const std::string& path, cond::Value& out, std::string& err) {
     VariableView v{};
-    if (!m_symbols.EvaluateExpression(frame, path, MakeReadMemForPid(frame.pid), v, &locals)) {
+    if (!Symbols()->EvaluateExpression(frame, path, MakeReadMemForPid(frame.pid), v, &locals)) {
         err = "'" + path + "' not found";
         return false;
     }
@@ -2453,7 +2453,7 @@ bool DapServerT<Traits>::ShouldReportUserBreakpoint(const StoppedInfo& stop, std
     auto ensureFrame = [&]() -> bool {
         if (haveFrame) return true;
         if (!gotRegs) return false;
-        auto frames = m_symbols.UnwindStack(stop.pid, regs, MakeReadMemForPid(stop.pid), 1);
+        auto frames = Symbols()->UnwindStack(stop.pid, regs, MakeReadMemForPid(stop.pid), 1);
         if (frames.empty()) return false;
         frame = frames[0];
         haveFrame = true;
@@ -2462,7 +2462,7 @@ bool DapServerT<Traits>::ShouldReportUserBreakpoint(const StoppedInfo& stop, std
     auto ensureLocals = [&]() -> bool {
         if (!ensureFrame()) return false;
         if (!localsReady) {
-            locals = m_symbols.GetFrameLocals(frame, MakeReadMemForPid(stop.pid));
+            locals = Symbols()->GetFrameLocals(frame, MakeReadMemForPid(stop.pid));
             localsReady = true;
         }
         return true;
@@ -2533,7 +2533,7 @@ bool DapServerT<Traits>::ShouldReportUserBreakpoint(const StoppedInfo& stop, std
                     std::string e;
                     cond::Value cv;
                     if (ensureLocals() &&
-                        m_symbols.EvaluateExpression(frame, seg.text, MakeReadMemForPid(stop.pid), vv, &locals)) {
+                        Symbols()->EvaluateExpression(frame, seg.text, MakeReadMemForPid(stop.pid), vv, &locals)) {
                         text += vv.value;
                     } else if (cond::EvaluateText(seg.text, resolve, cv, e)) {
                         text += cv.ToString();
@@ -2613,7 +2613,7 @@ void DapServerT<Traits>::ResumeAfterFilteredHit(const StoppedInfo& stop) {
     if (curStep == StepMode::StepOver && startFuncVA != 0) {
         // Inside a callee of the stepping frame (e.g. F10 over a call whose body holds a false-condition BP):
         // finish the step-over with a return BP in the stepping frame, as for an adapter-detected callee.
-        auto frames = m_symbols.UnwindStack(stepPid, sregs, MakeReadMemForPid(stepPid), 16);
+        auto frames = Symbols()->UnwindStack(stepPid, sregs, MakeReadMemForPid(stepPid), 16);
         const bool inStartFrame = !frames.empty() && frames[0].loc.funcStartVA == startFuncVA &&
                                   frames[0].rsp >= startRsp;
         if (!inStartFrame) {
@@ -2643,7 +2643,7 @@ void DapServerT<Traits>::ResumeAfterFilteredHit(const StoppedInfo& stop) {
         }
     }
 
-    SourceLocation loc = m_symbols.ResolveAddress(stepPid, ip);
+    SourceLocation loc = Symbols()->ResolveAddress(stepPid, ip);
     const bool lineChanged = loc.valid && !dap_detail::IsHiddenLine(loc.line) &&
                              (loc.line != startLine || loc.sourceFile != startFile);
     if (stop.threadId == stepTid && lineChanged) {

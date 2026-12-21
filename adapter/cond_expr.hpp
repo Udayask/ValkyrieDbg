@@ -471,6 +471,20 @@ private:
             ++m_i;
             return n;
         }
+        // Unary `*` / `&` on a name (`*p == 3`, `**pp`, `&x == p`, `*p->m_next`): fold into the name path, so the
+        // resolver (SymbolManager::EvaluateExpression, which understands leading `*`/`&`) does the dereference.
+        if (t.kind == Tok::Op && (t.text == "*" || t.text == "&")) {
+            std::string op = t.text;
+            ++m_i;
+            auto operand = Primary(err);
+            if (!operand) return nullptr;
+            if (operand->kind != Node::Kind::Name) {
+                err = "unary '" + op + "' applies only to a name (e.g. *p, &x)";
+                return nullptr;
+            }
+            operand->op = op + operand->op;
+            return operand;
+        }
         if (t.kind == Tok::Op && (t.text == "!" || t.text == "-" || t.text == "+" || t.text == "~")) {
             std::string op = t.text;
             ++m_i;
