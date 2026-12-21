@@ -122,6 +122,7 @@ private:
     struct QueuedAgentEvent {
         MsgType type;
         std::vector<uint8_t> payload;
+        bool connectionLost = false;  // B47: not an agent event; the agent connection dropped
     };
 
     void Log(const char* fmt, ...);
@@ -157,6 +158,7 @@ private:
     void EventWorkerLoop();
     void ProcessAgentEvent(const QueuedAgentEvent& ev);
     void HandleAgentStopped(const StoppedInfo& stop);
+    void HandleAgentConnectionLost();  // B47
 
     // Conditional breakpoints / hit counts / logpoints
     static void ParseBpCondition(const Json& item, BpCondition& out);
@@ -221,6 +223,12 @@ private:
     uint32_t m_lastStoppedPid = 0;
     uint32_t m_lastStoppedThreadId = 0;
     std::unordered_map<uint32_t, uint32_t> m_threadToPid;
+    // B47: connection-loss handling
+    std::string m_agentHost;
+    uint16_t m_agentPort = 0;
+    std::string m_sessionMode;                  // "launch" / "attach" once it succeeded
+    std::atomic<bool> m_sessionLive{false};     // launch/attach succeeded; a lost agent now ends the session
+    std::atomic<bool> m_terminatedSent{false};  // `terminated` already sent (normal exit or connection loss)
 
     // Breakpoints
     uint32_t m_nextDapBpId = 1;

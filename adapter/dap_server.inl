@@ -159,6 +159,15 @@ DapServerT<Traits>::DapServerT(const DapServerOptions& opts)
     m_client = std::make_unique<AgentClient>([this](MsgType type, const std::vector<uint8_t>& payload) {
         EnqueueAgentEvent(type, payload);
     });
+    // B47: runs on the TCP reader thread, so only enqueue. Going through the event queue keeps the order: an
+    // EvtProcessExit that's already queued is handled (and sends `terminated`) first.
+    m_client->SetConnectionLostCallback([this] {
+        {
+            std::lock_guard<std::mutex> lk(m_evtMtx);
+            m_evtQueue.push(QueuedAgentEvent{MsgType{}, {}, true});
+        }
+        m_evtCv.notify_one();
+    });
     m_client->SetRpcTraceCallback([this](MsgType type, bool ok, double elapsedMs, uint32_t reqBytes, uint32_t respBytes) {
         if (!m_diag.IsEnabled()) return;
         if (!ok || elapsedMs > 50.0 || m_diag.IsVerbose()) {
@@ -591,6 +600,12 @@ void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cm
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        m_agentHost = host;
+        m_agentPort = port;
+    }
+
     uint32_t protoVer = 0, existingPid = 0;
     TargetArch arch = TargetArch::Unknown;
     bool alreadyPaused = false;
@@ -669,6 +684,21 @@ void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cm
                 return;
             }
         }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        m_sessionMode = cmd;
+    }
+    m_terminatedSent = false;
+    m_sessionLive = true;
+    // B47: a drop between the Launch/Attach RPC and here was handled while the session wasn't live yet.
+    if (!m_client->IsConnected()) {
+        {
+            std::lock_guard<std::mutex> lk(m_evtMtx);
+            m_evtQueue.push(QueuedAgentEvent{MsgType{}, {}, true});
+        }
+        m_evtCv.notify_one();
     }
 
     SendResponse(seq, cmd, true);
@@ -1374,6 +1404,7 @@ void DapServerT<Traits>::HandleTerminateOrDisconnect(int64_t seq, const std::str
     }
     SendResponse(seq, cmd, true);
     if (cmd == "disconnect") {
+        m_sessionLive = false;
         m_client->Disconnect();
         if (m_client) { m_client->StopLocalAgent(); }
         m_running = false;
@@ -1401,6 +1432,10 @@ void DapServerT<Traits>::EventWorkerLoop() {
             if (m_evtShutdown) break;
             ev = std::move(m_evtQueue.front());
             m_evtQueue.pop();
+        }
+        if (ev.connectionLost) {
+            HandleAgentConnectionLost();
+            continue;
         }
         ProcessAgentEvent(ev);
     }
@@ -1662,6 +1697,7 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
         Json exitBody = Json::MakeObject();
         exitBody["exitCode"] = static_cast<int64_t>(static_cast<int32_t>(exitCode));
         SendEvent("exited", exitBody);
+        m_terminatedSent = true;
         SendEvent("terminated");
         break;
     }
@@ -2479,6 +2515,48 @@ void DapServerT<Traits>::ResumeAfterFilteredHit(const StoppedInfo& stop) {
     }
     ClearStoppedCaches();
     StartLineStep(stepPid, stepTid, ip, /*stepOver=*/curStep == StepMode::StepOver);
+}
+
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleAgentConnectionLost() {
+    std::string host;
+    uint16_t port = 0;
+    std::string mode;
+    uint32_t lastStoppedTid = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        host = m_agentHost;
+        port = m_agentPort;
+        mode = m_sessionMode;
+        lastStoppedTid = m_lastStoppedThreadId;
+    }
+    Json d = Json::MakeObject();
+    d["host"] = host;
+    d["port"] = port;
+    d["mode"] = mode;
+    if (!m_sessionLive || m_terminatedSent) {
+        // Before launch/attach succeeded the failing RPC already reports it; after `terminated` it's the normal
+        // end of a session (the agent closes once its last process exits or it is stopped).
+        d["sessionLive"] = m_sessionLive.load();
+        d["terminatedSent"] = m_terminatedSent.load();
+        m_diag.Info("session", "agent_connection_closed", d);
+        return;
+    }
+    m_terminatedSent = true;
+    d["lastStoppedTid"] = lastStoppedTid;
+    m_diag.Warn("session", "agent_connection_lost", d);
+
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        m_stepMode = StepMode::None;
+        m_tempStepBpAddr = 0;
+    }
+    Json outBody = Json::MakeObject();
+    outBody["category"] = "console";
+    outBody["output"] = "[ValkyrieDbg] Lost connection to the agent at " + host + ":" + std::to_string(port) +
+                        " (target rebooted, agent exited/killed, or adb forward removed). Ending the debug session.\n";
+    SendEvent("output", outBody);
+    SendEvent("terminated");
 }
 
 } // namespace wdbg

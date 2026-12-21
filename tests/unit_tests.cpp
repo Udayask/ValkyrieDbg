@@ -3452,6 +3452,64 @@ void TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep() {
 }
 
 
+void TestAdapter_AgentConnectionLostEndsSessionB47() {
+    // Stopped (Break All) when the agent connection drops: the session must end with an explanation.
+    {
+        AdapterFixture f;
+        auto& client = f.server.GetClient();
+        f.InitializeAndLaunch();
+        CHECK(f.Request("configurationDone")["success"].AsBool());
+        wdbg::StoppedInfo stop{};
+        stop.reason = wdbg::StopReason::Pause;
+        stop.pid = 100;
+        stop.threadId = 1000;
+        stop.address = 0x140001000ULL;
+        client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(stop));
+        wdbg::Json evt;
+        CHECK(f.server.GetTransport().WaitForEvent("stopped", evt));
+
+        client.SimulateConnectionLost();
+        wdbg::Json term;
+        CHECK(f.server.GetTransport().WaitForEvent("terminated", term));
+        bool sawLine = false;
+        for (size_t k = 0; k < 16 && !sawLine; ++k) {
+            wdbg::Json out;
+            if (!f.server.GetTransport().WaitForEvent("output", out, k, 200)) break;
+            sawLine = out["body"]["output"].AsString().find("Lost connection to the agent") != std::string::npos;
+        }
+        CHECK(sawLine);
+        CHECK(f.server.GetTransport().CountEvents("exited") == 0);  // exit code unknown
+
+        // VS then sends disconnect: no RPCs on the dead connection, and it still succeeds.
+        CHECK(f.Request("disconnect")["success"].AsBool());
+    }
+    // The agent closing after a normal process exit must not send a second `terminated`.
+    {
+        AdapterFixture f;
+        auto& client = f.server.GetClient();
+        f.InitializeAndLaunch();
+        CHECK(f.Request("configurationDone")["success"].AsBool());
+        wdbg::ByteWriter w;
+        w.WriteU32(0);
+        client.EmitAgentEvent(wdbg::MsgType::EvtProcessExit, w);
+        wdbg::Json term;
+        CHECK(f.server.GetTransport().WaitForEvent("terminated", term));
+        client.SimulateConnectionLost();
+        CHECK(!f.server.GetTransport().WaitForEvent("terminated", term, 1, 300));
+        CHECK(f.server.GetTransport().CountEvents("terminated") == 1);
+    }
+    // A drop before launch succeeded is reported by the failing request, not as a terminated session.
+    {
+        AdapterFixture f;
+        auto& client = f.server.GetClient();
+        CHECK(f.Request("initialize")["success"].AsBool());
+        client.SimulateConnectionLost();
+        wdbg::Json term;
+        CHECK(!f.server.GetTransport().WaitForEvent("terminated", term, 0, 300));
+    }
+}
+
+
 int main() {
     struct TestCase {
         const char* name;
@@ -3504,6 +3562,7 @@ int main() {
         {"Adapter: format.hex reaches the symbol engine; mode change recomputes locals", TestAdapter_HexFormatReachesSymbolsAndRecomputesLocals},
         {"Adapter: conditional BP, hit count %N, logpoint and condition error", TestAdapter_ConditionalBpHitCountAndLogpointFilterHits},
         {"Adapter: false-condition BP inside a stepped-over call keeps the F10 alive", TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep},
+        {"Adapter: agent connection lost ends the DAP session (B47)", TestAdapter_AgentConnectionLostEndsSessionB47},
     };
 
     int passed = 0;

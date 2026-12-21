@@ -22,6 +22,8 @@ public:
     ~TcpClient();
 
     void SetRpcTraceCallback(RpcTraceCallback cb) { m_onRpcTrace = std::move(cb); }
+    // B47: called (on the reader thread) when the connection closes without Disconnect() having been called.
+    void SetConnectionLostCallback(ConnectionLostCallback cb) { m_onConnectionLost = std::move(cb); }
 
     bool Connect(const std::string& host, uint16_t port, int timeoutMs = 5000);
     void Disconnect();
@@ -64,6 +66,8 @@ private:
 
     ClientEventCallback m_onEvent;
     RpcTraceCallback m_onRpcTrace;
+    ConnectionLostCallback m_onConnectionLost;
+    std::atomic<bool> m_closingByUs{false};  // Disconnect() in progress: the reader's exit is not a loss
     SOCKET m_sock = INVALID_SOCKET;
     std::atomic<bool> m_connected{false};
     std::atomic<uint32_t> m_nextSeq{1};

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <thread>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 
 namespace wdbg {
 
@@ -31,6 +32,17 @@ bool TcpClient::Connect(const std::string& host, uint16_t port, int timeoutMs) {
                     freeaddrinfo(res);
                     int noDelay = 1;
                     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+                    // B47: detect a half-open connection (peer lost power, no RST) in ~15 s: first probe after
+                    // 5 s idle, then every 1 s (Windows sends 10 probes). Best effort; failures are ignored.
+                    BOOL keepAlive = TRUE;
+                    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepAlive), sizeof(keepAlive));
+                    tcp_keepalive ka{};
+                    ka.onoff = 1;
+                    ka.keepalivetime = 5000;
+                    ka.keepaliveinterval = 1000;
+                    DWORD kaBytes = 0;
+                    WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof(ka), nullptr, 0, &kaBytes, nullptr, nullptr);
+                    m_closingByUs = false;
                     m_sock = s;
                     m_connected = true;
                     m_readerThread = std::thread(&TcpClient::ReaderLoop, this);
@@ -49,6 +61,7 @@ bool TcpClient::Connect(const std::string& host, uint16_t port, int timeoutMs) {
 }
 
 void TcpClient::Disconnect() {
+    m_closingByUs = true;
     m_connected = false;
     if (m_sock != INVALID_SOCKET) {
         shutdown(m_sock, SD_BOTH);
@@ -136,14 +149,20 @@ void TcpClient::ReaderLoop() {
     }
 
     m_connected = false;
-    std::lock_guard<std::mutex> lk(m_pendingMtx);
-    for (auto& [seq, call] : m_pending) {
-        std::lock_guard<std::mutex> clk(call->mtx);
-        call->failed = true;
-        call->done = true;
-        call->cv.notify_one();
+    {
+        std::lock_guard<std::mutex> lk(m_pendingMtx);
+        for (auto& [seq, call] : m_pending) {
+            std::lock_guard<std::mutex> clk(call->mtx);
+            call->failed = true;
+            call->done = true;
+            call->cv.notify_one();
+        }
+        m_pending.clear();
     }
-    m_pending.clear();
+    // B47: tell the DAP server, unless we closed the socket ourselves.
+    if (!m_closingByUs && m_onConnectionLost) {
+        m_onConnectionLost();
+    }
 }
 
 bool TcpClient::SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, std::vector<uint8_t>& outRespPayload) {

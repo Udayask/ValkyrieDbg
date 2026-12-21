@@ -33,6 +33,7 @@ public:
     TcpAgentClient& operator=(const TcpAgentClient&) = delete;
 
     void SetRpcTraceCallback(RpcTraceCallback cb) { m_tcp.SetRpcTraceCallback(std::move(cb)); }
+    void SetConnectionLostCallback(ConnectionLostCallback cb) { m_tcp.SetConnectionLostCallback(std::move(cb)); }
 
     bool StartLocalAgent(const std::string& agentPath, uint16_t port, std::string& outErr) {
         StopLocalAgent();

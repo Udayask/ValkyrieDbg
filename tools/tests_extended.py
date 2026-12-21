@@ -2262,6 +2262,58 @@ def tc180_list_processes_rpc_and_cli(wine=False):
                 pass
 
 
+def _start_own_agent(port):
+    proc = subprocess.Popen([AGENT_EXE, "--console", "--quiet", "--port", str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+            s.close()
+            return proc
+        except OSError:
+            time.sleep(0.05)
+    proc.kill()
+    raise RuntimeError(f"agent on port {port} never listened")
+
+
+def tc182_b47_agent_lost_ends_session():
+    """B47: killing the agent (stand-in for a phone reboot / agent crash / adb forward removal) while VS is stopped
+    at a breakpoint, or while the target runs, ends the DAP session with an explanation instead of hanging."""
+    bp_line = find_line(FAKE_D3D12_CPP, "// COND_LOOP_BP")
+    for scenario in ("stopped", "running"):
+        port = _port()
+        agent = _start_own_agent(port)
+        dap = None
+        try:
+            if scenario == "stopped":
+                dap, _ = _start_custom(port, TEST_HOST_EXE, ["--cond-loop"], auto_start=False)
+                dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": bp_line}]})
+                dap.request("configurationDone")
+                dap.wait_event("stopped", timeout=15.0)
+            else:
+                dap, _ = _start_custom(port, TEST_HOST_EXE, ["--infinite"], auto_start=False)
+                dap.request("configurationDone")
+                time.sleep(1.0)
+            t0 = time.time()
+            agent.kill()
+            agent.wait(timeout=5)
+            dap.wait_event("terminated", timeout=5.0)
+            elapsed = time.time() - t0
+            assert elapsed < 5.0, (scenario, elapsed)
+            outs = [e["body"].get("output", "") for e in dap.events if e.get("event") == "output"]
+            assert any("Lost connection to the agent at 127.0.0.1:" + str(port) in o for o in outs), (scenario, outs)
+            assert not any(e.get("event") == "exited" for e in dap.events), scenario
+            # VS answers `terminated` with `disconnect`; the adapter must reply and exit.
+            dap.request("disconnect", {"terminateDebuggee": True})
+            dap.proc.wait(timeout=5)
+        finally:
+            if dap is not None:
+                dap.close()
+            if agent.poll() is None:
+                agent.kill()
+
+
 def _cond_loop_prog(wine):
     return (wine_target.WINE_DBG_WIN + r"\test_host.exe") if wine else TEST_HOST_EXE
 
@@ -2605,7 +2657,7 @@ EXTENDED_TESTS = [
     ("180. [§5.2] ListProcesses RPC via dbg_adapter --list-processes", tc180_list_processes_rpc_and_cli),
     ("181. [Wine 9.0] [§5.2] ListProcesses RPC via dbg_adapter --list-processes",
      lambda: tc180_list_processes_rpc_and_cli(wine=True)),
-    # 182 is reserved for B47 (HANDOFF §9).
+    ("182. [B47] Agent killed while stopped / running ends the DAP session", tc182_b47_agent_lost_ends_session),
     ("183. [UX] Hexadecimal Display: variables/evaluate honour format.hex", tc183_hex_decimal_display),
     ("184. [UX] Data tips: enumerators, constexpr constants, #defines", tc184_hover_enumerators_constants_macros),
     ("185. [UX] Conditional breakpoints (comparisons, enumerators, enum class)", tc185_conditional_breakpoints),

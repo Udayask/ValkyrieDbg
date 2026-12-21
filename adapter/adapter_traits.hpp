@@ -15,6 +15,9 @@ namespace wdbg {
 
 using ClientEventCallback = std::function<void(MsgType, const std::vector<uint8_t>&)>;
 using RpcTraceCallback = std::function<void(MsgType, bool ok, double elapsedMs, uint32_t reqBytes, uint32_t respBytes)>;
+// B47: the agent connection closed without the adapter asking (agent died, target rebooted, adb forward
+// removed, keepalive timeout). Invoked on the client's reader thread; must only enqueue work.
+using ConnectionLostCallback = std::function<void()>;
 
 // -----------------------------------------------------------------------------
 // Adapter Component Concepts (bottom-up, acyclic)
@@ -24,6 +27,7 @@ concept AgentClientConcept =
     std::constructible_from<C, ClientEventCallback> &&
     requires(C& c,
              RpcTraceCallback traceCb,
+             ConnectionLostCallback lostCb,
              const std::string& str,
              std::string& outStr,
              uint16_t u16,
@@ -40,6 +44,7 @@ concept AgentClientConcept =
              std::vector<ThreadInfo>& outThreads,
              std::vector<ModuleInfo>& outModules) {
         { c.SetRpcTraceCallback(std::move(traceCb)) } -> std::same_as<void>;
+        { c.SetConnectionLostCallback(std::move(lostCb)) } -> std::same_as<void>;
         { c.StartLocalAgent(str, u16, outStr) } -> std::same_as<bool>;
         { c.StopLocalAgent() } -> std::same_as<void>;
         { c.Connect(str, u16, i32) } -> std::same_as<bool>;

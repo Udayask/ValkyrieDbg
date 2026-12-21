@@ -337,16 +337,19 @@
             </StackPanel>
 
             <StackPanel Grid.Row="1">
-              <TextBlock Text="LOCAL WINDOWS .PDB SYMBOL PATHS (semicolon-separated)"
+              <TextBlock Text="LOCAL WINDOWS .PDB SYMBOL PATHS (one folder per line — ';' also accepted)"
                          Style="{StaticResource FieldLabel}"/>
               <Grid>
                 <Grid.ColumnDefinitions>
                   <ColumnDefinition Width="*"/>
                   <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="SymbolPathsBox" Grid.Column="0" Style="{StaticResource DarkTextBox}"/>
+                <TextBox x:Name="SymbolPathsBox" Grid.Column="0" Style="{StaticResource DarkTextBox}"
+                         AcceptsReturn="True" TextWrapping="NoWrap" VerticalContentAlignment="Top"
+                         MinHeight="78" MaxHeight="150"
+                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"/>
                 <Button Grid.Column="1" Content="Add Folder..." Style="{StaticResource GhostButton}"
-                        Margin="8,0,0,0" Click="AddSymbolFolder_Click"/>
+                        Margin="8,0,0,0" VerticalAlignment="Top" Click="AddSymbolFolder_Click"/>
               </Grid>
             </StackPanel>
           </Grid>

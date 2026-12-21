@@ -49,7 +49,7 @@ msbuild vsix\ValkyrieDbg.csproj /t:Restore /p:Configuration=Release
 msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release
 ```
 
-Output: `vsix\bin\Release\ValkyrieDbg.vsix` (v1.0.11 — installs into VS 2022 and VS 18).
+Output: `vsix\bin\Release\ValkyrieDbg.vsix` (v1.0.12 — installs into VS 2022 and VS 18).
 
 ## Run the 1,963-Case Tiered Automated Test Suite (C++20 Unit + Windows + WSL2 Wine 9.0 + `/O2` + VSIX)
 

@@ -128,6 +128,16 @@ public:
     // --- AgentClientConcept implementation ---
 
     void SetRpcTraceCallback(RpcTraceCallback cb) { m_trace = std::move(cb); }
+    void SetConnectionLostCallback(ConnectionLostCallback cb) { m_onLost = std::move(cb); }
+
+    // B47: the agent connection drops without the adapter asking (as TcpClient's reader thread reports it).
+    void SimulateConnectionLost() {
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_connected = false;
+        }
+        if (m_onLost) m_onLost();
+    }
 
     bool StartLocalAgent(const std::string& /*agentPath*/, uint16_t /*port*/, std::string& /*outErr*/) {
         std::lock_guard<std::mutex> lk(m_mtx);
@@ -313,6 +323,7 @@ public:
 private:
     ClientEventCallback m_onEvent;
     RpcTraceCallback m_trace;
+    ConnectionLostCallback m_onLost;
     bool m_connected = false;
     uint32_t m_nextBpId = 1;
     std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint8_t>> m_mem;

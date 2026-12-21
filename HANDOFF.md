@@ -10,10 +10,10 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.11) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.12) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 192 core cases, 1,802 matrix cases, 45 in-memory C++20 unit tests (~1.7 s)**
-  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (192), `wine` (40), `soak` (8), `matrix` (1,802), `full` (1,994), `wine-ec` (3 × wine on the phone).
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 193 core cases, 1,802 matrix cases, 46 in-memory C++20 unit tests (~2 s)**
+  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (193), `wine` (40), `soak` (8), `matrix` (1,802), `full` (1,995), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
@@ -83,7 +83,7 @@ adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA S
   value_format.hpp          # OS-free value text: decimal ("123 (0x7b)") vs VS Hexadecimal Display ("0x0000007b"); per-thread hex flag (§10)
   macro_scan.hpp            # OS-free best-effort object-like #define lookup through a source file's includes, for data tips (§10)
   cond_expr.hpp             # OS-free breakpoint condition parser/evaluator (C precedence + conversions), hit counts, logpoint {expr} (§10)
-  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + Detach RPC + RPC latency telemetry
+  tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + Detach RPC + RPC latency telemetry + connection-lost callback & keepalive (B47)
   dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; 2-pass exact/inlinee source BP resolution (+15 snap bound), live-range findChildrenExByVA + XMM/8/16-bit reg decoding, bitfields/wchar_t*/typedefs/base-class/static/ptr[i], UWOP_SET_FPREG unwind fix
   dap_server.hpp/.inl       # DapServerT<AdapterTraits> — multi-site BP binding, recursive/multi-thread StepOut, symbol-less 1-step stop (B27), clean Detach, Win32 arg quoting, 4 KB page cache, deadlock-aware Pause
 tests/                      # Native C++20 Traits-Bundle unit tests (links only wire_protocol, ~80 ms)
@@ -164,6 +164,7 @@ tools/
 36. **ARM64EC-safe `StepOver` callee unwind fallback (`B45`, `adapter/dap_server.inl`):** When `StepOver` lands inside a callee outside `startFuncVA`, the adapter now unwinds 2 frames via `UnwindStack` to obtain `frames[1].rip` instead of blindly reading x64 `[SP]` (which contains stack garbage on ARM64EC and caused `StepOver` to plant a bogus return BP and hang). Only falls back to `[SP]` for non-ARM64 frames when unwinding yields no caller.
 37. **Hidden lines filtered in `stackTrace` (`B46`, `adapter/dia_symbols.cpp`, `adapter/dap_server.inl`):** When a stack frame lands on an MSVC hidden line (`0xF00F00` / `0xFEEFEE`), `HandleStackTrace` calls `SymbolManager::FindPreviousRealLine` to snap to the nearest preceding non-hidden source line in the same function (or omits `source`/`line` if none exists), matching Visual Studio while keeping raw DIA lines intact for `B38` stepping.
 38. **Filtered breakpoint hits must not kill a step in progress (§10, `ResumeAfterFilteredHit`):** the agent cancels its StepRange (`ClearRangeStep`) whenever *any* user BP traps, on any thread. A hit whose condition is false, whose hit count isn't reached, or that is a logpoint is resumed by the adapter. If an F10/F11 was in flight it must be rebuilt: an internal return BP in the stepping frame when the stepping thread is inside a callee, a "step" stop if it already reached a new line, otherwise `StartLineStep` again. StepOut and adapter-planted callee BPs (`m_tempStepBpAddr != 0`) survive in the agent, so those just `Continue`. A user BP co-located with our own step BP is handed back to the step logic as `InternalBreakpoint`. Regression: case 187 and unit test "false-condition BP inside a stepped-over call keeps the F10 alive".
+39. **A lost agent connection ends the DAP session (`B47`, `adapter/tcp_client.cpp`, `HandleAgentConnectionLost`):** when `TcpClient::ReaderLoop` exits without `Disconnect()` having been called (`m_closingByUs`), it calls the connection-lost callback. The callback only enqueues a `connectionLost` item on the event queue, behind any queued `EvtProcessExit`. If the session is live (launch/attach succeeded) and no `terminated` was sent yet (`m_terminatedSent`), the adapter logs `session`/`agent_connection_lost` (warn, always flushed), prints "Lost connection to the agent at host:port …" to Debug Output and sends `terminated`. It sends no `exited`, because the exit code is unknown. Before this, VS stayed in the session forever after a phone reboot, agent crash/Kill or `adb forward --remove`. The socket also has keepalive (5 s idle, 1 s interval), so a half-open connection (peer lost power, no RST) is detected in ~15 s. Regression: case 182 (agent killed while stopped and while running) and unit test "agent connection lost ends the DAP session (B47)".
 
 ---
 
@@ -215,7 +216,7 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 9. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
 10. **Agentic debugging (MCP server):** let Claude Code / Gemini CLI drive a live debug session through tools. Proposed design in §7, waiting for review.
 11. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** hotspots, call trees, PMU metrics, an EC/emulation breakdown and wait analysis on Android Winlator and Windows-on-ARM. Proposed design in §8, waiting for review.
-12. **B47: the DAP session doesn't end when the agent connection is lost** (phone reboot, agent crash or Kill, adb forward removed). Planned, not implemented; plan in §9.
+12. ~~**B47: the DAP session doesn't end when the agent connection is lost**~~ Done (§9, §4 item 39). The phone repro (Break All → `adb reboot`) hasn't been run yet.
 13. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done; see §10. Not yet tried in VS on the real Adreno `d3d12.dll`, and the Wine variants (188–192) haven't run yet (no Wine on the dev box at the time; the phone needs `wine_target.py deploy` for `--cond-loop`).
 
 ---
@@ -347,7 +348,7 @@ Names are verbs, and descriptions say what blocks and what's destructive.
   - `dbg_adapter.exe --list-processes` (`adapter/main.cpp`).
 
 ### 7.5 Verification
-1. **Case 182** "[MCP] agent drives a local session" (skipped if `import mcp` fails). It starts the server with the MCP SDK client (`mcp.client.stdio.stdio_client` + `ClientSession`), which tests the real protocol, then:
+1. **Case 193** "[MCP] agent drives a local session" (skipped if `import mcp` fails). It starts the server with the MCP SDK client (`mcp.client.stdio.stdio_client` + `ClientSession`), which tests the real protocol, then:
    - `debug_launch` of `test_launcher.exe` / `test_host.exe` with a breakpoint at `fake_d3d12.cpp` "rec.vertexCount = vertexCountPerInstance;" → `reason == "breakpoint"` and the line matches;
    - `get_stack[0].function` contains the fake function;
    - `get_locals` contains `rec`;
@@ -355,7 +356,7 @@ Names are verbs, and descriptions say what blocks and what's destructive.
    - `step_over` moves the line;
    - `set_breakpoints(file, [])`, then `continue_execution` → `exited`;
    - `debug_stop` → the adapter exits, with no leftover `test_host` / `dbg_agent` processes.
-2. **Case 183** "[Wine 9.0] [MCP] same flow on the Wine target": in the wine tier, so it runs on the phone with `VALK_WINE_TARGET=android` and in every `--tier wine-ec` combination. The host and port come from `wine_target`, with `auto_start_agent=False`.
+2. **Case 194** "[Wine 9.0] [MCP] same flow on the Wine target": in the wine tier, so it runs on the phone with `VALK_WINE_TARGET=android` and in every `--tier wine-ec` combination. The host and port come from `wine_target`, with `auto_start_agent=False`.
 3. **Timeout path:** `continue_execution(timeout_s=2)` on a long `--loops` run returns `{"state":"running"}`; then `pause` → stopped (local only, since Break All is unsafe under FEX).
 4. **Regression:**
    - `unit_tests.exe`;
@@ -586,7 +587,7 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
    - aggregation math (self/total, derived metrics)
    - Firefox export schema sanity
    - `ProfilerSessionT` sampling, suspend/resume balance, and batching
-3. **Python cases 184+** (182/183 are reserved for §7), in a new `prof` tier:
+3. **Python cases 195+** (193/194 are reserved for §7), in a new `prof` tier:
    - **Windows x64 and WSL Wine** (timer sampler):
      - `ProfHotA`/`ProfHotB` is within ±10% of 3:1.
      - The hot line resolves to the right source line.
@@ -656,9 +657,13 @@ Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit th
 
 ---
 
-## 9. Next: B47 — end the DAP session when the agent connection is lost — planned, not implemented
+## 9. B47 — end the DAP session when the agent connection is lost — done
 
-Status: plan only; nothing implemented. It is an adapter-only change: no protocol bump, and agents don't need redeploying.
+Status: implemented as planned below. It is an adapter-only change: no protocol bump, and agents don't need redeploying. Deviations from the plan:
+- The handler only ends the session once launch/attach has succeeded (`m_sessionLive`). A drop during Hello/Launch already fails that request; if the drop lands between the Launch RPC and its response, the launch path re-queues the loss.
+- A drop after a normal `terminated` (or before the session is live) logs `session`/`agent_connection_closed` at info.
+- The case numbers moved: the v1.0.11 cases took 183–192, so the proposed MCP cases are now 193/194 and the profiler cases 195+.
+- Verified locally: unit tests, case 182, `--tier core`. Not yet verified on the phone.
 
 ### 9.1 Context
 **Repro (2026-12-21):** VS was in Break All on `SimpleTri12.exe` (Winlator, ARM64EC agent over `adb forward`) when the phone was rebooted. The debuggee and the agent died, but VS kept showing the session as running until a manual Stop.
@@ -723,7 +728,7 @@ Status: plan only; nothing implemented. It is an adapter-only change: no protoco
    - Locally, launch `test_launcher`/`test_host` with a `fake_d3d12.cpp` breakpoint.
    - Wait for `stopped`, then kill that session's agent by PID.
    - Expect `terminated` within 5 s, and the adapter to exit after `disconnect`.
-   - Renumber the proposed (unimplemented) cases: §7.5 MCP 182/183 → 183/184, and §8.6 profiler 184+ → 185+.
+   - Renumber the proposed (unimplemented) cases: §7.5 MCP 182/183 → 193/194, and §8.6 profiler 184+ → 195+ (183–192 went to §10).
 
 5. **Docs:**
    - HANDOFF §4: new B47 item (connection lost → `terminated`; keepalive; `m_closingByUs` tells our own disconnect apart).

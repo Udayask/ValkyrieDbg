@@ -48,7 +48,7 @@ namespace ValkyrieDbg
             CwdBox.Text = cfg.WorkingDirectory ?? string.Empty;
             ArgsBox.Text = cfg.Arguments ?? string.Empty;
             TargetDllsBox.Text = cfg.TargetDlls ?? string.Empty;
-            SymbolPathsBox.Text = cfg.SymbolPaths ?? string.Empty;
+            SymbolPathsBox.Text = SymbolPathsToLines(cfg.SymbolPaths);
             HostBox.Text = string.IsNullOrWhiteSpace(cfg.Host) ? "127.0.0.1" : cfg.Host;
             PortBox.Text = (cfg.Port > 0 ? cfg.Port : 47110).ToString();
             AutoStartCheck.IsChecked = cfg.AutoStartAgent;
@@ -85,7 +85,7 @@ namespace ValkyrieDbg
                 WorkingDirectory = CwdBox.Text.Trim(),
                 Arguments = ArgsBox.Text.Trim(),
                 TargetDlls = TargetDllsBox.Text.Trim(),
-                SymbolPaths = SymbolPathsBox.Text.Trim(),
+                SymbolPaths = SymbolPathsToLines(SymbolPathsBox.Text),
                 Host = string.IsNullOrWhiteSpace(HostBox.Text) ? "127.0.0.1" : HostBox.Text.Trim(),
                 Port = port,
                 AutoStartAgent = AutoStartCheck.IsChecked == true,
@@ -171,10 +171,7 @@ namespace ValkyrieDbg
                 if (!string.IsNullOrEmpty(dir))
                 {
                     CwdBox.Text = dir;
-                    if (string.IsNullOrWhiteSpace(SymbolPathsBox.Text))
-                        SymbolPathsBox.Text = dir;
-                    else if (SymbolPathsBox.Text.IndexOf(dir, StringComparison.OrdinalIgnoreCase) < 0)
-                        SymbolPathsBox.Text = SymbolPathsBox.Text.TrimEnd(';') + ";" + dir;
+                    AppendSymbolPath(dir);
                 }
             }
         }
@@ -201,12 +198,43 @@ namespace ValkyrieDbg
                 dlg.Description = "Add Local Folder Containing .pdb Symbols";
                 if (dlg.ShowDialog() == System.Windows.Forms.DialogResult.OK)
                 {
-                    if (string.IsNullOrWhiteSpace(SymbolPathsBox.Text))
-                        SymbolPathsBox.Text = dlg.SelectedPath;
-                    else
-                        SymbolPathsBox.Text = SymbolPathsBox.Text.TrimEnd(';') + ";" + dlg.SelectedPath;
+                    AppendSymbolPath(dlg.SelectedPath);
                 }
             }
+        }
+
+        // Symbol paths are edited one folder per line. Saved configs may still use ';' (older versions, or
+        // typed by hand); LaunchConfig splits on ';', CR and LF, so either form launches the same way.
+        private static string[] SplitSymbolPaths(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return new string[0];
+            var parts = text.Split(new[] { ';', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            var result = new System.Collections.Generic.List<string>();
+            foreach (string raw in parts)
+            {
+                string p = raw.Trim();
+                if (p.Length > 0) result.Add(p);
+            }
+            return result.ToArray();
+        }
+
+        private static string SymbolPathsToLines(string text)
+        {
+            return string.Join(Environment.NewLine, SplitSymbolPaths(text));
+        }
+
+        private void AppendSymbolPath(string dir)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            var existing = SplitSymbolPaths(SymbolPathsBox.Text);
+            foreach (string p in existing)
+            {
+                if (string.Equals(p.TrimEnd('\\', '/'), dir.Trim().TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            SymbolPathsBox.Text = existing.Length == 0
+                ? dir.Trim()
+                : string.Join(Environment.NewLine, existing) + Environment.NewLine + dir.Trim();
         }
 
         private void ConvertToWinePath_Click(object sender, RoutedEventArgs e)
