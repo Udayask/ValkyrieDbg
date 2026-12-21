@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "valkyrie": {
+      "command": "python",
+      "args": ["tools/valkyrie_mcp.py"]
+    }
+  }
+}

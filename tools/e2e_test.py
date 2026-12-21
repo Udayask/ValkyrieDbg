@@ -20,9 +20,14 @@ class DapClient:
 
     _EOF = object()
 
-    def __init__(self, adapter_exe, log_path=""):
+    def __init__(self, adapter_exe, log_path="", extra_args=None, on_send=None, on_recv=None):
+        cmd = [adapter_exe]
+        if log_path:
+            cmd.extend(["--log", log_path])
+        if extra_args:
+            cmd.extend(extra_args)
         self.proc = subprocess.Popen(
-            [adapter_exe, "--log", log_path],
+            cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -31,6 +36,8 @@ class DapClient:
         self.events = []
         self.stderr_tail = collections.deque(maxlen=200)
         self._inbox = queue.Queue()
+        self._on_send = on_send
+        self._on_recv = on_recv
         threading.Thread(target=self._pump_stdout, daemon=True).start()
         threading.Thread(target=self._pump_stderr, daemon=True).start()
 
@@ -51,7 +58,13 @@ class DapClient:
                     k, v = line.split(":", 1)
                     headers[k.lower().strip()] = v.strip()
                 body = out.read(int(headers["content-length"]))
-                self._inbox.put(json.loads(body.decode("utf-8")))
+                msg = json.loads(body.decode("utf-8"))
+                if self._on_recv:
+                    try:
+                        self._on_recv(msg)
+                    except Exception:
+                        pass
+                self._inbox.put(msg)
         except Exception:  # noqa: BLE001 - pipe closed / malformed frame: surface as EOF
             pass
         finally:
@@ -72,6 +85,11 @@ class DapClient:
         }
         body = json.dumps(msg).encode("utf-8")
         header = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        if self._on_send:
+            try:
+                self._on_send(msg)
+            except Exception:
+                pass
         self.proc.stdin.write(header + body)
         self.proc.stdin.flush()
         return req_seq
@@ -87,10 +105,12 @@ class DapClient:
             raise RuntimeError("EOF from dbg_adapter.exe")
         return msg
 
-    def request(self, command, arguments=None):
+    def request(self, command, arguments=None, timeout=None):
         req_seq = self.send(command, arguments)
+        deadline = (time.time() + timeout) if timeout is not None else None
         while True:
-            msg = self.read_message()
+            rem = max(0.0, deadline - time.time()) if deadline is not None else None
+            msg = self.read_message(timeout=rem)
             if msg.get("type") == "event":
                 self.events.append(msg)
                 continue

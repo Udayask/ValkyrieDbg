@@ -23,14 +23,29 @@ def load_records(target: str) -> Tuple[str, Optional[Dict[str, Any]], List[Dict[
     source_label = target
 
     if os.path.isdir(target):
-        candidates = sorted(
-            glob.glob(os.path.join(target, "*.jsonl")),
-            key=os.path.getmtime,
-            reverse=True,
-        )
+        search_dirs = [target]
+        flight_sub = os.path.join(target, "flight")
+        if os.path.isdir(flight_sub):
+            search_dirs.insert(0, flight_sub)
+        candidates: List[str] = []
+        for sd in search_dirs:
+            found = sorted(
+                glob.glob(os.path.join(sd, "*.jsonl")),
+                key=os.path.getmtime,
+                reverse=True,
+            )
+            # Prefer flight-recorder session_*.jsonl over tool_calls.jsonl / dap.jsonl in issue bundles
+            preferred = [p for p in found if os.path.basename(p).startswith("session_")]
+            if preferred:
+                candidates = preferred
+                break
+            if found and not candidates:
+                candidates = found
         if not candidates:
             raise FileNotFoundError(f"No .jsonl logs found in directory: {target}")
         source_label = candidates[0]
+        if os.path.isfile(os.path.join(target, "issue.md")):
+            env_info = {"issueBundle": os.path.abspath(target), "issueId": os.path.basename(os.path.abspath(target))}
         with open(source_label, "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
     elif target.lower().endswith(".zip"):

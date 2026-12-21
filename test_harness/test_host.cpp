@@ -76,6 +76,8 @@ int main(int argc, char** argv) {
     bool runOptDll = false;
     bool loadNoExpDll = false;
     bool condLoop = false;
+    std::string profScenario;
+    uint32_t profDurationMs = 1000;
     int waitMs = 0;
     std::string echoArg;
     std::string pidFile;  // optional: write our Win32 PID here (used when stdout is unreachable, e.g. Winlator)
@@ -95,6 +97,10 @@ int main(int argc, char** argv) {
             loadNoExpDll = true;
         } else if (std::strcmp(argv[i], "--cond-loop") == 0) {
             condLoop = true;
+        } else if (std::strcmp(argv[i], "--prof") == 0 && i + 1 < argc) {
+            profScenario = argv[++i];
+        } else if (std::strcmp(argv[i], "--prof-ms") == 0 && i + 1 < argc) {
+            profDurationMs = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--wait-ms") == 0 && i + 1 < argc) {
             waitMs = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--pid-file") == 0 && i + 1 < argc) {
@@ -161,6 +167,34 @@ int main(int argc, char** argv) {
         uint32_t res = fn(20);
         std::printf("[host] cond-loop result=%u\n", res);
         std::fflush(stdout);
+        FreeLibrary(dll);
+        return 0;
+    }
+
+    if (!profScenario.empty()) {
+        // ValkyrieProf benchmark workloads (HANDOFF §8.6): hot, mem, thunk, wait.
+        if (profScenario == "thunk") {
+            using PfnThunkLeaf = uint64_t(__cdecl*)(uint64_t);
+            auto leaf = reinterpret_cast<PfnThunkLeaf>(GetProcAddress(dll, "FakeD3D12ProfThunkLeaf"));
+            if (!leaf) return 23;
+            volatile uint64_t acc = 0;
+            uint64_t calls = 0;
+            const ULONGLONG deadline = GetTickCount64() + (profDurationMs ? profDurationMs : 1000u);
+            while (GetTickCount64() < deadline) {
+                for (int k = 0; k < 4096; ++k) {
+                    acc = leaf(acc + static_cast<uint64_t>(k));
+                }
+                calls += 4096;
+            }
+            std::printf("[prof] scenario=thunk expected=ec_thunks_nonzero calls=%llu acc=%llu\n",
+                        static_cast<unsigned long long>(calls), static_cast<unsigned long long>(acc));
+            std::fflush(stdout);
+        } else {
+            using PfnProfRun = uint64_t(__cdecl*)(const char*, uint32_t);
+            auto run = reinterpret_cast<PfnProfRun>(GetProcAddress(dll, "FakeD3D12ProfRun"));
+            if (!run) return 24;
+            run(profScenario.c_str(), profDurationMs);
+        }
         FreeLibrary(dll);
         return 0;
     }

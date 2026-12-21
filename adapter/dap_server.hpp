@@ -142,6 +142,8 @@ private:
     void HandleSetFunctionBreakpoints(int64_t seq, const Json& args);
     void HandleConfigurationDone(int64_t seq);
     void HandleThreads(int64_t seq);
+    void HandleModules(int64_t seq, const Json& args);
+    void HandleReadMemory(int64_t seq, const Json& args);
     void HandleStackTrace(int64_t seq, const Json& args);
     void HandleScopes(int64_t seq, const Json& args);
     void HandleVariables(int64_t seq, const Json& args);
@@ -248,6 +250,21 @@ private:
     int m_stepCount = 0;
     std::chrono::steady_clock::time_point m_stepStartTime{};  // B33: wall-clock budget per source-level step
     std::chrono::milliseconds m_stepTimeBudget{kDefaultStepTimeoutSec * 1000};  // 0 = unlimited (--step-timeout 0)
+
+    struct TrackedModule {
+        ModuleInfo info;
+        bool pdbLoaded = false;
+        std::string pdbPath;
+        bool guidChecked = false;
+        bool guidMatched = true;
+        bool ageMatched = true;
+        std::string expectedGuid;
+        std::string actualGuid;
+        uint32_t expectedAge = 0;
+        uint32_t actualAge = 0;
+        uint32_t rejectedPdbs = 0;
+    };
+    std::vector<TrackedModule> m_loadedModules;
 
     // Stopped frame/scope/variable/memory/regs caches (invalidated on every resume)
     std::mutex m_memCacheMtx;

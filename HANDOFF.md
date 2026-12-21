@@ -12,8 +12,8 @@
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
 - **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.12) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 193 core cases, 1,802 matrix cases, 46 in-memory C++20 unit tests (~2 s)**
-  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (193), `wine` (40), `soak` (8), `matrix` (1,802), `full` (1,995), `wine-ec` (3 × wine on the phone).
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 195 core cases, 1,802 matrix cases, 50 in-memory C++20 unit tests (~2.2 s)**
+  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (195), `wine` (41), `soak` (8), `matrix` (1,802), `full` (1,997), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
@@ -200,30 +200,24 @@ Verified on a Winlator (Proton 9.0 ARM64EC + FEX) phone, wine tier in three conf
 
 State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real ARM64EC `d3d12.dll`/`dxgi.dll`/`asynclogger.dll` (an Adreno D3D12→Vulkan layer) under `SimpleTri12.exe` in Winlator. With the ARM64EC agent, BP → F10 → F11 into `ShimLog::tr::Thunk<0>` → F10 ×4 → Shift+F11 → F5 works on the phone. In order of priority:
 
-1. **Find the intermittent "hangs in a vk function" (open, not reproduced).** A user session hung somewhere in Vulkan, and one scripted run hung on the very first F10 (`d3d12_proxy.cpp:463 → 464`). Five reruns of the same sequence passed. Evidence to collect when it happens:
-   - DAP `pause`, then `threads` + `stackTrace` for every thread: is the stepping thread inside the driver, and what are the others doing?
-   - On the phone (`adb shell` is root): `/proc/<pid>/task/*/{wchan,syscall,comm}` for `SimpleTri12.exe`, to see which threads are suspended vs blocked in the driver or wineserver.
-   - The agent's view: is a StepRange still active, which threads it froze, which BPs are armed.
-   - Main hypothesis: `StartLineStep` always passes `freezeOthers=true`. F10 over a call that waits on another thread (Vulkan queue submit/present, a driver worker, a logger thread in `asynclogger.dll`) deadlocks until the step budget runs out, or forever if the wait happens with the return BP armed while siblings stay suspended. Check what `DebugSessionT` does with frozen siblings once a step-over turns into "run to return BP". VS resumes all threads for a step-over call.
-   - Flight-recorder gap (done): `DiagLogger::Log` (`adapter/diag_log.hpp`) now flushes `comp == "step"` records immediately too, so Export Diagnostics after a hang preserves the full `step_start`/`agent_stopped` tail. `B40` also ensures `ArmSingleStep` failures never leave `rangeStepping` wedged with frozen siblings.
-2. ~~**Load the adapter/agent from a dev folder (VSIX).**~~ Done (`v1.0.10`): `LaunchConfig.ResolveNativePaths` checks `DevBinariesDir` → `VALKYRIEDBG_ROOT\build\bin\Release` → bundled `<ext>\Native\`, logs the resolved paths to VS Debug Output, and updates the dialog footer hint when dev binaries are active.
-3. ~~**Re-verify on the phone after B35–B46**~~ Done at v1.0.10 (`fd3a1d7` + the window agent as bootstrap): `--tier wine-ec --jobs 1` is OK in all three combos (x64/x64 and arm64ec/x64: 29 pass + 6 XFAIL; arm64ec/arm64ec: 33 pass + 2 XFAIL), including case 175. Case 64 XPASSes in every combo; keep it in `ANDROID_KNOWN_FAILURES` until the earlier `SuspendThread` hang is understood.
-4. ~~**Packaging for users.**~~ Done (`v1.0.10`): `vsix/README.txt`, a post-build MSBuild target (`PackageAgentsZip`) writing `ValkyrieDbg-agents-<ver>.zip` next to `ValkyrieDbg.vsix`, and a **"📂 Agents"** button in the Launch Dialog to open the agent folder directly.
-5. ~~**Hidden lines in the call stack (B38 follow-up).**~~ Done (`B46`, §4 item 37): `HandleStackTrace` snaps hidden lines to the nearest preceding real line in the same function or omits source/line.
-6. ~~**Test infra vs `adb forward`.**~~ Done (`v1.0.10`): `alloc_port()` probes `127.0.0.1:<port>` with `SO_EXCLUSIVEADDRUSE` to skip occupied ports, and `tools/wine_target.py` tracks created forwards with `try/except` + `atexit` cleanup.
-7. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
-8. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
-9. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
-10. **Agentic debugging (MCP server):** let Claude Code / Gemini CLI drive a live debug session through tools. Proposed design in §7, waiting for review.
-11. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** hotspots, call trees, PMU metrics, an EC/emulation breakdown and wait analysis on Android Winlator and Windows-on-ARM. Proposed design in §8, waiting for review.
-12. ~~**B47: the DAP session doesn't end when the agent connection is lost**~~ Done (§9, §4 item 39). The phone repro (Break All → `adb reboot`) hasn't been run yet.
-13. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done; see §10. Not yet tried in VS on the real Adreno `d3d12.dll`, and the Wine variants (188–192) haven't run yet (no Wine on the dev box at the time; the phone needs `wine_target.py deploy` for `--cond-loop`).
+1. ~~**Load the adapter/agent from a dev folder (VSIX).**~~ Done (`v1.0.10`): `LaunchConfig.ResolveNativePaths` checks `DevBinariesDir` → `VALKYRIEDBG_ROOT\build\bin\Release` → bundled `<ext>\Native\`, logs the resolved paths to VS Debug Output, and updates the dialog footer hint when dev binaries are active.
+2. ~~**Re-verify on the phone after B35–B46**~~ Done at v1.0.10 (`fd3a1d7` + the window agent as bootstrap): `--tier wine-ec --jobs 1` is OK in all three combos (x64/x64 and arm64ec/x64: 29 pass + 6 XFAIL; arm64ec/arm64ec: 33 pass + 2 XFAIL), including case 175. Case 64 XPASSes in every combo; keep it in `ANDROID_KNOWN_FAILURES` until the earlier `SuspendThread` hang is understood.
+3. ~~**Packaging for users.**~~ Done (`v1.0.10`): `vsix/README.txt`, a post-build MSBuild target (`PackageAgentsZip`) writing `ValkyrieDbg-agents-<ver>.zip` next to `ValkyrieDbg.vsix`, and a **"📂 Agents"** button in the Launch Dialog to open the agent folder directly.
+4. ~~**Hidden lines in the call stack (B38 follow-up).**~~ Done (`B46`, §4 item 37): `HandleStackTrace` snaps hidden lines to the nearest preceding real line in the same function or omits source/line.
+5. ~~**Test infra vs `adb forward`.**~~ Done (`v1.0.10`): `alloc_port()` probes `127.0.0.1:<port>` with `SO_EXCLUSIVEADDRUSE` to skip occupied ports, and `tools/wine_target.py` tracks created forwards with `try/except` + `atexit` cleanup.
+6. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
+7. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
+8. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
+9. ~~**Agentic debugging (MCP server):**~~ **P0 + P1 + §7.8 implemented & verified locally + WSL2 Wine** (`tools/valkyrie_mcp.py`, `tools/replay_dap.py`, DAP `readMemory`/`modules`, evaluator `*`/`&`/casts, cases 193–194, unit test 47). Remaining: P2 (worktree suffix binding, `run_to_line`, Claude Code plugin packaging) and phone `wine-ec` run.
+10. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** **§8.8 Step 1 (x64 core) done** (`valk_symbols` static library, `profiler/` core + Firefox/summary exporters + `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50, draft Protocol v5 spec below). Waiting on Phase 0 phone spikes (§8.7) before freezing Protocol v5 (`kProtocolVersion` remains `4`).
+11. ~~**B47: the DAP session doesn't end when the agent connection is lost**~~ Done (§9, §4 item 39). The phone repro (Break All → `adb reboot`) hasn't been run yet.
+12. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done (§10). Local + **WSL2 Wine 9.0 cases 188–192 verified** (193/193 core green). Still to try in VS on the real Adreno `d3d12.dll` and phone `wine-ec` (after `wine_target.py deploy`).
 
 ---
 
-## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — proposed, for review
+## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — P0 + P1 + §7.8 implemented
 
-Status: design only, nothing implemented yet. Review it against the code before implementation starts. §7.6 lists the assumptions most worth verifying. §7.7 records the first real agent-driven debugging session (2026-12) and the changes it calls for; those changes are folded into §7.3 and marked **(§7.7)**. §7.8 covers how the server reports ValkyrieDbg's own failures, so another agent can fix them.
+Status: **P0 + P1 + §7.8 implemented and verified** (Windows + WSL2 Wine 9.0, cases 193–194, unit test 47; uncommitted in working tree per user request). Includes FastMCP (`async` + `anyio.to_thread.run_sync`) with a zero-dependency pure-stdlib JSON-RPC 2.0 MCP stdio fallback, DAP `readMemory` + `modules` (PDB match state), unary `*`/`&` and C pointer casts in `EvaluateExpression`, `run_and_collect`, `BpSpec.text`, launch profiles (`.valkyrie/profiles.json`), §7.8 issue bundles (`report_debugger_issue` / `list_debugger_issues` + `analyze_log.py` bundle support), and `tools/replay_dap.py`. Remaining: P2 (worktree suffix binding, `run_to_line`, plugin packaging) and phone `wine-ec` run.
 
 ### 7.1 Context
 ValkyrieDbg already runs headless:
@@ -669,9 +663,9 @@ The bundle stays on the machine. It contains target paths, source excerpts and m
 
 ---
 
-## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — proposed, for review
+## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Step 1 (x64 core) done, v5 drafted
 
-Status: design only, nothing implemented yet. The intended flow: an implementation is drafted against this section, then verified and productized. §8.7 lists the assumptions that must be settled first (Phase 0). Don't build past Phase 1 until they are.
+Status: **§8.8 Step 1 implemented and verified** (`valk_symbols` static library extracted in `adapter/CMakeLists.txt`; `profiler/` core model, plug-in `ClassifierTable`, recursion-safe `AggregateProfile` with per-cluster PMU metrics & line heat, Firefox Profiler + Summary exporters, `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50; uncommitted in working tree). Protocol stays at **v4** until Phase 0 spikes (§8.7) complete on the phone.
 
 ### 8.1 Context
 There is no VTune-class profiler for ARM64EC code:
@@ -947,6 +941,33 @@ These keep the ARM64 layers additive, so the core doesn't have to be rewritten:
 5. **ARM64 side:** review and harden the core; add ARM64EC classification, the simpleperf backend, the WoA ETW port, tid mapping, and the phone `wine-ec` runs.
 
 Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit that the other side verifies before building on it.
+
+#### Draft Protocol v5 Wire Layout (PROPOSED — NOT YET MERGED; `kProtocolVersion` stays `4` until Phase 0 spikes finish)
+
+All frames use the existing single-`send()` 12-byte `FrameHeader` (`kWireMagic`, `MsgType`, `flags`, `seq`, `payloadSize`), little-endian `ByteWriter`/`ByteReader` encoding:
+
+- **`ProfModules = 18`:**
+  - Request: `u32 pid`
+  - Response: `u32 status` (`0 = ok`), `u32 count`, `count × ModuleInfo` (same `WriteModuleInfo` layout including `codeRanges`!)
+- **`ProfThreads = 19`:**
+  - Request: `u32 pid`
+  - Response: `u32 status`, `u32 count`, `count × { u32 pid, u32 tid, u32 unixTid, u64 stackBase, u64 stackLimit, string name }`
+- **`ProfStart = 20` (`ProfConfig`):**
+  - Request: `u32 pid`, `u32 sampleRateHz` (default 1000), `u32 stackBytesPerSample` (default 4096), `u32 sourceFlags` (`bit0=timer`, `bit1=etw`, `bit2=offcpu`), `u32 counterCount`, `counterCount × u16 counterId`
+  - Response: `u32 status`, `string error`
+- **`ProfStop = 21`:**
+  - Request: `u32 pid` (`0 = all`)
+  - Response: `u32 status`, `u64 totalSamples`, `u64 droppedSamples`
+- **`EvtProfSamples = 108` (Agent → Host, batched, one `send()` per batch):**
+  - Payload: `u32 sampleCount`, `sampleCount × ProfSampleWire`:
+    - `u64 timestampNs`, `u64 weightNs`, `u32 pid`, `u32 tid`, `u32 unixTid`
+    - `u16 cpu`, `u8 cpuCluster`, `u8 source` (`SampleSource`), `u8 codeKind` (`CodeKind`), `u8 flags` (`bit0=isOffCpu`, `bit1=hasRegs`)
+    - `string waitReason` (empty when on-CPU)
+    - If `hasRegs`: raw `X64Regs` (full struct including x87/MM block for ARM64EC `lr, x6..x17`!)
+    - `u64 stackBaseVa`, `u32 stackByteCount`, `u8[stackByteCount]` (raw stack snapshot for host-side `SymbolManager::UnwindStack`)
+    - `u16 counterCount`, `counterCount × { u16 counterId, u64 value }`
+- **`EvtProfStatus = 109` (Agent → Host):**
+  - Payload: `u8 state` (`0=stopped, 1=running, 2=error`), `u64 totalSamples`, `u64 droppedSamples`, `string message`
 
 ---
 

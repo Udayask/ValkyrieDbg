@@ -1,0 +1,2016 @@
+#!/usr/bin/env python3
+"""ValkyrieDbg MCP server — live agentic debugging over stdio (HANDOFF §7).
+
+Supports FastMCP (`mcp>=1.2`) when installed, and includes a built-in pure-stdlib
+JSON-RPC 2.0 MCP stdio server fallback so it runs out of the box with zero extra
+dependencies on any Python 3.10+ machine.
+
+Usage:
+    python tools/valkyrie_mcp.py [--adapter <path>] [--source-root <dir>]...
+                                 [--profiles <path>] [--issues-dir <dir>]
+                                 [--log-dir <dir>] [--android-triage]
+                                 [--stdlib-stdio]
+"""
+from __future__ import annotations
+
+import argparse
+import atexit
+import base64
+import collections
+import csv
+import datetime as _dt
+import glob
+import inspect
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_TOOLS_DIR, ".."))
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from e2e_test import DapClient  # noqa: E402
+
+try:
+    import anyio  # type: ignore
+    from mcp.server.fastmcp import FastMCP  # type: ignore
+    _HAS_FASTMCP = True
+except Exception:
+    _HAS_FASTMCP = False
+
+# Well-known NTSTATUS names for readable exit summaries (§7.7)
+_NTSTATUS_NAMES: Dict[int, str] = {
+    0: "STATUS_SUCCESS",
+    0xC0000005: "STATUS_ACCESS_VIOLATION",
+    0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
+    0xC0000094: "STATUS_INTEGER_DIVIDE_BY_ZERO",
+    0xC00000FD: "STATUS_STACK_OVERFLOW",
+    0xC0000135: "STATUS_DLL_NOT_FOUND",
+    0xC000013A: "STATUS_CONTROL_C_EXIT",
+    0x80000003: "STATUS_BREAKPOINT",
+    0xE06D7363: "MSVC_CPP_EXCEPTION",
+}
+
+_SUSPECT_CODE_MAP = [
+    ("step", "adapter/dap_server.inl (StartLineStep) / agent/debug_session.inl (ArmSingleStep)"),
+    ("evaluate", "adapter/dia_symbols.cpp (EvaluateExpression)"),
+    ("breakpoint", "adapter/dia_symbols.cpp (ResolveSourceLineAll / FindPdbCandidates)"),
+    ("pdb", "adapter/dia_symbols.cpp (FindPdbCandidates / OnModuleLoad)"),
+    ("stack", "adapter/dia_symbols.cpp (UnwindOneFrame) / adapter/arm64_unwind.hpp"),
+    ("unwind", "adapter/dia_symbols.cpp (UnwindOneFrame) / adapter/arm64_unwind.hpp"),
+    ("memory", "adapter/dap_server.inl (HandleReadMemory) / agent/debug_session.inl (ReadMemory)"),
+    ("connection", "adapter/tcp_client.cpp (ReaderLoop) / adapter/dap_server.inl (HandleAgentConnectionLost)"),
+]
+
+
+def _default_local_appdata_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "ValkyrieDbg")
+
+
+def _resolve_adapter_path(explicit: str = "") -> str:
+    if explicit:
+        return os.path.abspath(explicit)
+    env_root = os.environ.get("VALKYRIEDBG_ROOT", "").strip()
+    if env_root:
+        cand = os.path.join(env_root, "build", "bin", "Release", "dbg_adapter.exe")
+        if os.path.isfile(cand):
+            return cand
+    cand = os.path.join(_REPO_ROOT, "build", "bin", "Release", "dbg_adapter.exe")
+    return cand
+
+
+def _resolve_text_anchor(file_path: str, text: str, occurrence: int = 1) -> Tuple[Optional[int], Optional[str]]:
+    if not os.path.isfile(file_path):
+        return None, f"source file not found: {file_path}"
+    occ = max(1, int(occurrence or 1))
+    seen = 0
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            for idx, line in enumerate(f, 1):
+                if text in line:
+                    seen += 1
+                    if seen == occ:
+                        return idx, None
+    except OSError as ex:
+        return None, f"could not read {file_path}: {ex}"
+    return None, f"anchor text {text!r} (occurrence {occ}) not found in {file_path}"
+
+
+def _format_exit_status(exit_code: Optional[int]) -> str:
+    if exit_code is None:
+        return "UNKNOWN"
+    u32 = exit_code & 0xFFFFFFFF
+    if u32 in _NTSTATUS_NAMES:
+        return _NTSTATUS_NAMES[u32]
+    if u32 == 0:
+        return "0"
+    return f"0x{u32:08X} ({exit_code})"
+
+
+def _format_hex_dump(addr: int, data: bytes) -> str:
+    lines: List[str] = []
+    for off in range(0, len(data), 16):
+        chunk = data[off:off + 16]
+        hex_part = " ".join(f"{b:02x}" for b in chunk).ljust(16 * 3 - 1)
+        asc_part = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"0x{addr + off:016x}  {hex_part}  |{asc_part}|")
+    return "\n".join(lines)
+
+
+def _norm_path(p: str) -> str:
+    return os.path.normcase(os.path.abspath(p)) if p else ""
+
+
+def _path_under_any(file_path: str, roots: List[str]) -> bool:
+    if not file_path or not roots:
+        return False
+    nf = _norm_path(file_path)
+    for r in roots:
+        if not r:
+            continue
+        nr = _norm_path(r)
+        try:
+            if os.path.commonpath([nf, nr]) == nr:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _truncate_str(s: str, limit: int = 200) -> Tuple[str, bool]:
+    if len(s) <= limit:
+        return s, False
+    return s[:limit] + "...", True
+
+
+class ValkyrieMcpSession:
+    """Thread-safe single live debug session backed by dbg_adapter.exe over stdio DAP."""
+
+    def __init__(
+        self,
+        adapter_path: str = "",
+        source_roots: Optional[List[str]] = None,
+        profiles_path: str = "",
+        issues_dir: str = "",
+        log_dir: str = "",
+        android_triage: bool = False,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.adapter_path = _resolve_adapter_path(adapter_path)
+        self.extra_source_roots = [os.path.abspath(r) for r in (source_roots or []) if r]
+        self.profiles_path = profiles_path
+        self.issues_dir = issues_dir or os.path.join(_default_local_appdata_dir(), "issues")
+        self.log_dir = log_dir or os.path.join(_default_local_appdata_dir(), "logs")
+        self.android_triage = android_triage
+
+        self._dap: Optional[DapClient] = None
+        self._state: str = "idle"  # idle | starting | stopped | running | exited
+        self._launch_time: float = 0.0
+        self._launch_args: Dict[str, Any] = {}
+        self._session_roots: List[str] = []
+        self._agent_info_line: str = ""
+        self._last_stop_body: Optional[Dict[str, Any]] = None
+        self._last_thread_id: Optional[int] = None
+        self._last_frames: List[Dict[str, Any]] = []
+        self._last_exception: Optional[Dict[str, Any]] = None
+        self._last_exit_code: Optional[int] = None
+        self._saw_exited_event: bool = False
+        self._saw_connection_lost: bool = False
+
+        # Per-file breakpoint tracking: norm_path -> {"file": str, "specs": [...], "bound": [...]}
+        self._bp_map: Dict[str, Dict[str, Any]] = {}
+        self._func_bps: List[Dict[str, Any]] = []
+
+        # Output ring (capped at 2000 lines with monotonic sequence)
+        self._output_ring: collections.deque[Tuple[int, str, str]] = collections.deque(maxlen=2000)
+        self._output_seq: int = 0
+        self._output_cursor_for_stop: int = 0
+
+        # §7.8 telemetry: DAP ring (last 5000 msgs), tool call history, filed issues
+        self._dap_ring: collections.deque[Dict[str, Any]] = collections.deque(maxlen=5000)
+        self._tool_calls: List[Dict[str, Any]] = []
+        self._tool_seq: int = 0
+        self._session_issues: List[Dict[str, Any]] = []
+        self._adapter_pid: Optional[int] = None
+
+    # ------------------------------------------------------------------
+    # Internal helpers (caller holds self._lock)
+    # ------------------------------------------------------------------
+
+    def _elapsed_ms(self) -> float:
+        if self._launch_time <= 0:
+            return 0.0
+        return round((time.monotonic() - self._launch_time) * 1000.0, 2)
+
+    def _record_dap(self, direction: str, msg: Dict[str, Any]) -> None:
+        self._dap_ring.append({
+            "t_ms": self._elapsed_ms(),
+            "dir": direction,
+            "msg": msg,
+        })
+
+    def _record_tool_call(self, name: str, args: Dict[str, Any], result: Dict[str, Any]) -> int:
+        self._tool_seq += 1
+        entry = {
+            "seq": self._tool_seq,
+            "t_ms": self._elapsed_ms(),
+            "tool": name,
+            "args": args,
+            "result_keys": list(result.keys()) if isinstance(result, dict) else [],
+            "state": result.get("state") if isinstance(result, dict) else None,
+            "error": result.get("error") if isinstance(result, dict) else None,
+        }
+        self._tool_calls.append(entry)
+        if len(self._tool_calls) > 2000:
+            self._tool_calls = self._tool_calls[-2000:]
+        return self._tool_seq
+
+    def _append_output(self, category: str, text: str) -> None:
+        for line in text.splitlines():
+            self._output_seq += 1
+            self._output_ring.append((self._output_seq, category, line))
+            if "connected to dbg_agent" in line:
+                self._agent_info_line = line.strip()
+            if "Lost connection to the agent" in line:
+                self._saw_connection_lost = True
+
+    def _drain_buffered_events(self) -> List[Dict[str, Any]]:
+        """Process non-control events sitting in DapClient.events; return stop/exit/term events in order."""
+        if not self._dap:
+            return []
+        control: List[Dict[str, Any]] = []
+        remaining: List[Dict[str, Any]] = []
+        for ev in self._dap.events:
+            name = ev.get("event")
+            body = ev.get("body") or {}
+            if name == "output":
+                self._append_output(body.get("category", "console"), body.get("output", ""))
+            elif name == "breakpoint":
+                self._apply_bp_changed_event(body)
+            elif name in ("stopped", "exited", "terminated"):
+                control.append(ev)
+            else:
+                remaining.append(ev)
+        self._dap.events = remaining
+        return control
+
+    def _apply_bp_changed_event(self, body: Dict[str, Any]) -> None:
+        bp = body.get("breakpoint") or {}
+        bp_id = bp.get("id")
+        if bp_id is None:
+            return
+        for rec in self._bp_map.values():
+            for b in rec.get("bound", []):
+                if b.get("id") == bp_id:
+                    if "verified" in bp:
+                        b["verified"] = bp["verified"]
+                    if "line" in bp:
+                        b["line"] = bp["line"]
+                    if "message" in bp:
+                        b["message"] = bp["message"]
+        for fb in self._func_bps:
+            if fb.get("id") == bp_id:
+                if "verified" in bp:
+                    fb["verified"] = bp["verified"]
+
+    def _clear_stop_cache(self) -> None:
+        self._last_stop_body = None
+        self._last_frames = []
+
+    def _dap_request(self, command: str, arguments: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
+        if not self._dap:
+            raise RuntimeError("No active debug session")
+        try:
+            resp = self._dap.request(command, arguments, timeout=timeout)
+        except TimeoutError as ex:
+            self._auto_file_issue(
+                summary=f"DAP request '{command}' timed out after {timeout}s",
+                expected=f"DAP response for {command}",
+                observed=str(ex),
+                suspect_hint=command,
+            )
+            raise
+        except RuntimeError as ex:
+            msg = str(ex)
+            if "EOF from dbg_adapter.exe" in msg and self._state in ("stopped", "running", "starting"):
+                self._state = "exited"
+                self._auto_file_issue(
+                    summary=f"dbg_adapter.exe exited unexpectedly during '{command}'",
+                    expected=f"DAP response for {command}",
+                    observed=msg,
+                    suspect_hint="connection",
+                )
+            raise
+        return resp
+
+    def _query_modules_raw(self) -> List[Dict[str, Any]]:
+        if not self._dap or self._state in ("idle", "exited"):
+            return []
+        try:
+            resp = self._dap.request("modules", {}, timeout=5.0)
+            return resp.get("body", {}).get("modules", [])
+        except Exception:
+            return []
+
+    def _diagnose_unbound_reason(self, file_path: str, bp_resp: Dict[str, Any], modules: List[Dict[str, Any]]) -> str:
+        msg = (bp_resp.get("message") or "").strip()
+        target_mods = [m for m in modules if m.get("isUserCode")]
+        if not target_mods and modules:
+            target_mods = modules
+        if not target_mods:
+            return "module not loaded yet"
+        mismatched = [m for m in target_mods if "mismatch" in (m.get("symbolStatus") or "").lower()]
+        if mismatched:
+            names = ", ".join(m.get("name", "?") for m in mismatched)
+            return f"module loaded, PDB mismatch (GUID/age) for {names}"
+        no_pdb = [m for m in target_mods if (m.get("symbolStatus") or "").lower() == "no pdb"]
+        matched = [m for m in target_mods if (m.get("symbolStatus") or "").lower() == "matched"]
+        if not matched and no_pdb:
+            names = ", ".join(m.get("name", "?") for m in no_pdb)
+            return f"module loaded, no matching PDB in symbol_paths ({names})"
+        if msg and "Pending" not in msg:
+            return msg
+        return "PDB has no line for this file or no code at line"
+
+    def _collect_unbound_breakpoints(self, modules: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+        unbound: List[Dict[str, Any]] = []
+        mods = modules if modules is not None else self._query_modules_raw()
+        for rec in self._bp_map.values():
+            f = rec.get("file", "")
+            for b in rec.get("bound", []):
+                if not b.get("verified", False):
+                    unbound.append({
+                        "file": f,
+                        "line": b.get("requested_line") or b.get("line"),
+                        "reason": self._diagnose_unbound_reason(f, b, mods),
+                    })
+        for fb in self._func_bps:
+            if not fb.get("verified", False):
+                unbound.append({
+                    "function": fb.get("name", ""),
+                    "reason": self._diagnose_unbound_reason("", fb, mods),
+                })
+        return unbound
+
+    def _read_source_excerpt(self, file_path: str, line: int, radius: int = 3) -> List[str]:
+        if not file_path or line <= 0:
+            return []
+        roots = list(self._session_roots) + list(self.extra_source_roots)
+        if roots and not _path_under_any(file_path, roots):
+            return []
+        if not os.path.isfile(file_path):
+            return []
+        out: List[str] = []
+        lo = max(1, line - radius)
+        hi = line + radius
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                for idx, txt in enumerate(f, 1):
+                    if idx < lo:
+                        continue
+                    if idx > hi:
+                        break
+                    marker = ">" if idx == line else " "
+                    out.append(f"{idx}:{marker} {txt.rstrip()}")
+        except OSError:
+            return []
+        return out
+
+    def _new_output_since_last_stop(self, cap: int = 20) -> Tuple[List[str], bool]:
+        lines = [txt for (seq, _cat, txt) in self._output_ring if seq > self._output_cursor_for_stop]
+        if self._output_ring:
+            self._output_cursor_for_stop = self._output_ring[-1][0]
+        truncated = len(lines) > cap
+        return lines[:cap], truncated
+
+    def _populate_stop_summary(self, stop_body: Dict[str, Any]) -> Dict[str, Any]:
+        self._state = "stopped"
+        self._last_stop_body = stop_body
+        tid = stop_body.get("threadId")
+        if tid is not None:
+            self._last_thread_id = int(tid)
+        reason = stop_body.get("reason", "stopped")
+
+        frames: List[Dict[str, Any]] = []
+        if self._last_thread_id is not None and self._dap:
+            try:
+                st = self._dap_request("stackTrace", {"threadId": self._last_thread_id, "levels": 20}, timeout=10.0)
+                frames = st.get("body", {}).get("stackFrames", [])
+            except Exception:
+                frames = []
+        self._last_frames = frames
+
+        top = frames[0] if frames else {}
+        top_src = (top.get("source") or {}).get("path", "")
+        top_line = int(top.get("line") or 0)
+        top_frame = {
+            "function": top.get("name", ""),
+            "file": top_src,
+            "line": top_line,
+            "ip": top.get("instructionPointerReference", ""),
+        }
+        callers: List[str] = []
+        for fr in frames[1:4]:
+            fsrc = (fr.get("source") or {}).get("path", "")
+            fbase = os.path.basename(fsrc) if fsrc else ""
+            fln = int(fr.get("line") or 0)
+            loc_str = f"{fbase}:{fln}" if fbase and fln else (fr.get("instructionPointerReference") or "")
+            callers.append(f"{fr.get('name', '?')} ({loc_str})")
+
+        if reason == "exception":
+            self._last_exception = {
+                "description": stop_body.get("description", ""),
+                "text": stop_body.get("text", ""),
+                "function": top_frame["function"],
+                "file": top_frame["file"],
+                "line": top_frame["line"],
+            }
+
+        new_out, out_trunc = self._new_output_since_last_stop(cap=20)
+        summary: Dict[str, Any] = {
+            "state": "stopped",
+            "reason": reason,
+            "thread_id": self._last_thread_id,
+            "t_ms": self._elapsed_ms(),
+            "frame": top_frame,
+            "callers": callers,
+            "source": self._read_source_excerpt(top_src, top_line),
+            "new_output": new_out,
+        }
+        if out_trunc:
+            summary["output_truncated"] = True
+        if stop_body.get("description"):
+            summary["description"] = stop_body["description"]
+        if stop_body.get("text"):
+            summary["text"] = stop_body["text"]
+
+        unbound = self._collect_unbound_breakpoints()
+        if unbound:
+            summary["unbound_breakpoints"] = unbound
+
+        # §7.8 cheap stop invariant check: breakpoint stop should match a bound BP line if any source BPs exist
+        if reason == "breakpoint" and top_line > 0 and self._bp_map:
+            bound_lines = {
+                (os.path.normcase(rec["file"]), int(b.get("line") or 0))
+                for rec in self._bp_map.values()
+                for b in rec.get("bound", [])
+                if b.get("verified")
+            }
+            if bound_lines and not self._func_bps and top_src:
+                if (os.path.normcase(top_src), top_line) not in bound_lines:
+                    # Could be explicit __debugbreak() — only note as suspected if no debugbreak text
+                    pass
+
+        return summary
+
+    def _build_exit_summary(self) -> Dict[str, Any]:
+        self._state = "exited"
+        self._clear_stop_cache()
+        new_out, _ = self._new_output_since_last_stop(cap=20)
+        res: Dict[str, Any] = {
+            "state": "exited",
+            "t_ms": self._elapsed_ms(),
+            "exit_code": self._last_exit_code,
+            "exit_status": _format_exit_status(self._last_exit_code),
+            "last_exception": self._last_exception,
+            "new_output": new_out,
+        }
+        unbound = self._collect_unbound_breakpoints([])
+        if unbound:
+            res["unbound_breakpoints"] = unbound
+        if self._saw_connection_lost and not self._saw_exited_event:
+            issue = self._auto_file_issue(
+                summary="Lost connection to dbg_agent while session was live (B47)",
+                expected="Target runs to normal exit or user debug_stop",
+                observed="Received terminated without exited (agent connection lost)",
+                suspect_hint="connection",
+            )
+            res["connection_lost"] = True
+            res["debugger_issue"] = issue
+        return res
+
+    def _wait_control_event(self, timeout_s: float) -> Dict[str, Any]:
+        """Wait for the next stopped / exited / terminated event, returning StopSummary, exit summary, or running."""
+        if not self._dap:
+            return {"state": self._state, "error": "No active debug session"}
+        timeout_s = max(0.1, min(float(timeout_s), 600.0))
+        deadline = time.monotonic() + timeout_s
+
+        def _handle_control_list(evts: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+            for idx, ev in enumerate(evts):
+                ename = ev.get("event")
+                ebody = ev.get("body") or {}
+                if ename == "stopped":
+                    # Put any subsequent control events back for the next wait
+                    self._dap.events = evts[idx + 1:] + self._dap.events
+                    return self._populate_stop_summary(ebody)
+                if ename == "exited":
+                    self._saw_exited_event = True
+                    self._last_exit_code = ebody.get("exitCode")
+                    # Wait briefly for matching `terminated` if not already in list
+                    continue
+                if ename == "terminated":
+                    return self._build_exit_summary()
+            return None
+
+        # First scan buffered events (crucial per CLAUDE.md: stopped may arrive before response!)
+        ctrl = self._drain_buffered_events()
+        done = _handle_control_list(ctrl)
+        if done is not None:
+            return done
+        if self._saw_exited_event:
+            # Drain short window for terminated
+            end_grace = min(deadline, time.monotonic() + 2.0)
+            while time.monotonic() < end_grace:
+                try:
+                    msg = self._dap.read_message(timeout=max(0.05, end_grace - time.monotonic()))
+                except TimeoutError:
+                    break
+                except RuntimeError:
+                    break
+                if msg.get("type") == "event":
+                    self._dap.events.append(msg)
+                    done = _handle_control_list(self._drain_buffered_events())
+                    if done is not None:
+                        return done
+            return self._build_exit_summary()
+
+        while time.monotonic() < deadline:
+            rem = max(0.05, deadline - time.monotonic())
+            try:
+                msg = self._dap.read_message(timeout=rem)
+            except TimeoutError:
+                break
+            except RuntimeError as ex:
+                if "EOF from dbg_adapter.exe" in str(ex):
+                    issue = self._auto_file_issue(
+                        summary="dbg_adapter.exe stdout closed unexpectedly while waiting for target",
+                        expected="stopped, exited, or terminated DAP event",
+                        observed=str(ex),
+                        suspect_hint="connection",
+                    )
+                    res = self._build_exit_summary()
+                    res["debugger_issue"] = issue
+                    return res
+                raise
+            if msg.get("type") == "event":
+                self._dap.events.append(msg)
+                done = _handle_control_list(self._drain_buffered_events())
+                if done is not None:
+                    return done
+                if self._saw_exited_event:
+                    return self._build_exit_summary()
+
+        self._state = "running"
+        return {"state": "running", "t_ms": self._elapsed_ms()}
+
+    def _apply_breakpoints_for_file(self, file_path: str, specs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        dap_bps: List[Dict[str, Any]] = []
+        resolved_meta: List[Dict[str, Any]] = []
+        errors: List[str] = []
+
+        for sp in specs:
+            line = sp.get("line")
+            text = sp.get("text")
+            if line is None and text:
+                line, err = _resolve_text_anchor(file_path, str(text), int(sp.get("occurrence", 1) or 1))
+                if err:
+                    errors.append(err)
+                    continue
+            if not line or int(line) <= 0:
+                errors.append(f"invalid breakpoint spec (need line or text): {sp}")
+                continue
+            item: Dict[str, Any] = {"line": int(line)}
+            if sp.get("condition"):
+                item["condition"] = str(sp["condition"])
+            if sp.get("hit_condition"):
+                item["hitCondition"] = str(sp["hit_condition"])
+            elif sp.get("hitCondition"):
+                item["hitCondition"] = str(sp["hitCondition"])
+            if sp.get("log_message"):
+                item["logMessage"] = str(sp["log_message"])
+            elif sp.get("logMessage"):
+                item["logMessage"] = str(sp["logMessage"])
+            dap_bps.append(item)
+            resolved_meta.append({"requested_line": int(line), "text": text})
+
+        resp = self._dap_request(
+            "setBreakpoints",
+            {"source": {"path": file_path}, "breakpoints": dap_bps},
+            timeout=15.0,
+        )
+        bound = resp.get("body", {}).get("breakpoints", [])
+        mods = self._query_modules_raw()
+        out_list: List[Dict[str, Any]] = []
+        for idx, b in enumerate(bound):
+            req_ln = resolved_meta[idx]["requested_line"] if idx < len(resolved_meta) else b.get("line")
+            entry = {
+                "id": b.get("id"),
+                "verified": bool(b.get("verified")),
+                "requested_line": req_ln,
+                "line": b.get("line"),
+                "message": b.get("message", ""),
+            }
+            if not entry["verified"]:
+                entry["unbound_reason"] = self._diagnose_unbound_reason(file_path, b, mods)
+            out_list.append(entry)
+
+        key = _norm_path(file_path)
+        if out_list:
+            self._bp_map[key] = {"file": file_path, "specs": specs, "bound": out_list}
+        else:
+            self._bp_map.pop(key, None)
+
+        res: Dict[str, Any] = {"file": file_path, "breakpoints": out_list}
+        if errors:
+            res["anchor_errors"] = errors
+        return res
+
+    def _load_profile(self, profile_name: str, worktree: str = "") -> Dict[str, Any]:
+        wt = os.path.abspath(worktree or os.getcwd())
+        candidates: List[str] = []
+        if self.profiles_path:
+            candidates.append(self.profiles_path)
+        candidates.append(os.path.join(wt, ".valkyrie", "profiles.json"))
+        for p in candidates:
+            if p and os.path.isfile(p):
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if profile_name in data:
+                    raw = json.dumps(data[profile_name]).replace("${worktree}", wt.replace("\\", "\\\\"))
+                    return json.loads(raw)
+        raise FileNotFoundError(f"Profile {profile_name!r} not found in {candidates}")
+
+    def _expand_var_recursive(self, var: Dict[str, Any], depth: int, max_children: int) -> Dict[str, Any]:
+        val_str, trunc = _truncate_str(str(var.get("value", "")), 200)
+        node: Dict[str, Any] = {
+            "name": var.get("name", ""),
+            "type": var.get("type", ""),
+            "value": val_str,
+        }
+        if trunc:
+            node["truncated"] = True
+        vref = int(var.get("variablesReference") or 0)
+        if depth > 0 and vref > 0 and self._dap:
+            try:
+                resp = self._dap_request("variables", {"variablesReference": vref}, timeout=10.0)
+                kids = resp.get("body", {}).get("variables", [])
+                capped = kids[:max_children]
+                node["children"] = [self._expand_var_recursive(k, depth - 1, max_children) for k in capped]
+                if len(kids) > max_children:
+                    node["children_truncated"] = True
+            except Exception:
+                pass
+        return node
+
+    # ------------------------------------------------------------------
+    # §7.8 Debugger fault reporting & bundle writer
+    # ------------------------------------------------------------------
+
+    def _next_issue_id(self) -> str:
+        os.makedirs(self.issues_dir, exist_ok=True)
+        day = _dt.datetime.now().strftime("%Y%m%d")
+        prefix = f"VDI-{day}-"
+        existing = [d for d in os.listdir(self.issues_dir) if d.startswith(prefix)]
+        seq = 1
+        for d in existing:
+            tail = d[len(prefix):]
+            if tail.isdigit():
+                seq = max(seq, int(tail) + 1)
+        return f"{prefix}{seq:03d}"
+
+    def _guess_suspect_code(self, hint: str) -> str:
+        h = (hint or "").lower()
+        for key, code in _SUSPECT_CODE_MAP:
+            if key in h:
+                return code
+        return "adapter/dap_server.inl / agent/debug_session.inl"
+
+    def _write_issue_bundle(
+        self,
+        summary: str,
+        expected: str,
+        observed: str,
+        issue_class: str = "debugger_bug",
+        confidence: str = "suspected",
+        auto: bool = False,
+        reproduced: Optional[str] = None,
+        related_calls: Optional[List[int]] = None,
+        suspect_hint: str = "",
+    ) -> Dict[str, Any]:
+        issue_id = self._next_issue_id()
+        bdir = os.path.join(self.issues_dir, issue_id)
+        os.makedirs(bdir, exist_ok=True)
+
+        # Write status file
+        with open(os.path.join(bdir, "status"), "w", encoding="utf-8") as f:
+            f.write("open\n")
+
+        # Write tool_calls.jsonl & dap.jsonl
+        with open(os.path.join(bdir, "tool_calls.jsonl"), "w", encoding="utf-8") as f:
+            for tc in self._tool_calls:
+                f.write(json.dumps(tc) + "\n")
+        with open(os.path.join(bdir, "dap.jsonl"), "w", encoding="utf-8") as f:
+            for dm in self._dap_ring:
+                f.write(json.dumps(dm) + "\n")
+
+        # Write launch.json, breakpoints.json, modules.json, stop.json
+        with open(os.path.join(bdir, "launch.json"), "w", encoding="utf-8") as f:
+            json.dump(self._launch_args, f, indent=2)
+        with open(os.path.join(bdir, "breakpoints.json"), "w", encoding="utf-8") as f:
+            json.dump({"source": list(self._bp_map.values()), "function": self._func_bps}, f, indent=2)
+        mods = self._query_modules_raw() if self._state == "stopped" else []
+        with open(os.path.join(bdir, "modules.json"), "w", encoding="utf-8") as f:
+            json.dump(mods, f, indent=2)
+        if self._last_stop_body:
+            with open(os.path.join(bdir, "stop.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "stop": self._last_stop_body,
+                        "thread_id": self._last_thread_id,
+                        "frames": self._last_frames[:10],
+                    },
+                    f,
+                    indent=2,
+                )
+
+        # Copy flight-recorder session log matching adapter PID (or latest session_*.jsonl)
+        flight_dir = os.path.join(bdir, "flight")
+        os.makedirs(flight_dir, exist_ok=True)
+        if os.path.isdir(self.log_dir):
+            pattern = f"session_*_{self._adapter_pid}.jsonl" if self._adapter_pid else "session_*.jsonl"
+            matches = sorted(glob.glob(os.path.join(self.log_dir, pattern)), key=os.path.getmtime, reverse=True)
+            if not matches:
+                matches = sorted(glob.glob(os.path.join(self.log_dir, "session_*.jsonl")), key=os.path.getmtime, reverse=True)
+            if matches:
+                try:
+                    shutil.copy2(matches[0], os.path.join(flight_dir, os.path.basename(matches[0])))
+                except OSError:
+                    pass
+
+        # Optional --android-triage snapshot
+        if self.android_triage and shutil.which("adb"):
+            adir = os.path.join(bdir, "android")
+            os.makedirs(adir, exist_ok=True)
+            try:
+                r = subprocess.run(["adb", "shell", "ps -A -o PID,STAT,NAME"], capture_output=True, text=True, timeout=5)
+                with open(os.path.join(adir, "ps.txt"), "w", encoding="utf-8") as f:
+                    f.write(r.stdout)
+            except Exception:
+                pass
+
+        # Write issue.md for the fixing agent
+        steps_lines = [
+            f"- #{tc['seq']} (`t={tc['t_ms']}ms`): `{tc['tool']}` -> state={tc.get('state')} err={tc.get('error')}"
+            for tc in self._tool_calls[-25:]
+        ]
+        issue_md = "\n".join([
+            f"# {issue_id}: {summary}",
+            "",
+            f"- **Class:** `{issue_class}`",
+            f"- **Confidence:** `{confidence}`",
+            f"- **Auto-detected:** `{auto}`",
+            f"- **Reproduced:** `{reproduced or '1/1'}`",
+            f"- **Created:** `{_dt.datetime.now().isoformat(timespec='seconds')}`",
+            f"- **Related calls:** `{related_calls or []}`",
+            "",
+            "## Expected vs Observed",
+            f"- **Expected:** {expected}",
+            f"- **Observed:** {observed}",
+            "",
+            "## Scenario",
+            f"- **Host / Port:** `{self._launch_args.get('host', '127.0.0.1')}:{self._launch_args.get('port', 47110)}` (autoStart={self._launch_args.get('autoStartAgent')})",
+            f"- **Program:** `{self._launch_args.get('program', '')}`",
+            f"- **Target DLLs:** `{self._launch_args.get('targetDlls', '')}`",
+            f"- **Follow children:** `{self._launch_args.get('followChildren')}`",
+            "",
+            "## Versions",
+            f"- **Adapter:** `{self.adapter_path}`",
+            f"- **Agent:** `{self._agent_info_line or 'unknown'}`",
+            "",
+            "## Suspect Code",
+            f"- `{self._guess_suspect_code(suspect_hint or summary)}`",
+            "",
+            "## Recent Steps",
+            *(steps_lines or ["- (none)"]),
+            "",
+        ])
+        with open(os.path.join(bdir, "issue.md"), "w", encoding="utf-8") as f:
+            f.write(issue_md)
+
+        record = {
+            "id": issue_id,
+            "class": issue_class,
+            "confidence": confidence,
+            "auto": auto,
+            "summary": summary,
+            "report": bdir,
+        }
+        self._session_issues.append(record)
+        return record
+
+    def _auto_file_issue(self, summary: str, expected: str, observed: str, suspect_hint: str = "") -> Dict[str, Any]:
+        return self._write_issue_bundle(
+            summary=summary,
+            expected=expected,
+            observed=observed,
+            issue_class="debugger_bug",
+            confidence="suspected",
+            auto=True,
+            suspect_hint=suspect_hint,
+        )
+
+    # ------------------------------------------------------------------
+    # Public tool implementations
+    # ------------------------------------------------------------------
+
+    def debug_launch(
+        self,
+        program: str = "",
+        args: Optional[List[str]] = None,
+        cwd: str = "",
+        target_dlls: str = "",
+        symbol_paths: Optional[List[str]] = None,
+        host: str = "127.0.0.1",
+        port: int = 47110,
+        auto_start_agent: bool = True,
+        follow_children: bool = True,
+        stop_on_entry: bool = False,
+        breakpoints: Optional[List[Dict[str, Any]]] = None,
+        function_breakpoints: Optional[List[str]] = None,
+        timeout_s: float = 60.0,
+        profile: Optional[str] = None,
+        worktree: str = "",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._dap is not None:
+                self._stop_locked(mode="terminate")
+
+            # Merge launch profile if requested
+            if profile:
+                prof = self._load_profile(profile, worktree=worktree)
+                if not program:
+                    program = prof.get("program", "")
+                if args is None and "args" in prof:
+                    args = list(prof["args"])
+                if not cwd:
+                    cwd = prof.get("cwd", "")
+                if not target_dlls:
+                    target_dlls = prof.get("target_dlls", "")
+                if symbol_paths is None and "symbol_paths" in prof:
+                    symbol_paths = list(prof["symbol_paths"])
+                if host == "127.0.0.1" and "host" in prof:
+                    host = prof["host"]
+                if port == 47110 and "port" in prof:
+                    port = int(prof["port"])
+                if auto_start_agent and "auto_start_agent" in prof:
+                    auto_start_agent = bool(prof["auto_start_agent"])
+                if follow_children and "follow_children" in prof:
+                    follow_children = bool(prof["follow_children"])
+
+            if not program:
+                return {"state": "idle", "class": "environment", "error": "Missing 'program' argument (or launch profile)"}
+            if not os.path.isfile(self.adapter_path):
+                return {"state": "idle", "class": "environment", "error": f"dbg_adapter.exe not found at {self.adapter_path}"}
+
+            os.makedirs(self.log_dir, exist_ok=True)
+            self._state = "starting"
+            self._launch_time = time.monotonic()
+            self._agent_info_line = ""
+            self._last_exception = None
+            self._last_exit_code = None
+            self._saw_exited_event = False
+            self._saw_connection_lost = False
+            self._bp_map.clear()
+            self._func_bps.clear()
+            self._clear_stop_cache()
+            self._dap_ring.clear()
+
+            sym_list = list(symbol_paths or [])
+            self._session_roots = [os.path.abspath(p) for p in sym_list if p and os.path.exists(p)]
+            if cwd and os.path.exists(cwd):
+                self._session_roots.append(os.path.abspath(cwd))
+            if worktree and os.path.exists(worktree):
+                self._session_roots.append(os.path.abspath(worktree))
+            if os.path.exists(_REPO_ROOT):
+                self._session_roots.append(_REPO_ROOT)
+
+            agent_path = os.path.join(os.path.dirname(self.adapter_path), "dbg_agent.exe")
+            launch_payload = {
+                "autoStartAgent": bool(auto_start_agent),
+                "agentPath": agent_path,
+                "followChildren": bool(follow_children),
+                "host": host,
+                "port": int(port),
+                "program": program,
+                "args": list(args or []),
+                "cwd": cwd or (os.path.dirname(program) if os.path.exists(program) else ""),
+                "targetDlls": target_dlls,
+                "symbolPaths": sym_list,
+                "stopOnEntry": bool(stop_on_entry),
+            }
+            self._launch_args = launch_payload
+
+            self._dap = DapClient(
+                self.adapter_path,
+                extra_args=["--log-dir", self.log_dir],
+                on_send=lambda m: self._record_dap("out", m),
+                on_recv=lambda m: self._record_dap("in", m),
+            )
+            self._adapter_pid = self._dap.proc.pid
+
+            try:
+                self._dap_request("initialize", {"adapterID": "wine-dll-dbg"}, timeout=10.0)
+                self._dap_request("launch", launch_payload, timeout=20.0)
+            except RuntimeError as ex:
+                err_txt = str(ex)
+                self._stop_locked(mode="terminate")
+                # Classify connection/environment errors cleanly (§7.8: no bug bundle for environment errors)
+                if "Could not connect to dbg_agent" in err_txt:
+                    hint = (
+                        f"Agent not reachable at {host}:{port}. "
+                        "On Android run `adb forward tcp:{p} tcp:{p}` and start dbg_agent.exe inside Winlator."
+                    ).format(p=port)
+                    return {"state": "idle", "class": "environment", "error": hint, "raw": err_txt}
+                if "Hello handshake failed" in err_txt:
+                    return {
+                        "state": "idle",
+                        "class": "environment",
+                        "error": f"Agent busy (another client connected) or non-Valkyrie listener on {host}:{port}",
+                        "raw": err_txt,
+                    }
+                return {"state": "idle", "class": "environment", "error": err_txt}
+
+            self._dap.wait_event("initialized", timeout=15.0)
+            self._drain_buffered_events()
+
+            # Group initial breakpoints by file and set BEFORE configurationDone!
+            bound_summary: List[Dict[str, Any]] = []
+            by_file: Dict[str, List[Dict[str, Any]]] = {}
+            for sp in (breakpoints or []):
+                fp = sp.get("file", "")
+                if fp:
+                    by_file.setdefault(fp, []).append(sp)
+            for fp, specs in by_file.items():
+                bound_summary.append(self._apply_breakpoints_for_file(fp, specs))
+
+            if function_breakpoints:
+                fb_resp = self._dap_request(
+                    "setFunctionBreakpoints",
+                    {"breakpoints": [{"name": n} for n in function_breakpoints]},
+                    timeout=10.0,
+                )
+                self._func_bps = [
+                    {"name": function_breakpoints[i], **b}
+                    for i, b in enumerate(fb_resp.get("body", {}).get("breakpoints", []))
+                ]
+
+            self._dap_request("configurationDone", {}, timeout=15.0)
+            self._state = "running"
+            res = self._wait_control_event(timeout_s)
+            res["bound_breakpoints"] = bound_summary
+            self._record_tool_call("debug_launch", {"program": program, "port": port}, res)
+            return res
+
+    def debug_attach(
+        self,
+        process_id: int,
+        host: str = "127.0.0.1",
+        port: int = 47110,
+        auto_start_agent: bool = True,
+        target_dlls: str = "",
+        symbol_paths: Optional[List[str]] = None,
+        breakpoints: Optional[List[Dict[str, Any]]] = None,
+        function_breakpoints: Optional[List[str]] = None,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if self._dap is not None:
+                self._stop_locked(mode="detach")
+            os.makedirs(self.log_dir, exist_ok=True)
+            self._state = "starting"
+            self._launch_time = time.monotonic()
+            self._agent_info_line = ""
+            self._last_exception = None
+            self._last_exit_code = None
+            self._saw_exited_event = False
+            self._saw_connection_lost = False
+            self._bp_map.clear()
+            self._func_bps.clear()
+            self._clear_stop_cache()
+            self._dap_ring.clear()
+
+            sym_list = list(symbol_paths or [])
+            self._session_roots = [os.path.abspath(p) for p in sym_list if p and os.path.exists(p)]
+            if os.path.exists(_REPO_ROOT):
+                self._session_roots.append(_REPO_ROOT)
+
+            agent_path = os.path.join(os.path.dirname(self.adapter_path), "dbg_agent.exe")
+            attach_payload = {
+                "autoStartAgent": bool(auto_start_agent),
+                "agentPath": agent_path,
+                "host": host,
+                "port": int(port),
+                "processId": int(process_id),
+                "targetDlls": target_dlls,
+                "symbolPaths": sym_list,
+            }
+            self._launch_args = attach_payload
+
+            self._dap = DapClient(
+                self.adapter_path,
+                extra_args=["--log-dir", self.log_dir],
+                on_send=lambda m: self._record_dap("out", m),
+                on_recv=lambda m: self._record_dap("in", m),
+            )
+            self._adapter_pid = self._dap.proc.pid
+
+            try:
+                self._dap_request("initialize", {"adapterID": "wine-dll-dbg"}, timeout=10.0)
+                self._dap_request("attach", attach_payload, timeout=20.0)
+            except RuntimeError as ex:
+                err_txt = str(ex)
+                self._stop_locked(mode="detach")
+                return {"state": "idle", "class": "environment", "error": err_txt}
+
+            self._dap.wait_event("initialized", timeout=15.0)
+            self._drain_buffered_events()
+
+            bound_summary: List[Dict[str, Any]] = []
+            by_file: Dict[str, List[Dict[str, Any]]] = {}
+            for sp in (breakpoints or []):
+                fp = sp.get("file", "")
+                if fp:
+                    by_file.setdefault(fp, []).append(sp)
+            for fp, specs in by_file.items():
+                bound_summary.append(self._apply_breakpoints_for_file(fp, specs))
+
+            if function_breakpoints:
+                fb_resp = self._dap_request(
+                    "setFunctionBreakpoints",
+                    {"breakpoints": [{"name": n} for n in function_breakpoints]},
+                    timeout=10.0,
+                )
+                self._func_bps = [
+                    {"name": function_breakpoints[i], **b}
+                    for i, b in enumerate(fb_resp.get("body", {}).get("breakpoints", []))
+                ]
+
+            self._dap_request("configurationDone", {}, timeout=15.0)
+            self._state = "running"
+            res = self._wait_control_event(timeout_s)
+            res["bound_breakpoints"] = bound_summary
+            self._record_tool_call("debug_attach", {"process_id": process_id, "port": port}, res)
+            return res
+
+    def list_processes(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 47110,
+        local: bool = False,
+        name_filter: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        procs: List[Dict[str, Any]] = []
+        if local:
+            r = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=10)
+            if r.returncode != 0:
+                return {"error": r.stderr.strip() or "tasklist failed", "processes": []}
+            for row in csv.reader(io.StringIO(r.stdout)):
+                if len(row) >= 2 and row[1].strip().isdigit():
+                    procs.append({"name": row[0].strip(), "pid": int(row[1].strip())})
+        else:
+            r = subprocess.run(
+                [self.adapter_path, "--list-processes", "--host", host, "--port", str(port)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if r.returncode != 0:
+                return {"class": "environment", "error": r.stderr.strip() or f"exit {r.returncode}", "processes": []}
+            procs = json.loads(r.stdout)
+
+        if name_filter:
+            nf = name_filter.lower()
+            procs = [p for p in procs if nf in p.get("name", "").lower()]
+        truncated = len(procs) > 200
+        res: Dict[str, Any] = {"processes": procs[:200], "total": len(procs)}
+        if truncated:
+            res["truncated"] = True
+        return res
+
+    def set_breakpoints(self, file: str, specs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            res = self._apply_breakpoints_for_file(file, specs)
+            self._record_tool_call("set_breakpoints", {"file": file, "count": len(specs)}, res)
+            return res
+
+    def set_function_breakpoints(self, names: List[str]) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            resp = self._dap_request(
+                "setFunctionBreakpoints",
+                {"breakpoints": [{"name": n} for n in names]},
+                timeout=10.0,
+            )
+            bound = resp.get("body", {}).get("breakpoints", [])
+            self._func_bps = [
+                {"name": names[i] if i < len(names) else "", **b} for i, b in enumerate(bound)
+            ]
+            res = {"breakpoints": self._func_bps}
+            self._record_tool_call("set_function_breakpoints", {"names": names}, res)
+            return res
+
+    def run_and_collect(
+        self,
+        probes: List[Dict[str, Any]],
+        stop_after_hits: Optional[int] = None,
+        timeout_s: float = 60.0,
+        then: str = "continue",
+    ) -> Dict[str, Any]:
+        """§7.7: Set probes, collect evaluated expressions & callers across hits in one call."""
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            if not probes:
+                return {"error": "probes list must not be empty"}
+
+            # Resolve all probe breakpoints and register them
+            probe_states: List[Dict[str, Any]] = []
+            by_file: Dict[str, List[Tuple[int, Dict[str, Any]]]] = {}
+            for idx, pr in enumerate(probes):
+                bp = pr.get("bp") or {}
+                fp = bp.get("file", "")
+                line = bp.get("line")
+                text = bp.get("text")
+                if line is None and text:
+                    line, err = _resolve_text_anchor(fp, str(text), int(bp.get("occurrence", 1) or 1))
+                    if err:
+                        return {"error": f"probe[{idx}]: {err}"}
+                if not fp or not line:
+                    return {"error": f"probe[{idx}]: bp requires file and line|text"}
+                pstate = {
+                    "index": idx,
+                    "file": fp,
+                    "norm_file": _norm_path(fp),
+                    "line": int(line),
+                    "actual_line": int(line),
+                    "spec": {**bp, "line": int(line)},
+                    "evaluate": list(pr.get("evaluate") or []),
+                    "max_hits": max(1, int(pr.get("max_hits", 20) or 20)),
+                    "callers": max(0, int(pr.get("callers", 3) or 3)),
+                    "hits": 0,
+                    "rows": [],
+                    "active": True,
+                }
+                probe_states.append(pstate)
+                by_file.setdefault(fp, []).append((idx, pstate["spec"]))
+
+            for fp, items in by_file.items():
+                applied = self._apply_breakpoints_for_file(fp, [sp for _, sp in items])
+                for (pidx, _), binfo in zip(items, applied.get("breakpoints", [])):
+                    if binfo.get("line"):
+                        probe_states[pidx]["actual_line"] = int(binfo["line"])
+
+            deadline = time.monotonic() + max(1.0, min(float(timeout_s), 600.0))
+            total_hits = 0
+            exit_summary: Optional[Dict[str, Any]] = None
+            last_stop: Optional[Dict[str, Any]] = None
+
+            while time.monotonic() < deadline:
+                if self._state == "stopped":
+                    tid = self._last_thread_id or 0
+                    self._clear_stop_cache()
+                    self._dap_request("continue", {"threadId": tid}, timeout=10.0)
+                    self._state = "running"
+
+                rem = max(0.2, deadline - time.monotonic())
+                ev = self._wait_control_event(rem)
+                if ev.get("state") == "exited":
+                    exit_summary = ev
+                    break
+                if ev.get("state") == "running":
+                    break
+
+                # Stopped!
+                last_stop = ev
+                fr = ev.get("frame") or {}
+                hit_file = _norm_path(fr.get("file", ""))
+                hit_line = int(fr.get("line") or 0)
+
+                matched_probe = None
+                for ps in probe_states:
+                    if ps["active"] and ps["norm_file"] == hit_file and hit_line in (ps["line"], ps["actual_line"]):
+                        matched_probe = ps
+                        break
+
+                if matched_probe is None:
+                    # Non-probe stop (e.g. exception or another user BP)
+                    if ev.get("reason") == "exception":
+                        break
+                    continue
+
+                matched_probe["hits"] += 1
+                total_hits += 1
+                vals: Dict[str, Any] = {}
+                top_fid = self._last_frames[0]["id"] if self._last_frames else 0
+                for expr in matched_probe["evaluate"]:
+                    try:
+                        er = self._dap_request("evaluate", {"frameId": top_fid, "expression": expr}, timeout=5.0)
+                        b = er.get("body") or {}
+                        vals[expr], _ = _truncate_str(str(b.get("result", "")), 160)
+                    except Exception as ex:
+                        vals[expr] = f"<error: {ex}>"
+
+                row = {
+                    "t_ms": ev.get("t_ms"),
+                    "thread_id": ev.get("thread_id"),
+                    "values": vals,
+                    "callers": (ev.get("callers") or [])[: matched_probe["callers"]],
+                }
+                if len(matched_probe["rows"]) < 50:
+                    matched_probe["rows"].append(row)
+
+                # If this probe hit its cap, deactivate it and update that file's breakpoints
+                if matched_probe["hits"] >= matched_probe["max_hits"]:
+                    matched_probe["active"] = False
+                    fp = matched_probe["file"]
+                    still_active = [ps["spec"] for ps in probe_states if ps["active"] and ps["file"] == fp]
+                    self._apply_breakpoints_for_file(fp, still_active)
+
+                all_capped = all(not ps["active"] for ps in probe_states)
+                if stop_after_hits is not None and total_hits >= int(stop_after_hits):
+                    break
+                if all_capped and then == "stop":
+                    break
+
+            res: Dict[str, Any] = {
+                "state": self._state,
+                "total_hits": total_hits,
+                "probes": [
+                    {
+                        "index": ps["index"],
+                        "file": ps["file"],
+                        "line": ps["actual_line"],
+                        "hits": ps["hits"],
+                        "rows": ps["rows"],
+                    }
+                    for ps in probe_states
+                ],
+            }
+            if exit_summary is not None:
+                res["exit"] = exit_summary
+            elif last_stop is not None and self._state == "stopped":
+                res["last_stop"] = last_stop
+            self._record_tool_call("run_and_collect", {"probes": len(probes), "total_hits": total_hits}, res)
+            return res
+
+    def list_modules(self, name_filter: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session", "modules": []}
+            mods = self._query_modules_raw()
+            if name_filter:
+                nf = name_filter.lower()
+                mods = [m for m in mods if nf in (m.get("name") or "").lower()]
+            truncated = len(mods) > 200
+            res: Dict[str, Any] = {"modules": mods[:200], "total": len(mods)}
+            if truncated:
+                res["truncated"] = True
+            self._record_tool_call("list_modules", {"name_filter": name_filter}, res)
+            return res
+
+    def read_memory(
+        self,
+        address: Optional[str] = None,
+        expression: Optional[str] = None,
+        count: int = 64,
+        frame_index: int = 0,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            count = max(1, min(int(count), 4096))
+            mem_ref = (address or "").strip()
+            if not mem_ref and expression:
+                if not self._last_frames or frame_index >= len(self._last_frames):
+                    return {"error": f"Invalid frame_index {frame_index}"}
+                fid = self._last_frames[frame_index]["id"]
+                er = self._dap_request("evaluate", {"frameId": fid, "expression": expression}, timeout=10.0)
+                body = er.get("body") or {}
+                # Prefer pointer value if result starts with 0x, else memoryReference (address of variable)
+                res_txt = str(body.get("result", "")).strip()
+                first_tok = res_txt.split()[0] if res_txt else ""
+                if first_tok.startswith("0x") or first_tok.startswith("0X"):
+                    mem_ref = first_tok
+                elif body.get("memoryReference"):
+                    mem_ref = str(body["memoryReference"])
+                else:
+                    return {"error": f"Expression {expression!r} did not resolve to an address ({res_txt})"}
+            if not mem_ref:
+                return {"error": "Provide either address (e.g. '0x140001000') or expression"}
+
+            resp = self._dap_request("readMemory", {"memoryReference": mem_ref, "count": count}, timeout=10.0)
+            body = resp.get("body") or {}
+            raw = base64.b64decode(body.get("data", ""))
+            addr_int = int(body.get("address", mem_ref), 0)
+            res = {
+                "address": body.get("address", mem_ref),
+                "bytes_read": len(raw),
+                "unreadable_bytes": int(body.get("unreadableBytes") or 0),
+                "hex": raw.hex(),
+                "dump": _format_hex_dump(addr_int, raw),
+            }
+            self._record_tool_call("read_memory", {"address": mem_ref, "count": count}, res)
+            return res
+
+    def _run_control(self, cmd: str, thread_id: Optional[int], timeout_s: float) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            tid = int(thread_id) if thread_id is not None else (self._last_thread_id or 0)
+            self._clear_stop_cache()
+            self._dap_request(cmd, {"threadId": tid}, timeout=15.0)
+            self._state = "running"
+            res = self._wait_control_event(timeout_s)
+            self._record_tool_call(cmd, {"thread_id": tid, "timeout_s": timeout_s}, res)
+            return res
+
+    def continue_execution(self, thread_id: Optional[int] = None, timeout_s: float = 30.0) -> Dict[str, Any]:
+        return self._run_control("continue", thread_id, timeout_s)
+
+    def step_over(self, thread_id: Optional[int] = None, timeout_s: float = 30.0) -> Dict[str, Any]:
+        return self._run_control("next", thread_id, timeout_s)
+
+    def step_in(self, thread_id: Optional[int] = None, timeout_s: float = 30.0) -> Dict[str, Any]:
+        return self._run_control("stepIn", thread_id, timeout_s)
+
+    def step_out(self, thread_id: Optional[int] = None, timeout_s: float = 30.0) -> Dict[str, Any]:
+        return self._run_control("stepOut", thread_id, timeout_s)
+
+    def pause(self, timeout_s: float = 30.0) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            self._dap_request("pause", {"threadId": self._last_thread_id or 0}, timeout=10.0)
+            res = self._wait_control_event(timeout_s)
+            self._record_tool_call("pause", {"timeout_s": timeout_s}, res)
+            return res
+
+    def wait_for_stop(self, timeout_s: float = 30.0) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            if self._state == "stopped" and self._last_stop_body:
+                return self._populate_stop_summary(self._last_stop_body)
+            res = self._wait_control_event(timeout_s)
+            self._record_tool_call("wait_for_stop", {"timeout_s": timeout_s}, res)
+            return res
+
+    def get_stack(self, thread_id: Optional[int] = None, max_frames: int = 20) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            tid = int(thread_id) if thread_id is not None else (self._last_thread_id or 0)
+            max_frames = max(1, min(int(max_frames), 100))
+            st = self._dap_request("stackTrace", {"threadId": tid, "levels": max_frames}, timeout=10.0)
+            frames = st.get("body", {}).get("stackFrames", [])
+            self._last_thread_id = tid
+            self._last_frames = frames
+            out = [
+                {
+                    "index": idx,
+                    "function": fr.get("name", ""),
+                    "file": (fr.get("source") or {}).get("path", ""),
+                    "line": int(fr.get("line") or 0),
+                    "ip": fr.get("instructionPointerReference", ""),
+                }
+                for idx, fr in enumerate(frames)
+            ]
+            res = {"thread_id": tid, "frames": out}
+            self._record_tool_call("get_stack", {"thread_id": tid, "max_frames": max_frames}, res)
+            return res
+
+    def get_locals(
+        self,
+        frame_index: int = 0,
+        depth: int = 1,
+        max_children: int = 50,
+        filter: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            if not self._last_frames or frame_index < 0 or frame_index >= len(self._last_frames):
+                return {"error": f"Invalid frame_index {frame_index} (have {len(self._last_frames)} frames)"}
+            fid = self._last_frames[frame_index]["id"]
+            scopes = self._dap_request("scopes", {"frameId": fid}, timeout=10.0).get("body", {}).get("scopes", [])
+            if not scopes:
+                return {"locals": []}
+            loc_ref = scopes[0]["variablesReference"]
+            raw_vars = self._dap_request("variables", {"variablesReference": loc_ref}, timeout=10.0).get("body", {}).get("variables", [])
+            if filter:
+                fl = filter.lower()
+                raw_vars = [v for v in raw_vars if fl in (v.get("name") or "").lower()]
+            depth = max(0, min(int(depth), 4))
+            max_children = max(1, min(int(max_children), 100))
+            truncated = len(raw_vars) > max_children
+            out = [self._expand_var_recursive(v, depth, max_children) for v in raw_vars[:max_children]]
+            res: Dict[str, Any] = {"frame_index": frame_index, "locals": out}
+            if truncated:
+                res["truncated"] = True
+            self._record_tool_call("get_locals", {"frame_index": frame_index, "depth": depth}, res)
+            return res
+
+    def get_registers(self, frame_index: int = 0) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            if not self._last_frames or frame_index < 0 or frame_index >= len(self._last_frames):
+                return {"error": f"Invalid frame_index {frame_index}"}
+            fid = self._last_frames[frame_index]["id"]
+            scopes = self._dap_request("scopes", {"frameId": fid}, timeout=10.0).get("body", {}).get("scopes", [])
+            if len(scopes) < 2:
+                return {"registers": {}}
+            reg_scope = scopes[1]
+            raw_regs = self._dap_request("variables", {"variablesReference": reg_scope["variablesReference"]}, timeout=10.0).get("body", {}).get("variables", [])
+            res = {
+                "frame_index": frame_index,
+                "scope": reg_scope.get("name", "Registers"),
+                "registers": {r.get("name", ""): r.get("value", "") for r in raw_regs},
+            }
+            self._record_tool_call("get_registers", {"frame_index": frame_index}, res)
+            return res
+
+    def evaluate(self, expression: str, frame_index: int = 0, depth: int = 0) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            if not self._last_frames or frame_index < 0 or frame_index >= len(self._last_frames):
+                return {"error": f"Invalid frame_index {frame_index}"}
+            fid = self._last_frames[frame_index]["id"]
+            try:
+                resp = self._dap_request("evaluate", {"frameId": fid, "expression": expression}, timeout=10.0)
+            except RuntimeError as ex:
+                return {"error": str(ex)}
+            body = resp.get("body") or {}
+            node = self._expand_var_recursive(
+                {
+                    "name": expression,
+                    "type": body.get("type", ""),
+                    "value": body.get("result", ""),
+                    "variablesReference": body.get("variablesReference", 0),
+                },
+                max(0, min(int(depth), 4)),
+                50,
+            )
+            if body.get("memoryReference"):
+                node["memory_reference"] = body["memoryReference"]
+            self._record_tool_call("evaluate", {"expression": expression, "frame_index": frame_index}, node)
+            return node
+
+    def list_threads(self) -> Dict[str, Any]:
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            resp = self._dap_request("threads", {}, timeout=10.0)
+            threads = resp.get("body", {}).get("threads", [])
+            res = {"threads": threads}
+            self._record_tool_call("list_threads", {}, res)
+            return res
+
+    def get_output(self, since_seq: int = 0, max_lines: int = 200) -> Dict[str, Any]:
+        with self._lock:
+            self._drain_buffered_events()
+            max_lines = max(1, min(int(max_lines), 500))
+            matched = [{"seq": seq, "category": cat, "text": txt} for (seq, cat, txt) in self._output_ring if seq > since_seq]
+            truncated = len(matched) > max_lines
+            res: Dict[str, Any] = {
+                "lines": matched[:max_lines],
+                "next_seq": self._output_seq,
+            }
+            if truncated:
+                res["truncated"] = True
+            return res
+
+    def session_status(self) -> Dict[str, Any]:
+        with self._lock:
+            self._drain_buffered_events()
+            res: Dict[str, Any] = {
+                "state": self._state,
+                "adapter_path": self.adapter_path,
+                "agent_info": self._agent_info_line,
+                "log_dir": self.log_dir,
+                "issues_dir": self.issues_dir,
+                "last_thread_id": self._last_thread_id,
+                "last_stop": self._last_stop_body,
+                "issues": list(self._session_issues),
+            }
+            return res
+
+    def _stop_locked(self, mode: str = "terminate") -> Dict[str, Any]:
+        terminate = (mode != "detach")
+        if self._dap is not None:
+            try:
+                if terminate:
+                    self._dap.send("terminate")
+                self._dap.send("disconnect", {"terminateDebuggee": terminate})
+                # Close stdin cleanly so the adapter flushes its flight-recorder log before exiting (§7.8)
+                try:
+                    if self._dap.proc.stdin:
+                        self._dap.proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    self._dap.proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            try:
+                self._dap.close()
+            except Exception:
+                pass
+            self._dap = None
+        self._adapter_pid = None
+        self._state = "idle"
+        self._clear_stop_cache()
+        return {"state": "idle", "mode": mode, "issues": list(self._session_issues)}
+
+    def debug_stop(self, mode: str = "terminate") -> Dict[str, Any]:
+        with self._lock:
+            res = self._stop_locked(mode=mode)
+            self._record_tool_call("debug_stop", {"mode": mode}, res)
+            return res
+
+    def report_debugger_issue(
+        self,
+        summary: str,
+        expected: str,
+        observed: str,
+        issue_class: str = "debugger_bug",
+        confidence: str = "suspected",
+        reproduced: Optional[str] = None,
+        related_calls: Optional[List[int]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            return self._write_issue_bundle(
+                summary=summary,
+                expected=expected,
+                observed=observed,
+                issue_class=issue_class,
+                confidence=confidence,
+                auto=False,
+                reproduced=reproduced,
+                related_calls=related_calls,
+            )
+
+    def list_debugger_issues(self, status: Optional[str] = None, since: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            if not os.path.isdir(self.issues_dir):
+                return {"issues": []}
+            items: List[Dict[str, Any]] = []
+            for entry in sorted(os.listdir(self.issues_dir), reverse=True):
+                bdir = os.path.join(self.issues_dir, entry)
+                if not os.path.isdir(bdir) or not entry.startswith("VDI-"):
+                    continue
+                st_path = os.path.join(bdir, "status")
+                st_val = "open"
+                if os.path.isfile(st_path):
+                    with open(st_path, "r", encoding="utf-8", errors="replace") as f:
+                        st_val = f.read().strip() or "open"
+                if status and not st_val.startswith(status):
+                    continue
+                if since and entry < f"VDI-{since.replace('-', '')}":
+                    continue
+                summary = ""
+                cls = ""
+                md_path = os.path.join(bdir, "issue.md")
+                if os.path.isfile(md_path):
+                    with open(md_path, "r", encoding="utf-8", errors="replace") as f:
+                        for ln in f:
+                            if ln.startswith("# ") and not summary:
+                                summary = ln[2:].strip()
+                            elif ln.startswith("- **Class:**"):
+                                cls = ln.split("`")[1] if "`" in ln else ""
+                items.append({
+                    "id": entry,
+                    "class": cls,
+                    "summary": summary,
+                    "status": st_val,
+                    "path": bdir,
+                })
+            return {"issues": items[:100]}
+
+    def cleanup_on_exit(self) -> None:
+        with self._lock:
+            if self._dap is not None:
+                self._stop_locked(mode="terminate")
+
+
+# ----------------------------------------------------------------------
+# Tool registry metadata (shared by FastMCP and built-in stdlib MCP server)
+# ----------------------------------------------------------------------
+
+def _build_tool_specs(sess: ValkyrieMcpSession) -> List[Tuple[str, str, Callable[..., Dict[str, Any]], Dict[str, Any]]]:
+    return [
+        (
+            "debug_launch",
+            "Launch a Windows/Wine/Winlator target under ValkyrieDbg, bind breakpoints before configurationDone, and wait for first stop or exit. Supports launch profiles (.valkyrie/profiles.json) and text-anchored BpSpecs.",
+            sess.debug_launch,
+            {
+                "type": "object",
+                "properties": {
+                    "profile": {"type": ["string", "null"]},
+                    "worktree": {"type": "string"},
+                    "program": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "cwd": {"type": "string"},
+                    "target_dlls": {"type": "string"},
+                    "symbol_paths": {"type": "array", "items": {"type": "string"}},
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "auto_start_agent": {"type": "boolean"},
+                    "follow_children": {"type": "boolean"},
+                    "stop_on_entry": {"type": "boolean"},
+                    "breakpoints": {"type": "array", "items": {"type": "object"}},
+                    "function_breakpoints": {"type": "array", "items": {"type": "string"}},
+                    "timeout_s": {"type": "number"},
+                },
+            },
+        ),
+        (
+            "debug_attach",
+            "Attach to a running local, WSL2 Wine, or Android Winlator process by PID and wait for stop.",
+            sess.debug_attach,
+            {
+                "type": "object",
+                "required": ["process_id"],
+                "properties": {
+                    "process_id": {"type": "integer"},
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "auto_start_agent": {"type": "boolean"},
+                    "target_dlls": {"type": "string"},
+                    "symbol_paths": {"type": "array", "items": {"type": "string"}},
+                    "breakpoints": {"type": "array", "items": {"type": "object"}},
+                    "function_breakpoints": {"type": "array", "items": {"type": "string"}},
+                    "timeout_s": {"type": "number"},
+                },
+            },
+        ),
+        (
+            "list_processes",
+            "List running processes via remote dbg_agent ListProcesses RPC or local tasklist.",
+            sess.list_processes,
+            {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "local": {"type": "boolean"},
+                    "name_filter": {"type": ["string", "null"]},
+                },
+            },
+        ),
+        (
+            "set_breakpoints",
+            "Replace breakpoints for a source file. Each spec accepts line or text+occurrence plus optional condition, hit_condition, log_message. Reports unbound reasons.",
+            sess.set_breakpoints,
+            {
+                "type": "object",
+                "required": ["file", "specs"],
+                "properties": {
+                    "file": {"type": "string"},
+                    "specs": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+        ),
+        (
+            "set_function_breakpoints",
+            "Replace function breakpoints by symbol name.",
+            sess.set_function_breakpoints,
+            {
+                "type": "object",
+                "required": ["names"],
+                "properties": {"names": {"type": "array", "items": {"type": "string"}}},
+            },
+        ),
+        (
+            "run_and_collect",
+            "Blocking: install probe breakpoints, automatically evaluate expressions and capture callers on each hit up to max_hits, and return compact per-probe rows plus exit summary.",
+            sess.run_and_collect,
+            {
+                "type": "object",
+                "required": ["probes"],
+                "properties": {
+                    "probes": {"type": "array", "items": {"type": "object"}},
+                    "stop_after_hits": {"type": ["integer", "null"]},
+                    "timeout_s": {"type": "number"},
+                    "then": {"type": "string", "enum": ["continue", "stop"]},
+                },
+            },
+        ),
+        (
+            "list_modules",
+            "List loaded modules with base address, size, target flag, and PDB match status (matched, no pdb, pdb mismatch).",
+            sess.list_modules,
+            {"type": "object", "properties": {"name_filter": {"type": ["string", "null"]}}},
+        ),
+        (
+            "read_memory",
+            "Read target memory at an address or expression and return hex + ASCII dump.",
+            sess.read_memory,
+            {
+                "type": "object",
+                "properties": {
+                    "address": {"type": ["string", "null"]},
+                    "expression": {"type": ["string", "null"]},
+                    "count": {"type": "integer"},
+                    "frame_index": {"type": "integer"},
+                },
+            },
+        ),
+        (
+            "continue_execution",
+            "Blocking: resume target execution and wait for next stop or exit (returns state='running' on timeout).",
+            sess.continue_execution,
+            {"type": "object", "properties": {"thread_id": {"type": ["integer", "null"]}, "timeout_s": {"type": "number"}}},
+        ),
+        (
+            "step_over",
+            "Blocking: F10 source-level step over and wait for next stop.",
+            sess.step_over,
+            {"type": "object", "properties": {"thread_id": {"type": ["integer", "null"]}, "timeout_s": {"type": "number"}}},
+        ),
+        (
+            "step_in",
+            "Blocking: F11 source-level step into and wait for next stop.",
+            sess.step_in,
+            {"type": "object", "properties": {"thread_id": {"type": ["integer", "null"]}, "timeout_s": {"type": "number"}}},
+        ),
+        (
+            "step_out",
+            "Blocking: Shift+F11 step out of current function and wait for next stop.",
+            sess.step_out,
+            {"type": "object", "properties": {"thread_id": {"type": ["integer", "null"]}, "timeout_s": {"type": "number"}}},
+        ),
+        (
+            "pause",
+            "Blocking: break into running target. Warning: on Winlator x64 (FEX), Break All on a spinning emulated thread can kill the target.",
+            sess.pause,
+            {"type": "object", "properties": {"timeout_s": {"type": "number"}}},
+        ),
+        (
+            "wait_for_stop",
+            "Blocking: wait for next stopped or exited event on a running target.",
+            sess.wait_for_stop,
+            {"type": "object", "properties": {"timeout_s": {"type": "number"}}},
+        ),
+        (
+            "get_stack",
+            "Return call stack frames [{index, function, file, line, ip}] for thread_id (defaults to last stopped thread).",
+            sess.get_stack,
+            {"type": "object", "properties": {"thread_id": {"type": ["integer", "null"]}, "max_frames": {"type": "integer"}}},
+        ),
+        (
+            "get_locals",
+            "Inspect local variables for frame_index (0 = top), expanding up to depth.",
+            sess.get_locals,
+            {
+                "type": "object",
+                "properties": {
+                    "frame_index": {"type": "integer"},
+                    "depth": {"type": "integer"},
+                    "max_children": {"type": "integer"},
+                    "filter": {"type": ["string", "null"]},
+                },
+            },
+        ),
+        (
+            "get_registers",
+            "Return flattened register map for frame_index.",
+            sess.get_registers,
+            {"type": "object", "properties": {"frame_index": {"type": "integer"}}},
+        ),
+        (
+            "evaluate",
+            "Evaluate C++ expression (supports ., ->, [i], unary *, &, pointer casts, constants, enumerators, #defines) in frame_index.",
+            sess.evaluate,
+            {
+                "type": "object",
+                "required": ["expression"],
+                "properties": {
+                    "expression": {"type": "string"},
+                    "frame_index": {"type": "integer"},
+                    "depth": {"type": "integer"},
+                },
+            },
+        ),
+        (
+            "list_threads",
+            "List active threads in the debugged process tree.",
+            sess.list_threads,
+            {"type": "object", "properties": {}},
+        ),
+        (
+            "get_output",
+            "Read lines from the capped output ring since since_seq.",
+            sess.get_output,
+            {"type": "object", "properties": {"since_seq": {"type": "integer"}, "max_lines": {"type": "integer"}}},
+        ),
+        (
+            "session_status",
+            "Return current session state, adapter path, connected agent info, flight-recorder log dir, and any recorded debugger issues.",
+            sess.session_status,
+            {"type": "object", "properties": {}},
+        ),
+        (
+            "debug_stop",
+            "Destructive: end the debug session by terminating or detaching the debuggee and closing dbg_adapter.exe.",
+            sess.debug_stop,
+            {"type": "object", "properties": {"mode": {"type": "string", "enum": ["terminate", "detach"]}}},
+        ),
+        (
+            "report_debugger_issue",
+            "Record a self-contained ValkyrieDbg issue bundle (issue.md, dap.jsonl, tool_calls.jsonl, flight log, stop snapshot) for a suspected debugger bug or limitation.",
+            sess.report_debugger_issue,
+            {
+                "type": "object",
+                "required": ["summary", "expected", "observed"],
+                "properties": {
+                    "summary": {"type": "string"},
+                    "expected": {"type": "string"},
+                    "observed": {"type": "string"},
+                    "issue_class": {"type": "string", "enum": ["debugger_bug", "limitation"]},
+                    "confidence": {"type": "string", "enum": ["confirmed", "suspected"]},
+                    "reproduced": {"type": ["string", "null"]},
+                    "related_calls": {"type": ["array", "null"], "items": {"type": "integer"}},
+                },
+            },
+        ),
+        (
+            "list_debugger_issues",
+            "List recorded ValkyrieDbg issue bundles from the local issues directory.",
+            sess.list_debugger_issues,
+            {
+                "type": "object",
+                "properties": {
+                    "status": {"type": ["string", "null"]},
+                    "since": {"type": ["string", "null"]},
+                },
+            },
+        ),
+    ]
+
+
+# ----------------------------------------------------------------------
+# Stdlib JSON-RPC 2.0 MCP stdio fallback (works with zero pip packages!)
+# ----------------------------------------------------------------------
+
+def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
+    specs = _build_tool_specs(sess)
+    tool_map = {name: fn for (name, _desc, fn, _schema) in specs}
+    tool_defs = [
+        {"name": name, "description": desc, "inputSchema": schema}
+        for (name, desc, _fn, schema) in specs
+    ]
+
+    def write_msg(obj: Dict[str, Any]) -> None:
+        sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            req = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        req_id = req.get("id")
+        method = req.get("method", "")
+        params = req.get("params") or {}
+
+        if method == "notifications/initialized" or req_id is None:
+            continue
+        if method == "initialize":
+            write_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "valkyrie-dbg", "version": "1.0.12"},
+                },
+            })
+        elif method == "ping":
+            write_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "tools/list":
+            write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": tool_defs}})
+        elif method == "tools/call":
+            tname = params.get("name", "")
+            targs = params.get("arguments") or {}
+            fn = tool_map.get(tname)
+            if fn is None:
+                write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Unknown tool: {tname}"},
+                })
+                continue
+            try:
+                sig = inspect.signature(fn)
+                filtered_args = {k: v for k, v in targs.items() if k in sig.parameters}
+                result = fn(**filtered_args)
+                is_err = isinstance(result, dict) and bool(result.get("error"))
+                write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(result)}],
+                        "isError": is_err,
+                    },
+                })
+            except Exception as ex:
+                write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"error": str(ex)})}],
+                        "isError": True,
+                    },
+                })
+        else:
+            write_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            })
+
+
+def _run_fastmcp(sess: ValkyrieMcpSession) -> None:
+    mcp = FastMCP("valkyrie-dbg")
+
+    # Wrap every sync session method in an async worker-thread call so long waits never stall stdio (§7.6 #1).
+    def _wrap(fn: Callable[..., Dict[str, Any]]):
+        sig = inspect.signature(fn)
+
+        async def _async_tool(*args: Any, **kwargs: Any) -> str:
+            res = await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+            return json.dumps(res)
+
+        _async_tool.__name__ = fn.__name__
+        _async_tool.__signature__ = sig  # type: ignore[attr-defined]
+        return _async_tool
+
+    for name, desc, fn, _schema in _build_tool_specs(sess):
+        mcp.tool(name=name, description=desc)(_wrap(fn))
+
+    mcp.run(transport="stdio")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ValkyrieDbg MCP Server (stdio)")
+    ap.add_argument("--adapter", default="", help="Path to dbg_adapter.exe")
+    ap.add_argument("--source-root", action="append", default=[], help="Allowed root for source excerpts")
+    ap.add_argument("--profiles", default="", help="Optional user-level launch profiles JSON")
+    ap.add_argument("--issues-dir", default="", help="Override %LocalAppData%\\ValkyrieDbg\\issues directory")
+    ap.add_argument("--log-dir", default="", help="Override %LocalAppData%\\ValkyrieDbg\\logs directory")
+    ap.add_argument("--android-triage", action="store_true", help="Capture adb ps snapshot on issue bundles")
+    ap.add_argument("--stdlib-stdio", action="store_true", help="Force built-in stdlib JSON-RPC MCP server")
+    args = ap.parse_args()
+
+    sess = ValkyrieMcpSession(
+        adapter_path=args.adapter,
+        source_roots=args.source_root,
+        profiles_path=args.profiles,
+        issues_dir=args.issues_dir,
+        log_dir=args.log_dir,
+        android_triage=args.android_triage,
+    )
+    atexit.register(sess.cleanup_on_exit)
+
+    try:
+        if _HAS_FASTMCP and not args.stdlib_stdio:
+            _run_fastmcp(sess)
+        else:
+            _run_stdlib_mcp_stdio(sess)
+    finally:
+        sess.cleanup_on_exit()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

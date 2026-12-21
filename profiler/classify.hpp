@@ -1,0 +1,158 @@
+#pragma once
+
+// Plug-in EC / emulation classification table (HANDOFF §8.3, §8.8 Contract #4).
+// The x64 core ships base rules (x64 PE, Kernel, Unknown) plus CHPE CodeRange kind lookup;
+// ARM64-specific rules (thunks, FEX JIT, Wine unix, GPU driver) plug in via ClassifierTable without
+// touching the aggregator or exporters.
+
+#include "pe_hybrid.hpp"
+#include "profile_model.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace wdbg::prof {
+
+struct ClassifyContext {
+    uint32_t pid = 0;
+    uint64_t va = 0;
+    const ModuleInfo* module = nullptr;  // nullptr when outside all known modules
+    const std::string& functionName;
+    CodeKind codeKind = CodeKind::X64;
+    bool hasModule = false;
+};
+
+// Returns true and sets `outBucket` if this rule claims the address.
+using ClassifyRuleFn = std::function<bool(const ClassifyContext&, EcBucket& outBucket)>;
+
+namespace detail {
+
+inline std::string ToLowerAscii(const std::string& s) {
+    std::string out = s;
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+inline bool StartsWith(const std::string& s, const char* prefix) {
+    return s.rfind(prefix, 0) == 0;
+}
+
+inline bool Contains(const std::string& s, const char* needle) {
+    return s.find(needle) != std::string::npos;
+}
+
+} // namespace detail
+
+class ClassifierTable {
+public:
+    // Register a higher-priority custom rule (evaluated before base rules).
+    void AddRule(ClassifyRuleFn rule) {
+        m_customRules.push_back(std::move(rule));
+    }
+
+    // Standard x64 base rules: kernel range, then PE module -> X64Pe (or CHPE CodeKind if present), else Unknown.
+    static ClassifierTable CreateX64Base() {
+        return ClassifierTable{};
+    }
+
+    // Full hybrid ARM64EC / Android / WoA rule set (§8.3 table), registered as plug-in rules on top of the x64 base.
+    static ClassifierTable CreateWithArm64EcRules() {
+        ClassifierTable tbl;
+        // 1. EC thunks (highest priority — inside a PE module with thunk symbol names)
+        tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
+            if (detail::Contains(ctx.functionName, "$ientry_thunk$") ||
+                detail::Contains(ctx.functionName, "$iexit_thunk$") ||
+                detail::Contains(ctx.functionName, "__os_arm64x_") ||
+                (!ctx.functionName.empty() && ctx.functionName.front() == '#')) {
+                out = EcBucket::EcThunk;
+                return true;
+            }
+            return false;
+        });
+        // 2. Emulator runtime DLLs / shared libraries
+        tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
+            if (!ctx.hasModule || !ctx.module) return false;
+            std::string n = detail::ToLowerAscii(ctx.module->dllName);
+            if (detail::Contains(n, "libfexcore") || detail::Contains(n, "xtajit64") || detail::Contains(n, "xtajit")) {
+                out = EcBucket::EmulatorRuntime;
+                return true;
+            }
+            return false;
+        });
+        // 3. GPU driver modules
+        tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
+            if (!ctx.hasModule || !ctx.module) return false;
+            std::string n = detail::ToLowerAscii(ctx.module->dllName);
+            if (detail::Contains(n, "vulkan") || detail::Contains(n, "libgles") ||
+                detail::Contains(n, "kgsl") || detail::Contains(n, "adreno")) {
+                out = EcBucket::GpuDriver;
+                return true;
+            }
+            return false;
+        });
+        // 4. Wine unix .so libraries
+        tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
+            if (!ctx.hasModule || !ctx.module) return false;
+            std::string n = detail::ToLowerAscii(ctx.module->dllName);
+            if (n.size() >= 3 && n.substr(n.size() - 3) == ".so") {
+                out = EcBucket::WineUnix;
+                return true;
+            }
+            return false;
+        });
+        // 5. Anonymous executable memory outside any module on ARM64EC/FEX -> FEX/xtajit JIT
+        tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
+            if (!ctx.hasModule && ctx.va != 0 && ctx.va < 0xFFFF800000000000ULL) {
+                out = EcBucket::FexJit;
+                return true;
+            }
+            return false;
+        });
+        return tbl;
+    }
+
+    EcBucket Classify(uint32_t pid, uint64_t va, const std::string& functionName,
+                      const std::vector<ModuleInfo>& modules, CodeKind* outCodeKind = nullptr) const {
+        // Kernel address space (canonical high half on x64 / ARM64)
+        if (va >= 0xFFFF800000000000ULL) {
+            if (outCodeKind) *outCodeKind = CodeKind::Arm64;
+            return EcBucket::Kernel;
+        }
+
+        const ModuleInfo* foundMod = nullptr;
+        CodeKind kind = CodeKind::X64;
+        for (const auto& m : modules) {
+            if ((pid == 0 || m.pid == pid) && va >= m.baseAddress && va - m.baseAddress < m.imageSize) {
+                foundMod = &m;
+                if (!m.codeRanges.empty()) {
+                    kind = CodeKindAtRva(m.codeRanges, static_cast<uint32_t>(va - m.baseAddress));
+                }
+                break;
+            }
+        }
+        if (outCodeKind) *outCodeKind = kind;
+
+        ClassifyContext ctx{pid, va, foundMod, functionName, kind, foundMod != nullptr};
+        for (const auto& rule : m_customRules) {
+            EcBucket b = EcBucket::Unknown;
+            if (rule(ctx, b)) return b;
+        }
+
+        // Base classification by PE CodeRange kind
+        if (foundMod) {
+            if (kind == CodeKind::Arm64) return EcBucket::NativeArm64;
+            if (kind == CodeKind::Arm64EC) return EcBucket::NativeArm64EC;
+            return EcBucket::X64Pe;
+        }
+        return EcBucket::Unknown;
+    }
+
+private:
+    std::vector<ClassifyRuleFn> m_customRules;
+};
+
+} // namespace wdbg::prof

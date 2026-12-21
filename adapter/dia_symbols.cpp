@@ -2225,9 +2225,313 @@ bool SymbolManager::LookupMacro(const UnwoundFrame& frame, LoadedModule& mod, co
 bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::string& expr,
                                        const ReadMemFn& readMem, VariableView& outVar,
                                        const std::vector<VariableView>* precomputedLocals) {
+    auto trimWs = [](std::string s) {
+        size_t a = 0;
+        while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        size_t b = s.size();
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+    };
+    auto findMatchingParen = [](const std::string& s, size_t openPos) -> size_t {
+        if (openPos >= s.size() || s[openPos] != '(') return std::string::npos;
+        int depth = 0;
+        for (size_t k = openPos; k < s.size(); ++k) {
+            if (s[k] == '(') ++depth;
+            else if (s[k] == ')') {
+                --depth;
+                if (depth == 0) return k;
+            }
+        }
+        return std::string::npos;
+    };
+
+    std::string rawTrim = trimWs(expr);
+    if (rawTrim.empty()) return false;
+
+    // Strip redundant outer parentheses: e.g. `(*p)` -> `*p` (but NOT `(Foo*)addr` or `(*p).x`).
+    while (rawTrim.size() >= 2 && rawTrim.front() == '(' && findMatchingParen(rawTrim, 0) == rawTrim.size() - 1) {
+        rawTrim = trimWs(rawTrim.substr(1, rawTrim.size() - 2));
+    }
+    if (rawTrim.empty()) return false;
+
+    // Helper: walk trailing `.field`, `->field`, `[i]` chain starting from an already-evaluated `cur`.
+    auto walkSuffix = [&](VariableView cur, const std::string& suffix, VariableView& out) -> bool {
+        std::string compact;
+        for (char c : suffix) {
+            if (!std::isspace(static_cast<unsigned char>(c))) compact.push_back(c);
+        }
+        std::vector<std::string> toks;
+        size_t i = 0;
+        while (i < compact.size()) {
+            if (compact[i] == '.') { ++i; continue; }
+            if (i + 1 < compact.size() && compact[i] == '-' && compact[i + 1] == '>') { i += 2; continue; }
+            if (compact[i] == '[') {
+                size_t close = compact.find(']', i + 1);
+                if (close == std::string::npos) return false;
+                toks.push_back(compact.substr(i, close - i + 1));
+                i = close + 1;
+                continue;
+            }
+            size_t st = i;
+            while (i < compact.size() && compact[i] != '.' && compact[i] != '[' &&
+                   !(i + 1 < compact.size() && compact[i] == '-' && compact[i + 1] == '>')) {
+                ++i;
+            }
+            if (i > st) toks.push_back(compact.substr(st, i - st));
+        }
+        for (const auto& tok : toks) {
+            if (cur.variablesReference == 0) return false;
+            if (tok.size() >= 3 && tok.front() == '[' && tok.back() == ']') {
+                std::string idxStr = tok.substr(1, tok.size() - 2);
+                char* endPtr = nullptr;
+                long long idx = std::strtoll(idxStr.c_str(), &endPtr, 0);
+                if (endPtr && *endPtr == '\0') {
+                    VariableView indexed{};
+                    if (IndexPointerHandle(cur.variablesReference, static_cast<int64_t>(idx), readMem, indexed)) {
+                        cur = std::move(indexed);
+                        continue;
+                    }
+                }
+            }
+            auto children = ExpandVariableHandle(cur.variablesReference, readMem);
+            if (children.size() == 1 && children[0].name == "*" && children[0].variablesReference != 0) {
+                children = ExpandVariableHandle(children[0].variablesReference, readMem);
+            }
+            bool matched = false;
+            for (const auto& ch : children) {
+                if (ch.name == tok) { cur = ch; matched = true; break; }
+            }
+            if (!matched) {
+                for (const auto& ch : children) {
+                    if (!ch.name.empty() && ch.name.front() == '[' && ch.name.back() == ']' && ch.variablesReference != 0) {
+                        auto baseKids = ExpandVariableHandle(ch.variablesReference, readMem);
+                        for (const auto& bk : baseKids) {
+                            if (bk.name == tok) { cur = bk; matched = true; break; }
+                        }
+                        if (matched) break;
+                    }
+                }
+            }
+            if (!matched) return false;
+        }
+        out = std::move(cur);
+        return true;
+    };
+
+    // Case 1: Parenthesized prefix followed by `.`, `->`, or `[` — e.g. `(*p).width`, `((FakeViewport*)addr)->width`.
+    if (rawTrim.front() == '(') {
+        size_t closePos = findMatchingParen(rawTrim, 0);
+        if (closePos != std::string::npos && closePos + 1 < rawTrim.size()) {
+            std::string rest = trimWs(rawTrim.substr(closePos + 1));
+            if (!rest.empty() && (rest[0] == '.' || rest[0] == '[' || (rest.size() >= 2 && rest[0] == '-' && rest[1] == '>'))) {
+                VariableView baseVar{};
+                if (!EvaluateExpression(frame, rawTrim.substr(1, closePos - 1), readMem, baseVar, precomputedLocals)) {
+                    return false;
+                }
+                if (!walkSuffix(std::move(baseVar), rest, outVar)) return false;
+                outVar.name = expr;
+                return true;
+            }
+
+            // Case 2: Leading C pointer cast `(TypeName*)rhs` (e.g. `(FakeViewport*)0x1234`, `(uint32_t*)ptr`).
+            std::string castText = trimWs(rawTrim.substr(1, closePos - 1));
+            if (!castText.empty() && castText.back() == '*') {
+                std::string baseTypeName = trimWs(castText.substr(0, castText.size() - 1));
+                for (const char* kw : {"const ", "struct ", "class ", "volatile "}) {
+                    size_t klen = std::strlen(kw);
+                    while (baseTypeName.size() > klen && baseTypeName.compare(0, klen, kw) == 0) {
+                        baseTypeName = trimWs(baseTypeName.substr(klen));
+                    }
+                }
+                if (!baseTypeName.empty() && !rest.empty()) {
+                    uint64_t ptrVal = 0;
+                    bool gotPtr = false;
+                    {
+                        char* endp = nullptr;
+                        unsigned long long parsed = std::strtoull(rest.c_str(), &endp, 0);
+                        if (endp && *endp == '\0') {
+                            ptrVal = static_cast<uint64_t>(parsed);
+                            gotPtr = true;
+                        }
+                    }
+                    if (!gotPtr) {
+                        VariableView rhsVar{};
+                        if (EvaluateExpression(frame, rest, readMem, rhsVar, precomputedLocals)) {
+                            if (rhsVar.hasRaw) {
+                                ptrVal = rhsVar.raw;
+                                gotPtr = true;
+                            } else {
+                                char* endp = nullptr;
+                                unsigned long long parsed = std::strtoull(rhsVar.value.c_str(), &endp, 0);
+                                if (endp != rhsVar.value.c_str()) {
+                                    ptrVal = static_cast<uint64_t>(parsed);
+                                    gotPtr = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!gotPtr) return false;
+
+                    // Look up UDT/Enum/Typedef in loaded modules for `frame.pid`
+                    const uint64_t scopeVA = frame.scopeVA ? frame.scopeVA : frame.rip;
+                    LoadedModule* curMod = FindModuleForVA(frame.pid, scopeVA);
+                    std::vector<LoadedModule*> order;
+                    if (curMod) order.push_back(curMod);
+                    for (auto& [k, m] : m_modules) {
+                        if (k.pid == frame.pid && m.get() != curMod) order.push_back(m.get());
+                    }
+                    std::wstring wType = Utf8ToWide(baseTypeName);
+                    for (LoadedModule* m : order) {
+                        if (!m || !m->globalScope) continue;
+                        for (enum SymTagEnum st : {SymTagUDT, SymTagTypedef, SymTagEnum}) {
+                            ComPtr<IDiaEnumSymbols> syms;
+                            if (FAILED(m->globalScope->findChildren(st, wType.c_str(), nsfCaseSensitive, syms.Put())) || !syms) {
+                                continue;
+                            }
+                            ComPtr<IDiaSymbol> sym;
+                            ULONG fetched = 0;
+                            if (SUCCEEDED(syms->Next(1, sym.Put(), &fetched)) && fetched == 1 && sym) {
+                                ComPtr<IDiaSymbol> holder;
+                                IDiaSymbol* eff = UnwrapTypedef(sym.Get(), holder);
+                                DWORD effTag = 0;
+                                eff->get_symTag(&effTag);
+                                DWORD symId = 0;
+                                if (SUCCEEDED(eff->get_symIndexId(&symId))) {
+                                    VariableView pv{};
+                                    pv.name = expr;
+                                    pv.typeName = baseTypeName + "*";
+                                    pv.value = Hex64(ptrVal);
+                                    pv.hasRaw = true;
+                                    pv.isSigned = false;
+                                    pv.raw = ptrVal;
+                                    pv.rawSize = 8;
+                                    if (ptrVal != 0) {
+                                        pv.variablesReference = RegisterExpandable(
+                                            m->info.pid, m->info.baseAddress, symId, ptrVal,
+                                            effTag != SymTagUDT, /*fromPointer=*/true);
+                                    }
+                                    outVar = std::move(pv);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    // Built-in C/C++ scalar pointer cast (e.g. `(uint32_t*)0x...`, `(int*)p`, `(float*)p`, `(void*)p`)
+                    VariableView pv{};
+                    pv.name = expr;
+                    pv.typeName = baseTypeName + "*";
+                    pv.value = Hex64(ptrVal);
+                    pv.hasRaw = true;
+                    pv.isSigned = false;
+                    pv.raw = ptrVal;
+                    pv.rawSize = 8;
+                    outVar = std::move(pv);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Case 3: Leading unary address-of `&rhs`
+    if (rawTrim.front() == '&' && rawTrim.size() > 1) {
+        VariableView inner{};
+        if (!EvaluateExpression(frame, rawTrim.substr(1), readMem, inner, precomputedLocals) || inner.address == 0) {
+            return false;
+        }
+        VariableView av{};
+        av.name = expr;
+        av.typeName = inner.typeName.empty() ? "void*" : (inner.typeName + "*");
+        av.value = Hex64(inner.address);
+        av.address = 0;
+        av.hasRaw = true;
+        av.isSigned = false;
+        av.raw = inner.address;
+        av.rawSize = 8;
+        outVar = std::move(av);
+        return true;
+    }
+
+    // Case 4: Leading unary dereference `*rhs` (e.g. `*p`, `**pp`, `*job.syncObj->m_pMirror`, `*(uint32_t*)addr`)
+    if (rawTrim.front() == '*' && rawTrim.size() > 1) {
+        VariableView inner{};
+        if (!EvaluateExpression(frame, rawTrim.substr(1), readMem, inner, precomputedLocals)) {
+            return false;
+        }
+        if (inner.variablesReference != 0) {
+            auto eit = m_expandables.find(inner.variablesReference);
+            if (eit != m_expandables.end()) {
+                const ExpandableVar exp = eit->second;
+                if (exp.isPointerDeref) {
+                    auto kids = ExpandVariableHandle(inner.variablesReference, readMem);
+                    if (!kids.empty()) {
+                        outVar = std::move(kids[0]);
+                        outVar.name = expr;
+                        return true;
+                    }
+                } else if (exp.fromPointer && exp.address != 0) {
+                    auto modIt = m_modules.find(ModuleKey{exp.pid, exp.moduleBase});
+                    if (modIt != m_modules.end() && modIt->second->diaSession) {
+                        ComPtr<IDiaSymbol> typeSym;
+                        if (SUCCEEDED(modIt->second->diaSession->symbolById(exp.typeSymIndexId, typeSym.Put())) && typeSym) {
+                            outVar = FormatTypedValue(*modIt->second, expr, typeSym.Get(), exp.address, true, 0, false, readMem);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: dereferencing a built-in scalar pointer cast such as `*(uint32_t*)addr` or `*(float*)addr`
+        if (inner.hasRaw && inner.raw != 0 && !inner.typeName.empty() && inner.typeName.back() == '*') {
+            std::string elem = trimWs(inner.typeName.substr(0, inner.typeName.size() - 1));
+            auto readScalar = [&](uint32_t sz, bool isSigned, bool isFloat) -> bool {
+                std::vector<uint8_t> buf;
+                if (!readMem(inner.raw, sz, buf) || buf.size() != sz) return false;
+                VariableView dv{};
+                dv.name = expr;
+                dv.typeName = elem;
+                dv.address = inner.raw;
+                dv.hasRaw = true;
+                dv.isSigned = isSigned;
+                dv.isFloat = isFloat;
+                dv.rawSize = static_cast<uint8_t>(sz);
+                uint64_t bits = 0;
+                std::memcpy(&bits, buf.data(), sz);
+                dv.raw = bits;
+                if (isFloat && sz == 4) {
+                    float f = 0; std::memcpy(&f, buf.data(), 4);
+                    char tmp[64]; std::snprintf(tmp, sizeof(tmp), "%.6g", f);
+                    dv.value = tmp;
+                } else if (isFloat && sz == 8) {
+                    double d = 0; std::memcpy(&d, buf.data(), 8);
+                    char tmp[64]; std::snprintf(tmp, sizeof(tmp), "%.12g", d);
+                    dv.value = tmp;
+                } else if (elem == "bool") {
+                    dv.value = (buf[0] != 0) ? "true" : "false";
+                } else {
+                    dv.value = valfmt::FormatIntegral(bits, sz, isSigned, valfmt::HexDisplayFlag());
+                }
+                outVar = std::move(dv);
+                return true;
+            };
+            if (elem == "uint8_t" || elem == "unsigned char" || elem == "BYTE") return readScalar(1, false, false);
+            if (elem == "int8_t" || elem == "char" || elem == "signed char") return readScalar(1, true, false);
+            if (elem == "bool") return readScalar(1, false, false);
+            if (elem == "uint16_t" || elem == "unsigned short" || elem == "WORD" || elem == "wchar_t") return readScalar(2, false, false);
+            if (elem == "int16_t" || elem == "short") return readScalar(2, true, false);
+            if (elem == "uint32_t" || elem == "unsigned int" || elem == "unsigned" || elem == "DWORD" || elem == "unsigned long") return readScalar(4, false, false);
+            if (elem == "int32_t" || elem == "int" || elem == "long" || elem == "LONG") return readScalar(4, true, false);
+            if (elem == "uint64_t" || elem == "unsigned long long" || elem == "size_t" || elem == "uintptr_t") return readScalar(8, false, false);
+            if (elem == "int64_t" || elem == "long long" || elem == "intptr_t") return readScalar(8, true, false);
+            if (elem == "float") return readScalar(4, true, true);
+            if (elem == "double") return readScalar(8, true, true);
+        }
+        return false;
+    }
+
     // Support chained path expressions like: `var`, `this->m_activePso.sampleCount`, `rec.vertexCount`, `pso->rtvFormats[0]`
     std::string trimmed;
-    for (char c : expr) {
+    for (char c : rawTrim) {
         if (!std::isspace(static_cast<unsigned char>(c))) trimmed.push_back(c);
     }
     if (trimmed.empty()) return false;

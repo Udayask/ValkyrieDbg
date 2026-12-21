@@ -2,6 +2,8 @@
 #include "dap_server.hpp"
 #include "agent_status_model.hpp"
 #include "debug_session.hpp"
+#include "export_firefox.hpp"
+#include "export_summary.hpp"
 #include "mock_adapter_components.hpp"
 #include "mock_process_backend.hpp"
 
@@ -3509,6 +3511,253 @@ void TestAdapter_AgentConnectionLostEndsSessionB47() {
     }
 }
 
+void TestAdapter_ReadMemoryAndModulesRequests() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    wdbg::Json initResp = f.Request("initialize");
+    CHECK(initResp["success"].AsBool());
+    CHECK(initResp["body"]["supportsReadMemoryRequest"].AsBool());
+    CHECK(initResp["body"]["supportsModulesRequest"].AsBool());
+
+    wdbg::Json launch = wdbg::Json::MakeObject();
+    launch["program"] = "C:\\app\\test.exe";
+    launch["autoStartAgent"] = false;
+    launch["host"] = "127.0.0.1";
+    launch["port"] = 47110;
+    CHECK(f.Request("launch", launch)["success"].AsBool());
+    wdbg::Json initEv;
+    CHECK(f.server.GetTransport().WaitForEvent("initialized", initEv));
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    // Emit module load & stop so m_loadedModules and m_lastStoppedPid are populated
+    wdbg::ModuleInfo mod{};
+    mod.pid = 100;
+    mod.baseAddress = 0x7ff800000000ULL;
+    mod.imageSize = 0x40000;
+    mod.isTarget = 1;
+    mod.dllName = "fake_d3d12.dll";
+    mod.pdbPath = "C:\\pdb\\fake_d3d12.pdb";
+    {
+        wdbg::ByteWriter w;
+        w.WriteModuleInfo(mod);
+        client.EmitAgentEvent(wdbg::MsgType::EvtModuleLoad, w);
+    }
+
+    wdbg::StoppedInfo s0{};
+    s0.reason = wdbg::StopReason::Breakpoint;
+    s0.pid = 100;
+    s0.threadId = 1000;
+    s0.address = 0x7ff800001000ULL;
+    s0.hasRegs = 1;
+    s0.regs.rip = s0.address;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+    wdbg::Json stopEv;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEv));
+
+    // DAP `modules` request returns loaded module metadata
+    wdbg::Json modResp = f.Request("modules");
+    CHECK(modResp["success"].AsBool());
+    const auto& mods = modResp["body"]["modules"].AsArray();
+    CHECK(mods.size() == 1);
+    CHECK(mods[0].Find("name") && mods[0].Find("name")->AsString() == "fake_d3d12.dll");
+    CHECK(mods[0].Find("isUserCode") && mods[0].Find("isUserCode")->AsBool());
+    CHECK(mods[0].Find("symbolStatus") != nullptr);
+
+    // DAP `readMemory` request base64-encodes target bytes ("Hi!")
+    client.SetMemory(100, 0x10000, {'H', 'i', '!'});
+    wdbg::Json rmArgs = wdbg::Json::MakeObject();
+    rmArgs["memoryReference"] = "0x10000";
+    rmArgs["count"] = 3;
+    wdbg::Json rmResp = f.Request("readMemory", rmArgs);
+    CHECK(rmResp["success"].AsBool());
+    CHECK(rmResp["body"]["data"].AsString() == "SGkh");
+    CHECK(rmResp["body"]["unreadableBytes"].AsInt() == 0);
+
+    // Module unload removes it from `modules`
+    {
+        wdbg::ByteWriter w;
+        w.WriteU32(100);
+        w.WriteU64(mod.baseAddress);
+        w.WriteU32(mod.imageSize);
+        client.EmitAgentEvent(wdbg::MsgType::EvtModuleUnload, w);
+    }
+    // Synchronize event queue via a second stopped event
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(s0));
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEv, 1));
+    wdbg::Json modResp2 = f.Request("modules");
+    CHECK(modResp2["success"].AsBool());
+    CHECK(modResp2["body"]["modules"].AsArray().empty());
+}
+
+// -----------------------------------------------------------------------------
+// Profiler Unit Tests (Track B — HANDOFF §8.6, §8.8)
+// -----------------------------------------------------------------------------
+
+void TestProfiler_ClassifierAndPlugInBuckets() {
+    using namespace wdbg::prof;
+    std::vector<wdbg::ModuleInfo> mods;
+
+    wdbg::ModuleInfo d3d{};
+    d3d.pid = 10;
+    d3d.baseAddress = 0x7FF800000000ULL;
+    d3d.imageSize = 0x20000;
+    d3d.dllName = "d3d12.dll";
+    d3d.codeRanges = {
+        {0x1000, 0x8000, wdbg::CodeKind::Arm64EC},
+        {0x9000, 0x10000, wdbg::CodeKind::X64},
+    };
+    mods.push_back(d3d);
+
+    wdbg::ModuleInfo fex{};
+    fex.pid = 10;
+    fex.baseAddress = 0x7F0000000000ULL;
+    fex.imageSize = 0x10000;
+    fex.dllName = "libFEXCore.so";
+    mods.push_back(fex);
+
+    wdbg::ModuleInfo vk{};
+    vk.pid = 10;
+    vk.baseAddress = 0x7F1000000000ULL;
+    vk.imageSize = 0x10000;
+    vk.dllName = "vulkan.adreno.so";
+    mods.push_back(vk);
+
+    wdbg::ModuleInfo wineSo{};
+    wineSo.pid = 10;
+    wineSo.baseAddress = 0x7F2000000000ULL;
+    wineSo.imageSize = 0x10000;
+    wineSo.dllName = "ntdll.so";
+    mods.push_back(wineSo);
+
+    // Base x64 table: kernel, PE CodeKind, unknown outside modules
+    auto baseCls = ClassifierTable::CreateX64Base();
+    CHECK(baseCls.Classify(10, 0xFFFFF80001000000ULL, "ntoskrnl", mods) == EcBucket::Kernel);
+    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x2000, "Draw", mods) == EcBucket::NativeArm64EC);
+    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x9100, "LegacyX64", mods) == EcBucket::X64Pe);
+    CHECK(baseCls.Classify(10, 0x0000000050001000ULL, "", mods) == EcBucket::Unknown);
+
+    // Plug-in ARM64EC table: thunks, emulator runtime, GPU driver, Wine unix, FEX JIT
+    auto ecCls = ClassifierTable::CreateWithArm64EcRules();
+    CHECK(ecCls.Classify(10, d3d.baseAddress + 0x2000, "$ientry_thunk$Draw", mods) == EcBucket::EcThunk);
+    CHECK(ecCls.Classify(10, d3d.baseAddress + 0x2000, "__os_arm64x_check_icall", mods) == EcBucket::EcThunk);
+    CHECK(ecCls.Classify(10, fex.baseAddress + 0x100, "FEX::Run", mods) == EcBucket::EmulatorRuntime);
+    CHECK(ecCls.Classify(10, vk.baseAddress + 0x100, "vkQueueSubmit", mods) == EcBucket::GpuDriver);
+    CHECK(ecCls.Classify(10, wineSo.baseAddress + 0x100, "unix_call", mods) == EcBucket::WineUnix);
+    CHECK(ecCls.Classify(10, 0x0000000050001000ULL, "", mods) == EcBucket::FexJit);
+}
+
+void TestProfiler_AggregateHotspotsRecursionAndMetrics() {
+    using namespace wdbg::prof;
+    ProfileSessionData s{};
+    s.targetName = "test_host.exe";
+    s.sampleRateHz = 1000;
+    s.threads.push_back(ProfThreadInfo{10, 100, 0, 0, 0, "Render"});
+    s.threads.push_back(ProfThreadInfo{10, 101, 0, 0, 0, "Waiter"});
+
+    ResolvedFrame mainFr{0x140001000ULL, 10, "test_host.exe", "main", "test_host.cpp", 10, EcBucket::X64Pe};
+    ResolvedFrame hotA{0x7FF800001000ULL, 10, "d3d12.dll", "ProfHotA", "fake_d3d12.cpp", 710, EcBucket::NativeArm64EC};
+    ResolvedFrame hotB{0x7FF800002000ULL, 10, "d3d12.dll", "ProfHotB", "fake_d3d12.cpp", 720, EcBucket::NativeArm64EC};
+
+    // 30 samples in ProfHotA (with recursive self-call: total must NOT double-count!) on big cluster (2)
+    for (int i = 0; i < 30; ++i) {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 100; ps.weightNs = 1000000ULL; ps.cpuCluster = 2;
+        ps.counters = {
+            {static_cast<uint16_t>(CounterKind::CpuCycles), 1000},
+            {static_cast<uint16_t>(CounterKind::Instructions), 2500},
+            {static_cast<uint16_t>(CounterKind::L1dCacheRefill), 10},
+        };
+        ps.frames = {hotA, hotA, mainFr};
+        s.samples.push_back(std::move(ps));
+    }
+    // 10 samples in ProfHotB on little cluster (0) -> 3:1 split (75% vs 25%)
+    for (int i = 0; i < 10; ++i) {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 100; ps.weightNs = 1000000ULL; ps.cpuCluster = 0;
+        ps.counters = {
+            {static_cast<uint16_t>(CounterKind::CpuCycles), 1000},
+            {static_cast<uint16_t>(CounterKind::Instructions), 500},
+            {static_cast<uint16_t>(CounterKind::L1dCacheRefill), 50},
+        };
+        ps.frames = {hotB, mainFr};
+        s.samples.push_back(std::move(ps));
+    }
+    // 9 off-CPU + 1 on-CPU sample on Waiter thread -> 90% off-CPU wait
+    for (int i = 0; i < 9; ++i) {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 101; ps.weightNs = 1000000ULL; ps.isOffCpu = true; ps.waitReason = "futex";
+        s.samples.push_back(std::move(ps));
+    }
+    {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 101; ps.weightNs = 1000000ULL; ps.isOffCpu = false;
+        ps.frames = {hotB};
+        s.samples.push_back(std::move(ps));
+    }
+
+    auto rep = AggregateProfile(s);
+    CHECK(rep.onCpuSamples == 41);
+    CHECK(rep.offCpuSamples == 9);
+    CHECK(rep.hotspots.size() == 3);
+    CHECK(rep.hotspots[0].functionName == "ProfHotA");
+    // Recursion guard: ProfHotA appeared twice in each stack, yet totalSamples MUST equal 30 (not 60)!
+    CHECK(rep.hotspots[0].selfSamples == 30);
+    CHECK(rep.hotspots[0].totalSamples == 30);
+    CHECK(rep.hotspots[0].selfPct > 72.0 && rep.hotspots[0].selfPct < 74.0); // 30/41 = 73.17%
+    // Per-cluster IPC: big cluster (2) IPC = 2.5, L1D MPKI = 4.0
+    CHECK(rep.hotspots[0].pmuByCluster.at(2).Ipc() > 2.49 && rep.hotspots[0].pmuByCluster.at(2).Ipc() < 2.51);
+    CHECK(rep.hotspots[0].pmuByCluster.at(2).L1dMpki() > 3.99 && rep.hotspots[0].pmuByCluster.at(2).L1dMpki() < 4.01);
+    // Line heat map populated for VS source margin
+    CHECK(rep.fileLineHeatPct.at("fake_d3d12.cpp").at(710) > 72.0);
+    // Waiter thread is 90% off-CPU
+    bool sawWaiter = false;
+    for (const auto& t : rep.threads) {
+        if (t.tid == 101) {
+            sawWaiter = true;
+            CHECK(t.offCpuPct > 89.9 && t.offCpuPct < 90.1);
+        }
+    }
+    CHECK(sawWaiter);
+}
+
+void TestProfiler_ExportFirefoxAndSummaryJson() {
+    using namespace wdbg::prof;
+    ProfileSessionData s{};
+    s.targetName = "SimpleTri12.exe";
+    s.agentBuild = "arm64ec";
+    s.hostDesc = "Android Winlator";
+    s.sampleRateHz = 1000;
+    s.startTimeNs = 1000000ULL;
+    s.threads.push_back(ProfThreadInfo{42, 420, 9001, 0, 0, "Main"});
+    ProfSample ps{};
+    ps.pid = 42; ps.tid = 420; ps.timestampNs = 2000000ULL; ps.weightNs = 1000000ULL;
+    ps.frames = {
+        ResolvedFrame{0x7FF800001000ULL, 42, "d3d12.dll", "Draw", "d3d12_proxy.cpp", 463, EcBucket::NativeArm64EC},
+        ResolvedFrame{0x140001000ULL, 42, "SimpleTri12.exe", "main", "main.cpp", 20, EcBucket::X64Pe},
+    };
+    s.samples.push_back(ps);
+
+    auto rep = AggregateProfile(s);
+    wdbg::Json sumJson = ExportSummaryJson(s, rep);
+    CHECK(sumJson["schema"].AsString() == "valkyrie-prof-summary-v1");
+    CHECK(sumJson["hotspots"].AsArray().size() == 2);
+    CHECK(sumJson["ecBreakdown"].AsArray().size() == 1);
+    std::string txt = ExportSummaryText(s, rep);
+    CHECK(txt.find("SimpleTri12.exe") != std::string::npos);
+    CHECK(txt.find("d3d12.dll!Draw") != std::string::npos);
+
+    wdbg::Json ffJson = ExportFirefoxProfilerJson(s);
+    CHECK(ffJson["meta"]["version"].AsInt() == 29);
+    CHECK(ffJson["meta"]["categories"].AsArray().size() == static_cast<size_t>(EcBucket::Count));
+    const auto& threads = ffJson["threads"].AsArray();
+    CHECK(threads.size() == 1);
+    CHECK(threads[0].Find("samples")->Find("length")->AsInt() == 1);
+    CHECK(threads[0].Find("stackTable")->Find("length")->AsInt() == 2);
+    CHECK(threads[0].Find("frameTable")->Find("length")->AsInt() == 2);
+    CHECK(threads[0].Find("funcTable")->Find("length")->AsInt() == 2);
+    CHECK(!threads[0].Find("stringArray")->AsArray().empty());
+}
+
 
 int main() {
     struct TestCase {
@@ -3563,6 +3812,10 @@ int main() {
         {"Adapter: conditional BP, hit count %N, logpoint and condition error", TestAdapter_ConditionalBpHitCountAndLogpointFilterHits},
         {"Adapter: false-condition BP inside a stepped-over call keeps the F10 alive", TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep},
         {"Adapter: agent connection lost ends the DAP session (B47)", TestAdapter_AgentConnectionLostEndsSessionB47},
+        {"Adapter: DAP readMemory (base64) & modules (PDB state) requests (§7)", TestAdapter_ReadMemoryAndModulesRequests},
+        {"Profiler: ClassifierTable x64 base & ARM64EC/FEX/GPU/Wine plug-in buckets (§8)", TestProfiler_ClassifierAndPlugInBuckets},
+        {"Profiler: AggregateProfile hotspots, recursion guard, line heat, waits & PMU (§8)", TestProfiler_AggregateHotspotsRecursionAndMetrics},
+        {"Profiler: Firefox Profiler JSON & Summary JSON/text exporters (§8)", TestProfiler_ExportFirefoxAndSummaryJson},
     };
 
     int passed = 0;

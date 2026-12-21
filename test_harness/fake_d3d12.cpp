@@ -736,6 +736,116 @@ extern "C" FAKE_D3D12_API int __cdecl FakeD3D12CreateDevice(uint32_t adapterInde
     return 0;
 }
 
+// -----------------------------------------------------------------------------
+// ValkyrieProf deterministic benchmark workloads (HANDOFF §8.6)
+// -----------------------------------------------------------------------------
+namespace {
+
+__declspec(noinline) uint64_t ProfHotA(uint32_t iters) {
+    uint64_t acc = 0x123456789ABCDEF0ULL;
+    for (uint32_t i = 0; i < iters; ++i) {
+        acc = (acc * 6364136223846793005ULL + 1442695040888963407ULL) ^ (acc >> 17); // PROF_HOT_A_LINE
+    }
+    return acc;
+}
+
+__declspec(noinline) uint64_t ProfHotB(uint32_t iters) {
+    uint64_t acc = 0x0FEDCBA987654321ULL;
+    for (uint32_t i = 0; i < iters; ++i) {
+        acc = (acc * 2862933555777941757ULL + 3037000493ULL) ^ (acc >> 13); // PROF_HOT_B_LINE
+    }
+    return acc;
+}
+
+__declspec(noinline) uint64_t ProfPtrChase(const std::vector<uint32_t>& nextIdx, uint32_t steps) {
+    uint32_t cur = 0;
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < steps; ++i) {
+        cur = nextIdx[cur]; // PROF_PTR_CHASE_LINE
+        acc += cur;
+    }
+    return acc;
+}
+
+__declspec(noinline) uint64_t ProfSeqScan(const std::vector<uint32_t>& arr, uint32_t steps) {
+    const uint32_t mask = static_cast<uint32_t>(arr.size() - 1);
+    uint64_t acc = 0;
+    for (uint32_t i = 0; i < steps; ++i) {
+        acc += arr[i & mask]; // PROF_SEQ_SCAN_LINE
+    }
+    return acc;
+}
+
+__declspec(noinline) uint64_t ProfWaiter(uint32_t durationMs) {
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!ev) return 0;
+    uint64_t acc = 0;
+    const ULONGLONG deadline = GetTickCount64() + durationMs;
+    while (GetTickCount64() < deadline) {
+        WaitForSingleObject(ev, 45); // ~90% off-CPU wait
+        acc += ProfHotB(25000u);     // ~10% brief CPU burst
+    }
+    CloseHandle(ev);
+    return acc;
+}
+
+} // namespace
+
+extern "C" FAKE_D3D12_API uint64_t __cdecl FakeD3D12ProfThunkLeaf(uint64_t x) {
+    return (x ^ 0x9E3779B97F4A7C15ULL) + 1ULL;
+}
+
+extern "C" FAKE_D3D12_API uint64_t __cdecl FakeD3D12ProfRun(const char* scenario, uint32_t durationMs) {
+    if (!scenario) return 0;
+    const uint32_t dur = durationMs ? durationMs : 1000u;
+    const ULONGLONG deadline = GetTickCount64() + dur;
+    volatile uint64_t sink = 0;
+
+    if (std::strcmp(scenario, "hot") == 0) {
+        uint64_t calls = 0;
+        while (GetTickCount64() < deadline) {
+            sink = sink + ProfHotA(300000u) + ProfHotB(100000u);
+            ++calls;
+        }
+        std::printf("[prof] scenario=hot expected_ratio=ProfHotA:ProfHotB=3:1 calls=%llu sink=%llu\n",
+                    static_cast<unsigned long long>(calls), static_cast<unsigned long long>(sink));
+        std::fflush(stdout);
+        return sink;
+    }
+
+    if (std::strcmp(scenario, "mem") == 0) {
+        // 64 MB buffer = 16M uint32_t entries (random Sattolo cycle for pointer chase vs sequential scan)
+        constexpr size_t kElems = 1u << 24;
+        std::vector<uint32_t> buf(kElems);
+        for (size_t i = 0; i < kElems; ++i) buf[i] = static_cast<uint32_t>(i);
+        uint64_t rng = 0xDEADBEEFCAFEBABEULL;
+        for (size_t i = kElems - 1; i > 0; --i) {
+            rng = rng * 6364136223846793005ULL + 1ULL;
+            size_t j = static_cast<size_t>((rng >> 16) % i);
+            std::swap(buf[i], buf[j]);
+        }
+        uint64_t rounds = 0;
+        while (GetTickCount64() < deadline) {
+            sink = sink + ProfPtrChase(buf, 500000u) + ProfSeqScan(buf, 500000u);
+            ++rounds;
+        }
+        std::printf("[prof] scenario=mem expected=ProfPtrChase_MPKI>>ProfSeqScan_MPKI rounds=%llu sink=%llu\n",
+                    static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(sink));
+        std::fflush(stdout);
+        return sink;
+    }
+
+    if (std::strcmp(scenario, "wait") == 0) {
+        sink = ProfWaiter(dur);
+        std::printf("[prof] scenario=wait expected_offcpu_pct>=80 sink=%llu\n",
+                    static_cast<unsigned long long>(sink));
+        std::fflush(stdout);
+        return sink;
+    }
+
+    return 0;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpReserved*/) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);

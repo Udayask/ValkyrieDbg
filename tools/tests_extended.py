@@ -2534,6 +2534,200 @@ def tc187_step_over_call_with_false_condition_bp(wine=False):
             assert helper_lines == [f"helper i={n}" for n in range(20)], helper_lines
 
 
+class _StdioMcpClient:
+    """Minimal MCP JSON-RPC 2.0 stdio client driving tools/valkyrie_mcp.py as a real subprocess."""
+
+    def __init__(self, issues_dir, log_dir):
+        mcp_script = os.path.join(ROOT, "tools", "valkyrie_mcp.py")
+        self.proc = subprocess.Popen(
+            [
+                sys.executable,
+                mcp_script,
+                "--adapter", ADAPTER_EXE,
+                "--source-root", ROOT,
+                "--issues-dir", issues_dir,
+                "--log-dir", log_dir,
+                "--stdlib-stdio",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self._id = 1
+        r = self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+        assert "serverInfo" in r, r
+        self.notify("notifications/initialized")
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+
+    def rpc(self, method, params=None):
+        rid = self._id
+        self._id += 1
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        assert line, f"EOF from valkyrie_mcp.py; stderr={self.proc.stderr.read()}"
+        resp = json.loads(line)
+        assert "error" not in resp, resp
+        return resp["result"]
+
+    def call_tool(self, name, arguments=None):
+        res = self.rpc("tools/call", {"name": name, "arguments": arguments or {}})
+        text = res["content"][0]["text"]
+        return json.loads(text)
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+
+
+def tc193_mcp_agent_drives_session(wine=False):
+    """§7: Real MCP stdio session (launch, BpSpec.text, list_modules, evaluate */&/cast, read_memory, step, run_and_collect, §7.8 issue bundle)."""
+    tmp_dir = tempfile.mkdtemp(prefix="valk_mcp_test_")
+    issues_dir = os.path.join(tmp_dir, "issues")
+    log_dir = os.path.join(tmp_dir, "logs")
+    wine_proc = None
+    client = _StdioMcpClient(issues_dir, log_dir)
+    try:
+        tools = client.rpc("tools/list")["tools"]
+        tool_names = {t["name"] for t in tools}
+        for req in ("debug_launch", "run_and_collect", "list_modules", "read_memory", "evaluate",
+                    "step_over", "continue_execution", "report_debugger_issue", "list_debugger_issues", "debug_stop"):
+            assert req in tool_names, tool_names
+
+        port = _port()
+        if wine:
+            wine_proc = wine_target.start_agent(port)
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+                    s.close()
+                    break
+                except OSError:
+                    time.sleep(0.1)
+
+        prog = (wine_target.WINE_DBG_WIN + r"\test_host.exe") if wine else TEST_HOST_EXE
+        cwd = wine_target.WINE_DBG_WIN if wine else DBG_DIR
+
+        # 1. Launch with text-anchored BpSpec
+        stop = client.call_tool("debug_launch", {
+            "program": prog,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": cwd,
+            "target_dlls": "test_host.exe,fake_d3d12.dll",
+            "symbol_paths": [DBG_DIR],
+            "host": "127.0.0.1",
+            "port": port,
+            "auto_start_agent": not wine,
+            "follow_children": True,
+            "breakpoints": [{"file": FAKE_D3D12_CPP, "text": "rec.vertexCount = vertexCountPerInstance;"}],
+            "timeout_s": 30.0,
+        })
+        assert stop["state"] == "stopped" and stop["reason"] == "breakpoint", stop
+        assert "DrawInstanced" in stop["frame"]["function"], stop
+        assert stop["source"], stop
+
+        # 2. list_modules shows fake_d3d12.dll matched
+        mods = client.call_tool("list_modules", {"name_filter": "fake_d3d12"})
+        assert any(m["symbolStatus"] == "matched" for m in mods["modules"]), mods
+
+        # 3. get_locals, evaluate (including unary &, unary *, C scalar pointer cast), read_memory
+        locs = client.call_tool("get_locals", {"frame_index": 0, "depth": 1})
+        assert any(v["name"] == "rec" for v in locs["locals"]), locs
+        ev_vc = client.call_tool("evaluate", {"expression": "vertexCountPerInstance"})
+        assert ev_vc["value"].startswith("36"), ev_vc
+        ev_addr = client.call_tool("evaluate", {"expression": "&vertexCountPerInstance"})
+        assert ev_addr["value"].startswith("0x"), ev_addr
+        ev_deref = client.call_tool("evaluate", {"expression": "*(uint32_t*)&vertexCountPerInstance"})
+        assert "36" in ev_deref["value"], ev_deref
+        rm = client.call_tool("read_memory", {"expression": "&vertexCountPerInstance", "count": 4})
+        assert rm["bytes_read"] == 4 and int.from_bytes(bytes.fromhex(rm["hex"]), "little") == 36, rm
+
+        # 4. step_over moves line
+        ln0 = stop["frame"]["line"]
+        step1 = client.call_tool("step_over", {"timeout_s": 15.0})
+        assert step1["state"] == "stopped" and step1["frame"]["line"] != ln0, (ln0, step1)
+
+        # 5. §7.8 issue bundle + list_debugger_issues + analyze_log.py (local run)
+        if not wine:
+            iss = client.call_tool("report_debugger_issue", {
+                "summary": "synthetic test report",
+                "expected": "ok",
+                "observed": "ok",
+                "issue_class": "limitation",
+            })
+            bdir = iss["report"]
+            for fname in ("issue.md", "status", "dap.jsonl", "tool_calls.jsonl", "stop.json"):
+                assert os.path.isfile(os.path.join(bdir, fname)), (fname, os.listdir(bdir))
+            listed = client.call_tool("list_debugger_issues", {"status": "open"})
+            assert any(i["id"] == iss["id"] for i in listed["issues"]), listed
+            an = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "analyze_log.py"), "--json", bdir],
+                capture_output=True, text=True, timeout=15,
+            )
+            assert an.returncode == 0, (an.returncode, an.stdout, an.stderr)
+
+        # 6. Clear breakpoints and run to normal exit
+        client.call_tool("set_breakpoints", {"file": FAKE_D3D12_CPP, "specs": []})
+        ex = client.call_tool("continue_execution", {"timeout_s": 15.0})
+        assert ex["state"] == "exited" and ex["exit_code"] == 0, ex
+        client.call_tool("debug_stop", {"mode": "terminate"})
+
+        # 7. run_and_collect on --cond-loop (local run)
+        if not wine:
+            port2 = _port()
+            st2 = client.call_tool("debug_launch", {
+                "program": TEST_HOST_EXE,
+                "args": ["--cond-loop"],
+                "cwd": DBG_DIR,
+                "target_dlls": "test_host.exe,fake_d3d12.dll",
+                "symbol_paths": [DBG_DIR],
+                "port": port2,
+                "auto_start_agent": True,
+                "stop_on_entry": True,
+                "timeout_s": 15.0,
+            })
+            assert st2["state"] == "stopped", st2
+            rc = client.call_tool("run_and_collect", {
+                "probes": [{
+                    "bp": {"file": FAKE_D3D12_CPP, "text": "// COND_LOOP_BP"},
+                    "evaluate": ["i"],
+                    "max_hits": 5,
+                    "callers": 2,
+                }],
+                "timeout_s": 20.0,
+                "then": "continue",
+            })
+            assert rc["total_hits"] == 5, rc
+            vals = [int(row["values"]["i"]) for row in rc["probes"][0]["rows"]]
+            assert vals == [0, 1, 2, 3, 4], vals
+            assert rc.get("exit", {}).get("exit_code") == 0, rc
+            client.call_tool("debug_stop", {"mode": "terminate"})
+    finally:
+        client.close()
+        if wine_proc is not None:
+            try:
+                wine_proc.stop()
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -2673,4 +2867,8 @@ EXTENDED_TESTS = [
      lambda: tc186_hit_count_logpoint_and_bad_condition(wine=True)),
     ("192. [Wine 9.0] [UX] F10 over a call whose callee has a false-condition BP / logpoint",
      lambda: tc187_step_over_call_with_false_condition_bp(wine=True)),
+    ("193. [MCP] Agent drives local session (BpSpec.text, */&/cast, read_memory, run_and_collect, §7.8 bundle)",
+     tc193_mcp_agent_drives_session),
+    ("194. [Wine 9.0] [MCP] Agent drives Wine session (BpSpec.text, */&/cast, read_memory, step)",
+     lambda: tc193_mcp_agent_drives_session(wine=True)),
 ]

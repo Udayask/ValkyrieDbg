@@ -143,6 +143,31 @@ inline bool IsArm64EcIcallCheckThunk(const std::string& funcName) {
            funcName.find("__os_arm64x_dispatch_call_no_redirect") != std::string::npos;
 }
 
+inline std::string Base64Encode(const std::vector<uint8_t>& data) {
+    static constexpr char kTbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= data.size()) {
+        uint32_t n = (static_cast<uint32_t>(data[i]) << 16) | (static_cast<uint32_t>(data[i + 1]) << 8) |
+                     static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTbl[(n >> 18) & 63]);
+        out.push_back(kTbl[(n >> 12) & 63]);
+        out.push_back(kTbl[(n >> 6) & 63]);
+        out.push_back(kTbl[n & 63]);
+        i += 3;
+    }
+    if (i < data.size()) {
+        uint32_t n = static_cast<uint32_t>(data[i]) << 16;
+        if (i + 1 < data.size()) n |= static_cast<uint32_t>(data[i + 1]) << 8;
+        out.push_back(kTbl[(n >> 18) & 63]);
+        out.push_back(kTbl[(n >> 12) & 63]);
+        out.push_back((i + 1 < data.size()) ? kTbl[(n >> 6) & 63] : '=');
+        out.push_back('=');
+    }
+    return out;
+}
+
 } // namespace dap_detail
 
 template <AdapterTraits Traits>
@@ -517,6 +542,8 @@ void DapServerT<Traits>::DispatchDapRequest(const Json& req) {
     else if (cmd == "setExceptionBreakpoints") SendResponse(seq, cmd, true);
     else if (cmd == "configurationDone") HandleConfigurationDone(seq);
     else if (cmd == "threads") HandleThreads(seq);
+    else if (cmd == "modules") HandleModules(seq, args);
+    else if (cmd == "readMemory") HandleReadMemory(seq, args);
     else if (cmd == "stackTrace") HandleStackTrace(seq, args);
     else if (cmd == "scopes") HandleScopes(seq, args);
     else if (cmd == "variables") HandleVariables(seq, args);
@@ -544,6 +571,8 @@ void DapServerT<Traits>::HandleInitialize(int64_t seq, const Json& /*args*/) {
     caps["supportsStepBack"] = false;
     // VS sends `format: {hex: true}` with variables/evaluate (Hexadecimal Display) only when this is advertised.
     caps["supportsValueFormattingOptions"] = true;
+    caps["supportsReadMemoryRequest"] = true;
+    caps["supportsModulesRequest"] = true;
     SendResponse(seq, "initialize", true, caps);
 }
 
@@ -1005,6 +1034,102 @@ void DapServerT<Traits>::HandleThreads(int64_t seq) {
 }
 
 template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleModules(int64_t seq, const Json& args) {
+    int64_t startModule = args.Find("startModule") ? args.Find("startModule")->AsInt(0) : 0;
+    int64_t moduleCount = args.Find("moduleCount") ? args.Find("moduleCount")->AsInt(0) : 0;
+    if (startModule < 0) startModule = 0;
+
+    std::vector<TrackedModule> snap;
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        snap = m_loadedModules;
+    }
+
+    Json arr = Json::MakeArray();
+    const size_t beginIdx = std::min<size_t>(static_cast<size_t>(startModule), snap.size());
+    const size_t endIdx = (moduleCount > 0)
+                              ? std::min<size_t>(beginIdx + static_cast<size_t>(moduleCount), snap.size())
+                              : snap.size();
+    for (size_t i = beginIdx; i < endIdx; ++i) {
+        const auto& tm = snap[i];
+        Json jm = Json::MakeObject();
+        jm["id"] = std::to_string(tm.info.pid) + ":" + dap_detail::Hex64(tm.info.baseAddress);
+        jm["name"] = tm.info.dllName;
+        jm["path"] = tm.info.dllName;
+        jm["addressRange"] = dap_detail::Hex64(tm.info.baseAddress);
+        jm["isUserCode"] = (tm.info.isTarget != 0);
+        jm["pid"] = tm.info.pid;
+        jm["baseAddress"] = dap_detail::Hex64(tm.info.baseAddress);
+        jm["imageSize"] = tm.info.imageSize;
+        if (tm.pdbLoaded) {
+            jm["symbolStatus"] = "matched";
+            jm["symbolFilePath"] = tm.pdbPath;
+        } else if (tm.guidChecked && (!tm.guidMatched || !tm.ageMatched)) {
+            jm["symbolStatus"] = "pdb mismatch (GUID/age)";
+            if (!tm.pdbPath.empty()) jm["symbolFilePath"] = tm.pdbPath;
+            jm["expectedGuid"] = tm.expectedGuid;
+            jm["actualGuid"] = tm.actualGuid;
+            jm["expectedAge"] = tm.expectedAge;
+            jm["actualAge"] = tm.actualAge;
+        } else {
+            jm["symbolStatus"] = "no pdb";
+        }
+        if (!tm.info.pdbPath.empty()) jm["codeViewPdb"] = tm.info.pdbPath;
+        arr.PushBack(std::move(jm));
+    }
+
+    Json body = Json::MakeObject();
+    body["modules"] = std::move(arr);
+    body["totalModules"] = static_cast<int64_t>(snap.size());
+    SendResponse(seq, "modules", true, body);
+}
+
+template <AdapterTraits Traits>
+void DapServerT<Traits>::HandleReadMemory(int64_t seq, const Json& args) {
+    std::string refStr = args.Find("memoryReference") ? args.Find("memoryReference")->AsString() : "";
+    int64_t offset = args.Find("offset") ? args.Find("offset")->AsInt(0) : 0;
+    int64_t countRaw = args.Find("count") ? args.Find("count")->AsInt(0) : 0;
+    if (refStr.empty() || countRaw <= 0) {
+        SendResponse(seq, "readMemory", false, Json::MakeObject(), "Invalid memoryReference or count");
+        return;
+    }
+    const uint32_t count = static_cast<uint32_t>(std::min<int64_t>(countRaw, 65536));
+    char* endp = nullptr;
+    uint64_t baseAddr = std::strtoull(refStr.c_str(), &endp, 0);
+    if (!endp || *endp != '\0') {
+        SendResponse(seq, "readMemory", false, Json::MakeObject(), "Could not parse memoryReference: " + refStr);
+        return;
+    }
+    const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(baseAddr) + offset);
+    uint32_t pid = 0;
+    if (const Json* p = args.Find("pid"); p && p->IsNumber()) {
+        pid = static_cast<uint32_t>(p->AsInt(0));
+    }
+    if (pid == 0) {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        pid = m_lastStoppedPid;
+    }
+    if (pid == 0) {
+        SendResponse(seq, "readMemory", false, Json::MakeObject(), "No active process for readMemory");
+        return;
+    }
+
+    std::vector<uint8_t> data;
+    bool ok = m_client->ReadMemory(pid, addr, count, data);
+    if (!ok && data.empty()) {
+        SendResponse(seq, "readMemory", false, Json::MakeObject(),
+                     "Unreadable memory at " + dap_detail::Hex64(addr));
+        return;
+    }
+
+    Json body = Json::MakeObject();
+    body["address"] = dap_detail::Hex64(addr);
+    body["unreadableBytes"] = static_cast<int64_t>(count > data.size() ? count - data.size() : 0);
+    body["data"] = dap_detail::Base64Encode(data);
+    SendResponse(seq, "readMemory", true, body);
+}
+
+template <AdapterTraits Traits>
 void DapServerT<Traits>::HandleStackTrace(int64_t seq, const Json& args) {
     uint32_t tid = static_cast<uint32_t>(args.Find("threadId") ? args.Find("threadId")->AsInt(0) : 0);
     int maxFrames = static_cast<int>(args.Find("levels") ? args.Find("levels")->AsInt(20) : 20);
@@ -1152,6 +1277,7 @@ void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
         jv["value"] = v.value;
         jv["type"] = v.typeName;
         jv["variablesReference"] = v.variablesReference;
+        if (v.address != 0) jv["memoryReference"] = dap_detail::Hex64(v.address);
         varsArr.PushBack(std::move(jv));
     };
 
@@ -1249,6 +1375,7 @@ void DapServerT<Traits>::HandleEvaluate(int64_t seq, const Json& args) {
     body["result"] = res.value;
     body["type"] = res.typeName;
     body["variablesReference"] = res.variablesReference;
+    if (res.address != 0) body["memoryReference"] = dap_detail::Hex64(res.address);
     SendResponse(seq, "evaluate", true, body);
 }
 
@@ -1562,6 +1689,26 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
         if (r.ReadModuleInfo(mod)) {
             PdbLoadReport rep{};
             bool pdbLoaded = m_symbols.OnModuleLoad(mod, MakeReadMemForPid(mod.pid), &rep);
+            {
+                std::lock_guard<std::mutex> lk(m_stateMtx);
+                TrackedModule tm{};
+                tm.info = mod;
+                tm.pdbLoaded = pdbLoaded;
+                tm.pdbPath = rep.resolvedPdbPath;
+                tm.guidChecked = rep.guidChecked;
+                tm.guidMatched = rep.guidMatched;
+                tm.ageMatched = rep.ageMatched;
+                tm.expectedGuid = rep.expectedGuid;
+                tm.actualGuid = rep.actualGuid;
+                tm.expectedAge = rep.expectedAge;
+                tm.actualAge = rep.actualAge;
+                tm.rejectedPdbs = rep.rejectedPdbs;
+                auto it = std::find_if(m_loadedModules.begin(), m_loadedModules.end(), [&](const TrackedModule& x) {
+                    return x.info.pid == mod.pid && x.info.baseAddress == mod.baseAddress;
+                });
+                if (it != m_loadedModules.end()) *it = std::move(tm);
+                else m_loadedModules.push_back(std::move(tm));
+            }
             if (m_diag.IsEnabled() && (mod.isTarget || m_diag.IsVerbose())) {
                 Json d = Json::MakeObject();
                 d["pid"] = mod.pid;
@@ -1626,6 +1773,12 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
 
             // Reset breakpoints bound inside the unloaded DLL so reloading re-binds them cleanly!
             std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_loadedModules.erase(
+                std::remove_if(m_loadedModules.begin(), m_loadedModules.end(),
+                               [&](const TrackedModule& x) {
+                                   return x.info.pid == pid && x.info.baseAddress == base;
+                               }),
+                m_loadedModules.end());
             // The agent purged the one-shot stopOnEntry BP with the module; forget it too so the next
             // target image (e.g. the real child after a transient mapping in the launcher) gets armed.
             if (m_entryBpAddr != 0 && m_entryBpPid == pid &&
