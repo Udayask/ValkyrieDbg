@@ -223,7 +223,7 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 
 ## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — proposed, for review
 
-Status: design only, nothing implemented yet. Review it against the code before implementation starts. §7.6 lists the assumptions most worth verifying.
+Status: design only, nothing implemented yet. Review it against the code before implementation starts. §7.6 lists the assumptions most worth verifying. §7.7 records the first real agent-driven debugging session (2026-12) and the changes it calls for; those changes are folded into §7.3 and marked **(§7.7)**.
 
 ### 7.1 Context
 ValkyrieDbg already runs headless:
@@ -242,14 +242,19 @@ Constraints:
 - **DAP requests handled** (`adapter/dap_server.inl` `DispatchDapRequest`): initialize, launch, attach, setBreakpoints, setFunctionBreakpoints, setExceptionBreakpoints (no-op), configurationDone, threads, stackTrace, scopes, variables, evaluate, continue, next, stepIn, stepOut, pause, terminate, disconnect.
   - There is **no** `readMemory` / `disassemble`.
   - Anything unknown gets an empty success response.
+  - Since v1.0.11 (§10.3), `setBreakpoints` / `setFunctionBreakpoints` take `condition`, `hitCondition` and `logMessage`.
 - **Launch/attach arguments** (`HandleLaunchOrAttach`): `program, args, cwd, host, port, autoStartAgent, agentPath, targetDlls, symbolPaths, followChildren, stopOnEntry, processId`.
 - **Scopes:** each frame has `Locals` and `Registers` (named `Registers (ARM64EC)` for native frames).
 - **`evaluate`** needs a `frameId`. It supports chained paths: `var`, `a.b`, `p->m`, `arr[i]`, implicit `this->member`, globals and statics, and STL `vec[i]` (`SymbolManager::EvaluateExpression`, `adapter/dia_symbols.cpp`).
+  - `std::atomic<T>` values are pretty-printed (`dia_symbols.cpp`, `_Storage` / `_My_val`).
+  - There is no unary `*` or `&` and no casts. `*job.syncObj->m_pMirror` failed with "Could not evaluate" in field use (§7.7).
 - **Events emitted:**
   - `stopped`: `reason` = breakpoint / step / exception / pause, plus `threadId`, `description`, `text`.
   - `output`: module loads, the `agent_info` line, debugger-only exceptions.
-  - `exited`, then `terminated`.
+  - `exited` (with `exitCode`, reported as Int32 per B36), then `terminated`.
+  - `breakpoint` with `reason: "changed"` when a breakpoint re-binds (`dap_server.inl`).
   - DAP frame ids and `variablesReference`s are valid only until the next resume.
+- **The on-device agent (`dbg_agent`) reads `OutputDebugString`** (`agent/debug_session.inl`).
 - **`DapClient`** (`tools/e2e_test.py`):
   - Drains the adapter's stdout/stderr on background threads (a CLAUDE.md invariant).
   - `request()` buffers events that arrive while it waits into `self.events`.
@@ -295,10 +300,13 @@ Names are verbs, and descriptions say what blocks and what's destructive.
 
 | Tool | Args (defaults) | Does / returns |
 |---|---|---|
-| `debug_launch` | `program, args=[], cwd="", target_dlls="", symbol_paths=[], host="127.0.0.1", port=47110, auto_start_agent=True, follow_children=True, stop_on_entry=False, breakpoints=[{file,line}], function_breakpoints=[], timeout_s=60` | initialize → launch → wait `initialized` → setBreakpoints / setFunctionBreakpoints → configurationDone → wait for the first stop or exit. Breakpoints go in **before** configurationDone, so an early hit isn't missed. Returns a StopSummary plus the bound breakpoints (verified, actual line). |
+| `debug_launch` | `profile=None, program, args=[], cwd="", target_dlls="", symbol_paths=[], host="127.0.0.1", port=47110, auto_start_agent=True, follow_children=True, stop_on_entry=False, breakpoints=[BpSpec], function_breakpoints=[], timeout_s=60` | initialize → launch → wait `initialized` → setBreakpoints / setFunctionBreakpoints → configurationDone → wait for the first stop or exit. Breakpoints go in **before** configurationDone, so an early hit isn't missed. Returns a StopSummary plus the bound breakpoints (verified, actual line). **(§7.7)** `profile` names an entry in `.valkyrie/profiles.json`; explicit args override it. |
 | `debug_attach` | `process_id, host, port, target_dlls, symbol_paths, breakpoints, timeout_s` | Same as launch, but with attach. |
 | `list_processes` | `host, port` | Remote: runs `dbg_adapter.exe --list-processes --host --port` and parses the JSON. Local without an agent: `tasklist /fo csv`. Optional `name_filter`. |
-| `set_breakpoints` | `file, lines` | Replaces that file's breakpoints (DAP semantics). The server keeps a per-file map so the summary lists all breakpoints. Returns verified and actual lines. |
+| `set_breakpoints` | `file, specs=[BpSpec]` | Replaces that file's breakpoints (DAP semantics). The server keeps a per-file map so the summary lists all breakpoints. Returns verified and actual lines. **(§7.7)** Every unbound breakpoint carries a reason (below). |
+| `run_and_collect` **(§7.7)** | `probes=[{bp: BpSpec, evaluate: [expr], max_hits=20, callers=3}], stop_after_hits=None, timeout_s=60, then="continue"\|"stop"` | One call answers "how often is X hit, and with what values?". On each probe hit the server reads the top frame, evaluates the expressions and the caller chain, then continues. A probe stops collecting at `max_hits` (its breakpoint is removed). The call returns at exit, at `stop_after_hits` total hits, or at the timeout. Returns per-probe rows `{t_ms, thread_id, values, callers}`, hit counts, and an exit summary when the target ends. |
+| `list_modules` **(§7.7)** | `name_filter=None` | For every loaded module: path, base, size, PE timestamp, whether it's in `target_dlls`, and its symbol state (`matched <pdb path>`, `no pdb`, or `pdb mismatch (GUID/age)`). |
+| `read_memory` **(§7.7, moved from phase 2)** | `address \| expression, count=64, frame_index=0` | Hex + ASCII dump. The general fallback when `evaluate` can't express something. Needs the adapter `readMemory` handler. |
 | `set_function_breakpoints` | `names` | Replaces the function breakpoints. |
 | `continue_execution` / `step_over` / `step_in` / `step_out` | `thread_id=None` (the last stop's), `timeout_s` | Blocking; returns a StopSummary, `{"state":"running"}` or `{"state":"exited","exit_code":n}`. |
 | `pause` | `timeout_s` | Blocking. The description warns: on Winlator x64 (FEX), Break All on a thread spinning in emulated code can kill the target. |
@@ -321,16 +329,40 @@ Names are verbs, and descriptions say what blocks and what's destructive.
 ```
 - `source` is a ±3-line excerpt from the local file when it exists. It's only shown for files under the given `symbol_paths`, the cwd, or `--source-root` paths.
 - `new_output` is capped at 20 lines.
+- **(§7.7)** StopSummary also carries:
+  - `t_ms` since launch;
+  - `callers`: the next 3 frames as `function (file:line)`;
+  - `unbound_breakpoints` (with reasons) while any remain unbound.
+- **(§7.7)** The exit summary is `{"state":"exited","exit_code":n,"exit_status":"STATUS_ACCESS_VIOLATION" | "0", "last_exception":{code, function, file, line} | null, "unbound_breakpoints":[...]}`. Termination is a normal result, never an exception: the throwaway script crashed with `RuntimeError` from `wait_event` when the target ended.
+
+**BpSpec (§7.7):** `{file, line? | text?, occurrence=1, condition?, hit_condition?, log_message?}`.
+- `text` binds to the line containing that substring (the `occurrence`-th match). This is `find_line` moved server-side. An agent edits the code it debugs, so line numbers drift between runs while anchor text doesn't.
+- The reply gives the resolved line.
+- `condition` / `hit_condition` / `log_message` pass straight through to the v1.0.11 adapter support (§10.3).
+
+**Unbound-breakpoint reasons (§7.7):** the most expensive failure in field use was a breakpoint that silently stayed "Pending target DLL load". The server combines `breakpoint` events, `output` module-load lines and `list_modules` into one of:
+- `module not loaded yet`;
+- `module loaded, no matching PDB in symbol_paths`;
+- `PDB has no line for this file` (it names the PDB's own source path for that file name, which exposes a worktree mismatch);
+- `no code at line`.
 
 #### Output-size and safety rules
 - Every list is capped (frames, children, output). The cap is reported as `"truncated": true`.
 - No tool sends raw DAP. An `allow_raw_dap` escape hatch is left out on purpose.
 - Kill and terminate happen only through `debug_stop` or the target's own exit. The MCP client's per-tool approval (e.g. Claude Code permissions) can gate `debug_stop`, `pause` and `debug_launch`.
 - The server never starts or kills a Winlator agent. On the phone, the user starts the bootstrap agent inside Winlator; `adb forward` is the user's or VSIX's job. `session_status` explains a failed connect: "agent not reachable at host:port; on Android run adb forward and start dbg_agent.exe inside Winlator".
+- **(§7.7)** The on-device agent is shared with the user's VS session.
+  - A connect refused because another client holds the agent is reported as `agent busy (another client connected)`, not as "not reachable".
+  - When the MCP server's stdin closes (the client exits or is killed), it runs `debug_stop("terminate")` first, so a target is never left stopped at a breakpoint and the agent stays usable.
+
+#### Adapter changes needed (small, separate change; promoted from phase 2 by §7.7)
+- **Adapter `readMemory`** (standard DAP; `memoryReference` + `offset` + `count` → base64). It's a small handler in `dap_server.inl` using `m_client->ReadMemory`, plus `supportsReadMemoryRequest` in initialize. It backs `read_memory` and gives VS a Memory window.
+- **Evaluator:** unary `*` and `&`, and C casts to pointer types (`(Foo*)0x1234`), in `EvaluateExpression`. `cond_expr.hpp` already parses unary operators, so the grammar can be shared.
+- **Module symbol state:** expose per-module PDB match status (path, GUID/age match) for `list_modules`, e.g. as a structured `output` line at module load or through the DAP `modules` request.
 
 #### Phase 2 (optional, separate change)
-- **Adapter `readMemory`** (standard DAP; `memoryReference` + `offset` + `count` → base64). It would be a small handler in `dap_server.inl` using `m_client->ReadMemory`, plus `supportsReadMemoryRequest` in initialize. It would back a `read_memory(address, count)` tool and give VS a Memory window.
-- **`run_to_line(file, line)`:** a temporary breakpoint plus continue, then the breakpoint is removed.
+- **`run_to_line(file, line | text)`:** a temporary breakpoint plus continue, then the breakpoint is removed.
+- **Worktree binding:** when a breakpoint's file isn't in the PDB but a PDB source path ends with the same relative path (e.g. `direct3d\dx_layers\d3d12\d3d12\Foo.cpp` in another git worktree), bind to it with a `bound via path suffix: <pdb path>` note.
 
 ### 7.4 Files
 - **New:**
@@ -342,6 +374,9 @@ Names are verbs, and descriptions say what blocks and what's destructive.
   - `CLAUDE.md`: short "Agentic debugging (MCP)" paragraph;
   - `HANDOFF.md`: file map and §6 note;
   - `vsix/README.txt`: optional one-liner.
+  - **(§7.7, P1)** `adapter/dap_server.inl`: `readMemory`, plus module symbol state.
+  - **(§7.7, P1)** `adapter/dia_symbols.cpp`: unary `*` / `&` and pointer casts in `EvaluateExpression`.
+  - **(§7.7, P1)** `tests/unit_tests.cpp`: evaluator and `readMemory` cases.
 - **Reused:**
   - `DapClient`, `find_line`, `to_wine_z_path` (`tools/e2e_test.py`);
   - `wine_target` path and host helpers for the Android case (`tools/wine_target.py`);
@@ -363,7 +398,12 @@ Names are verbs, and descriptions say what blocks and what's destructive.
    - `--tier smoke`;
    - `--tier core` locally (forwards removed);
    - `--tier wine-ec --jobs 1` on the phone.
-5. **Manual:** register with Claude Code. Ask "launch test_host with fake_d3d12, stop in DrawInstanced, tell me vertexCount, step twice, then terminate", and check that the transcript uses the tools rather than scripts. Repeat with Gemini CLI.
+5. **(§7.7) New-tool cases:**
+   - `run_and_collect` on `test_host --cond-loop` with a `text`-anchored probe in `FakeCondLoop` evaluating the loop variable: `max_hits=5` returns 5 rows with increasing values and `t_ms`, and the target then runs to `exited` with `exit_code 0`.
+   - Stale symbols: launch with `symbol_paths` pointing at a PDB from a different build of `fake_d3d12`. `list_modules` reports `pdb mismatch`, and the breakpoint's unbound reason says so.
+   - Crash exit: a `test_host` mode that faults (add one if none exists) gives `exit_status` / `last_exception` with the faulting function and line.
+   - `read_memory` of a known buffer matches its contents. `evaluate("*p")` on a pointer local works.
+6. **Manual:** register with Claude Code. Ask "launch test_host with fake_d3d12, stop in DrawInstanced, tell me vertexCount, step twice, then terminate", and check that the transcript uses the tools rather than scripts. Repeat with Gemini CLI.
 
 ### 7.6 Points to corroborate (for the reviewer)
 1. **FastMCP and blocking tools:** sync tool functions in FastMCP 1.28 (does it run them in a worker thread or on the event loop?). Long blocking waits (up to 600 s) mustn't stall the stdio transport or trip client-side timeouts. If they would, should run-control tools be `async` with `anyio.to_thread.run_sync`?
@@ -373,6 +413,136 @@ Names are verbs, and descriptions say what blocks and what's destructive.
 5. **Source excerpts:** serving them from local files only under the given roots is enough of a guard against reading arbitrary files.
 6. **Scope:** is one session at a time enough for real use (one game, several processes via `followChildren`), or are concurrent sessions on different ports needed?
 7. **Anything the adapter emits** that this summary would hide but an agent needs (e.g. `breakpoint` "changed" events after a DLL reload re-binds breakpoints).
+8. **(§7.7) Client limits:**
+   - Claude Code's MCP tool-call timeout, believed to be the `MCP_TOOL_TIMEOUT` env var: check the name and the default. The cap on `timeout_s` must stay below it, so long runs return `running` rather than a client-side error.
+   - The MCP output-size warning threshold (believed to be `MAX_MCP_OUTPUT_TOKENS`). `run_and_collect` must stay well under it, using row caps plus per-expression summaries (count, distinct values, first/last).
+9. **(§7.7) `run_and_collect` cost:** each hit is a stop/evaluate/continue round trip of a few ms on the phone (§10.3 cost note), plus one `evaluate` per expression. Check whether evaluating many expressions per hit should be batched into one adapter call.
+10. **(§7.7) Plugin packaging:**
+    - the plugin manifest and `.mcp.json` schema;
+    - `${CLAUDE_PLUGIN_ROOT}` expansion in the MCP command on Windows;
+    - whether plugins can ship permission rules;
+    - whether to bundle `dbg_adapter.exe` or have a setup skill configure its path.
+
+### 7.7 Field use: what an AI agent needs (2026-12)
+
+#### What happened
+Claude Code debugged the d3druntime D3D12 layer on the phone with no MCP server, through a throwaway `DapClient` script of about 120 lines (`valk_scope_dbg.py`, kept outside this repo).
+- **Target:** `SimpleTri12.exe -f=N` under Winlator, with `targetDlls = d3d12.dll,dxgi.dll,asynclogger.dll`, `autoStartAgent=false` and `followChildren=true`.
+- **Outcome:**
+  - It showed that the layer's fence publishing worked: fence-create, signal and completion breakpoints, with values evaluated at each hit.
+  - It found that the UMD's GPU Scope log stayed empty because the UMD device was never destroyed.
+  - It verified the fix: a breakpoint on `pfnDestroyDevice` was hit from `~MyD3D12Device`.
+
+The debugger was decisive. The friction, roughly in order of time lost:
+
+| # | Friction in field use | Change (where) |
+|---|---|---|
+| 1 | Each question needed a script edit plus a full relaunch (launch, symbol load, run), about 30–60 s, even to add one expression. | The live session itself (§7.3). This confirms the core design. |
+| 2 | The script always had the same shape: per breakpoint an anchor, a hit cap and a list of expressions, auto-continue, then a table of hits with time, thread and callers. Doing that through `continue` + `evaluate` tools would take hundreds of tool calls. | `run_and_collect` (§7.3). |
+| 3 | Line numbers drifted while the agent edited the code it was debugging. The script anchored breakpoints on source text through `find_line`. | `BpSpec.text` (§7.3). |
+| 4 | **Stale binary on the device.** An `adb push` silently went nowhere (Git Bash rewrote `/sdcard/...` into a Windows path), so the old `d3d12.dll` ran. The breakpoint sat at "Pending target DLL load" and never bound. A run was wasted before comparing md5s exposed it. | `list_modules` with PDB match state; unbound-breakpoint reasons in every summary (§7.3). |
+| 5 | The script crashed with `RuntimeError` from `wait_event` when the target ended. For teardown work the real question was "did it exit cleanly or crash?", and that had to be inferred from logs. | Exit summary with `exit_status` and `last_exception` (§7.3). |
+| 6 | `evaluate("*job.syncObj->m_pMirror")` failed; there is no unary `*`, no `&` and no casts. | Evaluator change and `read_memory` (§7.3, adapter changes). |
+| 7 | The UMD (`qcdx12arm64xum.dll`) on the device had no matching PDB anywhere, so the UMD side couldn't be broken into. | `list_modules` reports it up front. The agent then asks the user for the PDB instead of finding out by trial. |
+| 8 | The same source file exists in several git worktrees, and a breakpoint only binds for the worktree the PDB was built from. Switching was done with an env var. | The unbound reason names the PDB's own path. Optional suffix binding (phase 2). |
+| 9 | The same launch block was repeated every run: program, cwd, args, target DLLs, symbol paths, host, port and flags. | Launch profiles (below). |
+| 10 | The user and the agent took turns on the same on-device agent, VS first, then the script. | `agent busy` diagnosis; terminate on server exit (§7.3 safety rules). |
+| 11 | Hit times and threads mattered: the last-frame data was lost to a parse thread killed at process exit. | `t_ms`, `thread_id` and `callers` in summaries and rows (§7.3). |
+
+#### Launch profiles
+`.valkyrie/profiles.json` lives in the repo that is being debugged, not in this repo, so each project keeps its own. Example:
+```json
+{"simpletri12-android": {
+   "program": "f:\\test\\SimpleTri12.exe", "cwd": "f:\\test\\", "args": ["-f=1"],
+   "host": "127.0.0.1", "port": 47110, "auto_start_agent": false, "follow_children": true,
+   "target_dlls": "d3d12.dll,dxgi.dll,asynclogger.dll",
+   "symbol_paths": ["${worktree}\\direct3d\\dx_layers\\d3d12\\ARM64EC\\Debug-Android.Developer"]}}
+```
+- `${worktree}` is the MCP client's working directory, or an explicit `worktree` argument. One profile then serves every git worktree.
+- `debug_launch(profile="simpletri12-android", args=["-f=3"])` overrides single fields.
+- A server option `--profiles <path>` adds a user-level file.
+
+#### What the agent supplies per investigation
+To be written into the CLAUDE.md "Agentic debugging (MCP)" paragraph and the tool descriptions, so that any agent follows it:
+1. **Build, deploy, verify.**
+   - Deploy the exact build whose PDBs are in `symbol_paths`.
+   - After `debug_launch`, call `list_modules(name_filter=<target dlls>)`.
+   - Don't trust a run whose target module isn't `matched`.
+2. **Anchor breakpoints on text, not line numbers.** Re-anchor after every code edit.
+3. **Pick the tool by question.**
+   - "Is X reached, how often, with what values?" → `run_and_collect`.
+   - "Why does control go there?" → launch with a breakpoint, then `step_*`, `get_locals` and `evaluate`.
+   - Reach for `pause` last; on FEX it is unsafe.
+4. **Bound every run:**
+   - a frame/loop count in the target's args, e.g. `-f=N`;
+   - a `timeout_s`;
+   - `max_hits` on every probe in hot code.
+5. **Clean up.** End with `debug_stop("terminate")` and leave the on-device agent running for the user.
+
+#### Host (Claude Code) setup
+- **Register the server at user scope,** not in this repo's `.mcp.json`. The agent works in the target's repo (d3druntime), so a project-scoped registration here isn't visible to it:
+  ```
+  claude mcp add --scope user valkyrie -- python C:\Work2\Debugger\ValkyrieDbg\tools\valkyrie_mcp.py
+  ```
+  Keep `.mcp.json` here for working on ValkyrieDbg itself.
+- **Permissions.** Allow-list the read-only tools so a session isn't a prompt per step:
+  - `get_stack`, `get_locals`, `get_registers`, `evaluate`, `read_memory`;
+  - `list_threads`, `list_modules`, `list_processes`;
+  - `get_output`, `session_status`, `wait_for_stop`.
+  
+  Leave `debug_launch`, `debug_attach`, `pause` and `debug_stop` to the user's permission mode. `run_and_collect` and the step tools resume the target but only inside a session the user already approved; they can go either way.
+- **Timeouts and output size:** see §7.6 item 8.
+
+#### Packaging as a Claude Code plugin (replaces the manual setup above once it works)
+The manual `claude mcp add` works only on the machine where it was typed. The agent also still has to be told the workflow (§7.7 "What the agent supplies") through each target repo's CLAUDE.md. A plugin ships both, versioned with the debugger, as one install, the same way the existing `dxlayers-build` / `dxlayers-debug` plugins do.
+
+**Why this split** (token cost per mechanism):
+- MCP server: the session stays alive and results are compact. Only the tool names sit in context until the tools are used.
+- Skill: only its one-line description sits in context until it is invoked.
+- Bash + script: no standing cost, but no session survives between calls.
+
+  In the field session, the script relaunched the target for every experiment and returned raw DAP output.
+
+**Proposed layout** (`plugin/` in this repo, or a separate marketplace repo):
+```
+valkyrie-debug/
+  .claude-plugin/plugin.json      name, version (track the VSIX version), description
+  .mcp.json                       "valkyrie": python ${CLAUDE_PLUGIN_ROOT}/tools/valkyrie_mcp.py --adapter <path>
+  skills/valkyrie-debug/SKILL.md  the §7.7 workflow: list_modules/matched check, text-anchored BpSpecs,
+                                  run_and_collect vs. step, bounded runs, evaluator limits, debug_stop
+  skills/valkyrie-debug/setup.md  first-run: adapter path, adb serial, `adb forward tcp:47110`, profiles file
+  hooks/hooks.json                optional PreToolUse on mcp__valkyrie__debug_launch: check the adb forward
+                                  exists (`adb forward --list`), so a missing forward is reported before a launch
+```
+- **Adapter path.** The MCP server needs `dbg_adapter.exe`. Either:
+  - the plugin bundles a built copy, giving one version for adapter and server; or
+  - a `setup` skill writes a machine-local config, as `dxlayers-build:setup` does.
+
+  Bundling is simpler for users. A local config suits working on the adapter itself.
+- **Tool descriptions plus the skill replace the CLAUDE.md paragraph.** Target repos then need no ValkyrieDbg-specific text.
+
+**To corroborate before relying on it:**
+- the exact plugin manifest and `.mcp.json` schema;
+- that `${CLAUDE_PLUGIN_ROOT}` is expanded in a plugin's MCP server command on Windows;
+- whether a plugin can ship the permissions allowlist above. If it can't, the allowlist remains a one-time `settings.json` step, which the setup skill can do.
+
+#### Priorities
+- **P0** (makes the field session a handful of tool calls):
+  - the live session and core tools (§7.3);
+  - `run_and_collect`;
+  - `BpSpec.text`;
+  - unbound-breakpoint reasons;
+  - the exit summary.
+- **P1:**
+  - `list_modules` with PDB match state, plus the adapter symbol-state change;
+  - adapter `readMemory` and `read_memory`;
+  - unary `*` / `&` and pointer casts in the evaluator;
+  - launch profiles.
+- **P2:**
+  - worktree suffix binding;
+  - `agent busy` diagnosis;
+  - `run_to_line`;
+  - plugin packaging. Do it once the P0 tool surface is stable, so the skill text doesn't churn.
 
 ---
 
