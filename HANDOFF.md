@@ -12,8 +12,8 @@
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
 - **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.13) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 195 core cases, 1,802 matrix cases, 51 in-memory C++20 unit tests (~3 s)**
-  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (195), `wine` (41), `soak` (8), `matrix` (1,802), `full` (1,997), `wine-ec` (3 × wine on the phone).
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 196 core cases, 1,802 matrix cases, 52 in-memory C++20 unit tests (~3 s)**
+  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (196), `wine` (41), `soak` (8), `matrix` (1,802), `full` (1,998), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
@@ -209,16 +209,16 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 6. **Phone flakes without a root cause:** case 151 "agent failed to listen" (port 47263, twice) and case 159 "Timed out waiting for terminated" (once); both passed on reruns (151 4/4, 159 6/6). Don't add them to `ANDROID_KNOWN_FAILURES` until the cause is understood.
 7. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
 8. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
-9. ~~**Agentic debugging (MCP server):**~~ **P0 + P1 + §7.8 implemented** (`90c55e6`; verified locally and on the phone, with the fixes and open items listed in §7; `tools/valkyrie_mcp.py`, `tools/replay_dap.py`, DAP `readMemory`/`modules`, evaluator `*`/`&`/casts, cases 193–194, unit test 47). Remaining: P2 (worktree suffix binding, `run_to_line`, Claude Code plugin packaging). The Wine case 194 passes on the phone in all three `wine-ec` combinations.
+9. ~~**Agentic debugging (MCP server):**~~ **P0 + P1 + P2 + §7.8 implemented** (`90c55e6`, `b2eb01d`, and P2 follow-up; verified locally, on WSL2 Wine, and on the phone, with open items listed in §7; `tools/valkyrie_mcp.py`, `tools/replay_dap.py`, DAP `readMemory`/`modules`, worktree path-suffix BP binding, `run_to_line`, evaluator `*`/`&`/casts, Claude Code plugin `plugin/valkyrie-debug/`, cases 193–195, unit tests 47 & 52). The Wine case 194 passes on the phone in all three `wine-ec` combinations.
 10. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** **§8.8 Step 1 (x64 core) done** (`valk_symbols` static library, `profiler/` core + Firefox/summary exporters + `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50, draft Protocol v5 spec below). Waiting on Phase 0 phone spikes (§8.7) before freezing Protocol v5 (`kProtocolVersion` remains `4`).
 11. ~~**B47: the DAP session doesn't end when the agent connection is lost**~~ Done (§9, §4 item 39). The phone repro (Break All → `adb reboot`) hasn't been run yet.
 12. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done (§10). Wine cases 188–192 pass on the phone in all three `--tier wine-ec` combinations (2026-12-21, after `90c55e6`). Still to try in VS on the real Adreno `d3d12.dll`.
 
 ---
 
-## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — P0 + P1 + §7.8 implemented
+## 7. Next: agentic debugging via MCP (`tools/valkyrie_mcp.py`) — P0 + P1 + P2 + §7.8 implemented
 
-Status: **P0 + P1 + §7.8 implemented and verified** (`90c55e6`; Windows case 193 and unit test 47; Gemini reported the Wine case 194 passing on its machine). Includes FastMCP (`async` + `anyio.to_thread.run_sync`) with a zero-dependency pure-stdlib JSON-RPC 2.0 MCP stdio fallback, DAP `readMemory` + `modules` (PDB match state), unary `*`/`&` and C pointer casts in `EvaluateExpression`, `run_and_collect`, `BpSpec.text`, launch profiles (`.valkyrie/profiles.json`), §7.8 issue bundles (`report_debugger_issue` / `list_debugger_issues` + `analyze_log.py` bundle support), and `tools/replay_dap.py`. Remaining: P2 (worktree suffix binding, `run_to_line`, plugin packaging).
+Status: **P0 + P1 + P2 + §7.8 implemented and verified** (`90c55e6`, `b2eb01d`, and P2 follow-up; Windows + WSL2 Wine cases 193–195, unit tests 47 & 52). Includes FastMCP (`async` + `anyio.to_thread.run_sync`) with a zero-dependency pure-stdlib JSON-RPC 2.0 MCP stdio fallback, DAP `readMemory` + `modules` (PDB match state), worktree path-suffix BP binding (`CountMatchingPathSuffixComponents` + `"bound via path suffix: <pdb path>"`), `run_to_line`, unary `*`/`&` and C pointer casts in `EvaluateExpression`, `run_and_collect`, `BpSpec.text`, launch profiles (`.valkyrie/profiles.json`), §7.8 issue bundles (`report_debugger_issue` / `list_debugger_issues` + `analyze_log.py` bundle support + auto-reports on adapter crash & B47 lost agent), `tools/replay_dap.py` (`--port` override + live `threadId` remapping), and the Claude Code plugin package (`plugin/valkyrie-debug/`).
 
 **Verification of `90c55e6` (ARM64 side).** Phone `--tier wine-ec --jobs 1` (2026-12-21): all three combinations OK (x64/x64 35 pass + 6 XFAIL + case 64 XPASS; arm64ec/x64 34 + 7 XFAIL; arm64ec/arm64ec 38 + 3 XFAIL), including 188–192 and the MCP Wine case 194. Locally, case 193 passes, and now runs the same session through the stdlib server and through FastMCP (the `.mcp.json` default). Fixed after review:
 - FastMCP mode crashed on the first `tools/list` with mcp 1.28 (string annotations under `from __future__ import annotations`, and a `Dict` return annotation that turned on structured output); error results now carry `isError`.
@@ -230,11 +230,11 @@ Status: **P0 + P1 + §7.8 implemented and verified** (`90c55e6`; Windows case 19
 - Condition grammar: unary `*` / `&` on names now works in breakpoint conditions (`*p == 3`, `*&i == 5`); C casts stay watch/hover only.
 
 Still open:
-- A tool whose DAP request triggers an auto issue returns only `{"error": ...}`, without the `debugger_issue` field §7.8 promises.
+- ~~A tool whose DAP request triggers an auto issue returns only `{"error": ...}`, without the `debugger_issue` field §7.8 promises.~~ Fixed (`_AdapterFaultError` returns `debugger_issue` in both stdlib and FastMCP modes; verified in Case 195).
 - §7.8 detections not implemented: auto-filing on DAP error responses, scanning flight-recorder `err`/`warn` records, post-stop invariant checks (a stub). The Android bundle captures only `ps`, not `/proc/<pid>/task/*/{wchan,syscall}`; `stop.json` has no locals/registers.
 - The flight-log copy in a bundle isn't flushed first (close the adapter's stdin) and falls back to the newest `session_*.jsonl`, which may be the user's VS session.
 - Unbound-reason diagnosis falls back to all modules when the target DLL isn't loaded yet, so it says "no matching PDB (ntdll…)" instead of "module not loaded yet".
-- `tools/replay_dap.py` can't get past the first stop: it replays recorded `threadId`/`frameId`/`variablesReference` values (they differ per run) and aborts on the first failed request.
+- `tools/replay_dap.py`: live `threadId` remapping and `--port` override added (verified in Case 195); `frameId`/`variablesReference` remapping and non-fatal error continuation still open.
 - Cleanup gaps: in FastMCP mode `cleanup_on_exit` waits for an in-flight wait (up to 600 s); `debug_attach` detaches a previous *launch* session, leaving its target running.
 
 ### 7.1 Context
@@ -892,7 +892,7 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
    - aggregation math (self/total, derived metrics)
    - Firefox export schema sanity
    - `ProfilerSessionT` sampling, suspend/resume balance, and batching
-3. **Python cases 195+** (193/194 are reserved for §7), in a new `prof` tier:
+3. **Python cases 196+** (193–195 are §7 MCP), in a new `prof` tier:
    - **Windows x64 and WSL Wine** (timer sampler):
      - `ProfHotA`/`ProfHotB` is within ±10% of 3:1.
      - The hot line resolves to the right source line.

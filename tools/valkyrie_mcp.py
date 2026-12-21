@@ -152,6 +152,14 @@ def _truncate_str(s: str, limit: int = 200) -> Tuple[str, bool]:
     return s[:limit] + "...", True
 
 
+class _AdapterFaultError(RuntimeError):
+    """Raised when dbg_adapter.exe crashes or times out and an auto issue bundle has been filed."""
+
+    def __init__(self, message: str, issue: Dict[str, Any]) -> None:
+        super().__init__(message)
+        self.issue = issue
+
+
 class ValkyrieMcpSession:
     """Thread-safe single live debug session backed by dbg_adapter.exe over stdio DAP."""
 
@@ -293,23 +301,35 @@ class ValkyrieMcpSession:
         try:
             resp = self._dap.request(command, arguments, timeout=timeout)
         except TimeoutError as ex:
-            self._auto_file_issue(
+            issue = self._auto_file_issue(
                 summary=f"DAP request '{command}' timed out after {timeout}s",
                 expected=f"DAP response for {command}",
                 observed=str(ex),
                 suspect_hint=command,
             )
+            raise _AdapterFaultError(str(ex), issue) from ex
+        except (OSError, BrokenPipeError) as ex:
+            if self._state in ("stopped", "running", "starting"):
+                self._state = "exited"
+                issue = self._auto_file_issue(
+                    summary=f"dbg_adapter.exe exited unexpectedly during '{command}'",
+                    expected=f"DAP response for {command}",
+                    observed=f"{type(ex).__name__}: {ex}",
+                    suspect_hint="connection",
+                )
+                raise _AdapterFaultError(str(ex), issue) from ex
             raise
         except RuntimeError as ex:
             msg = str(ex)
             if "EOF from dbg_adapter.exe" in msg and self._state in ("stopped", "running", "starting"):
                 self._state = "exited"
-                self._auto_file_issue(
+                issue = self._auto_file_issue(
                     summary=f"dbg_adapter.exe exited unexpectedly during '{command}'",
                     expected=f"DAP response for {command}",
                     observed=msg,
                     suspect_hint="connection",
                 )
+                raise _AdapterFaultError(msg, issue) from ex
             raise
         return resp
 
@@ -473,7 +493,7 @@ class ValkyrieMcpSession:
 
         return summary
 
-    def _build_exit_summary(self) -> Dict[str, Any]:
+    def _build_exit_summary(self, file_b47: bool = True) -> Dict[str, Any]:
         if self._state == "exited" and self._last_exit_summary is not None:
             return dict(self._last_exit_summary)  # already ended: don't re-file the same auto issue
         self._state = "exited"
@@ -490,7 +510,7 @@ class ValkyrieMcpSession:
         unbound = self._collect_unbound_breakpoints([])
         if unbound:
             res["unbound_breakpoints"] = unbound
-        if self._saw_connection_lost and not self._saw_exited_event:
+        if file_b47 and (self._saw_connection_lost or not self._saw_exited_event):
             issue = self._auto_file_issue(
                 summary="Lost connection to dbg_agent while session was live (B47)",
                 expected="Target runs to normal exit or user debug_stop",
@@ -566,7 +586,7 @@ class ValkyrieMcpSession:
                         observed=str(ex),
                         suspect_hint="connection",
                     )
-                    res = self._build_exit_summary()
+                    res = self._build_exit_summary(file_b47=False)
                     res["debugger_issue"] = issue
                     self._last_exit_summary = res
                     return res
@@ -1393,6 +1413,52 @@ class ValkyrieMcpSession:
     def continue_execution(self, thread_id: Optional[int] = None, timeout_s: float = 30.0) -> Dict[str, Any]:
         return self._run_control("continue", thread_id, timeout_s)
 
+    def run_to_line(
+        self,
+        file: str,
+        line: Optional[int] = None,
+        text: Optional[str] = None,
+        occurrence: int = 1,
+        timeout_s: float = 30.0,
+    ) -> Dict[str, Any]:
+        """§7.7 P2: Run to a source line (or text anchor) via a temporary breakpoint, restoring prior file BPs."""
+        with self._lock:
+            if not self._dap:
+                return {"error": "No active debug session"}
+            target_line = line
+            if target_line is None and text:
+                target_line, err = _resolve_text_anchor(file, str(text), int(occurrence or 1))
+                if err:
+                    return {"error": err}
+            if not target_line or int(target_line) <= 0:
+                return {"error": "run_to_line requires line or text"}
+            target_line = int(target_line)
+
+            key = _norm_path(file)
+            prev_rec = self._bp_map.get(key)
+            prev_specs: List[Dict[str, Any]] = list(prev_rec["specs"]) if prev_rec else []
+            had_same_line = any(int(sp.get("line") or 0) == target_line for sp in prev_specs)
+            merged_specs = list(prev_specs)
+            if not had_same_line:
+                merged_specs.append({"line": target_line})
+
+            self._apply_breakpoints_for_file(file, merged_specs)
+            try:
+                tid = self._last_thread_id or 0
+                self._clear_stop_cache()
+                self._dap_request("continue", {"threadId": tid}, timeout=15.0)
+                self._state = "running"
+                res = self._wait_control_event(timeout_s)
+            finally:
+                if not had_same_line and self._dap is not None and self._state != "exited":
+                    try:
+                        self._apply_breakpoints_for_file(file, prev_specs)
+                    except Exception:
+                        pass
+
+            self._record_tool_call("run_to_line", {"file": file, "line": target_line}, res)
+            return res
+
     def step_over(self, thread_id: Optional[int] = None, timeout_s: float = 30.0) -> Dict[str, Any]:
         return self._run_control("next", thread_id, timeout_s)
 
@@ -1505,6 +1571,8 @@ class ValkyrieMcpSession:
             fid = self._last_frames[frame_index]["id"]
             try:
                 resp = self._dap_request("evaluate", {"frameId": fid, "expression": expression}, timeout=10.0)
+            except _AdapterFaultError as ex:
+                return {"state": self._state, "error": str(ex), "debugger_issue": ex.issue}
             except RuntimeError as ex:
                 return {"error": str(ex)}
             body = resp.get("body") or {}
@@ -1553,6 +1621,7 @@ class ValkyrieMcpSession:
             res: Dict[str, Any] = {
                 "state": self._state,
                 "adapter_path": self.adapter_path,
+                "adapter_pid": self._adapter_pid,
                 "agent_info": self._agent_info_line,
                 "log_dir": self.log_dir,
                 "issues_dir": self.issues_dir,
@@ -1792,6 +1861,22 @@ def _build_tool_specs(sess: ValkyrieMcpSession) -> List[Tuple[str, str, Callable
             {"type": "object", "properties": {"thread_id": {"type": ["integer", "null"]}, "timeout_s": {"type": "number"}}},
         ),
         (
+            "run_to_line",
+            "Blocking: run to a specific source line (or text anchor) using a temporary breakpoint, restoring prior breakpoints for that file.",
+            sess.run_to_line,
+            {
+                "type": "object",
+                "required": ["file"],
+                "properties": {
+                    "file": {"type": "string"},
+                    "line": {"type": ["integer", "null"]},
+                    "text": {"type": ["string", "null"]},
+                    "occurrence": {"type": "integer"},
+                    "timeout_s": {"type": "number"},
+                },
+            },
+        ),
+        (
             "step_over",
             "Blocking: F10 source-level step over and wait for next stop.",
             sess.step_over,
@@ -1998,6 +2083,19 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
                         "isError": is_err,
                     },
                 })
+            except _AdapterFaultError as ex:
+                write_msg({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({
+                            "state": sess._state,
+                            "error": str(ex),
+                            "debugger_issue": ex.issue,
+                        })}],
+                        "isError": True,
+                    },
+                })
             except Exception as ex:
                 write_msg({
                     "jsonrpc": "2.0",
@@ -2032,7 +2130,13 @@ def _run_fastmcp(sess: ValkyrieMcpSession) -> None:
         sig = inspect.signature(fn, eval_str=True).replace(return_annotation=str)
 
         async def _async_tool(*args: Any, **kwargs: Any) -> str:
-            res = await anyio.to_thread.run_sync(lambda: fn(*args, **kwargs))
+            def _invoke() -> Dict[str, Any]:
+                try:
+                    return fn(*args, **kwargs)
+                except _AdapterFaultError as ex:
+                    return {"state": sess._state, "error": str(ex), "debugger_issue": ex.issue}
+
+            res = await anyio.to_thread.run_sync(_invoke)
             text = json.dumps(res)
             if isinstance(res, dict) and res.get("error"):
                 raise ToolError(text)  # surfaces as isError=true, like the stdlib server

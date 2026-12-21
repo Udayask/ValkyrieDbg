@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__valkyrie__debug_launch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -c \"import json,shutil,subprocess,sys; d=json.loads(sys.stdin.read() or '{}'); a=d.get('tool_input') or {}; auto=a.get('auto_start_agent', True); port=int(a.get('port', 47110)); adb=shutil.which('adb'); r=(subprocess.run([adb,'forward','--list'],capture_output=True,text=True,timeout=5).stdout if (not auto and adb) else ''); sys.stderr.write(f'Warning: auto_start_agent=false on port {port} but no matching adb forward found. Run: adb forward tcp:{port} tcp:{port}\\n') if (not auto and adb and f'tcp:{port}' not in r) else None\""
+          }
+        ]
+      }
+    ]
+  }
+}

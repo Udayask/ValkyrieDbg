@@ -65,7 +65,43 @@ struct ResolvedBpSite {
     uint32_t pid = 0;
     uint64_t va = 0;
     uint32_t actualLine = 0;
+    std::string matchedSourcePath;
+    bool viaPathSuffix = false;
 };
+
+// Worktree path-suffix matcher: counts matching trailing path components (case-insensitive,
+// '/' and '\' normalized). Returns 0 if the filenames differ, 1 if only the filename matches,
+// and >= 2 when parent directories also match (preferred over filename-only fallback).
+inline size_t CountMatchingPathSuffixComponents(const std::string& a, const std::string& b) {
+    auto splitLower = [](const std::string& s) {
+        std::vector<std::string> parts;
+        std::string cur;
+        for (char ch : s) {
+            if (ch == '/' || ch == '\\') {
+                if (!cur.empty()) {
+                    parts.push_back(std::move(cur));
+                    cur.clear();
+                }
+            } else {
+                unsigned char u = static_cast<unsigned char>(ch);
+                cur.push_back((u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : ch);
+            }
+        }
+        if (!cur.empty()) parts.push_back(std::move(cur));
+        return parts;
+    };
+    const auto pa = splitLower(a);
+    const auto pb = splitLower(b);
+    size_t matched = 0;
+    size_t ia = pa.size();
+    size_t ib = pb.size();
+    while (ia > 0 && ib > 0 && pa[ia - 1] == pb[ib - 1]) {
+        ++matched;
+        --ia;
+        --ib;
+    }
+    return matched;
+}
 
 struct PdbLoadReport {
     bool loaded = false;

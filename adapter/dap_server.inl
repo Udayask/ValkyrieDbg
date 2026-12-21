@@ -799,6 +799,8 @@ void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
                             pb.boundPid = s.pid;
                             pb.boundAddress = s.va;
                             pb.actualLine = s.actualLine;
+                            pb.matchedSourcePath = s.matchedSourcePath;
+                            pb.viaPathSuffix = s.viaPathSuffix;
                             pb.verified = true;
                         }
                         pb.boundSites.push_back({s.pid, s.va});
@@ -836,6 +838,8 @@ void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
                 jbp["message"] = pb.cond.parseError;
             } else if (!pb.verified) {
                 jbp["message"] = "Pending target DLL load";
+            } else if (pb.viaPathSuffix && !pb.matchedSourcePath.empty()) {
+                jbp["message"] = "bound via path suffix: " + pb.matchedSourcePath;
             }
             bpArray.PushBack(std::move(jbp));
             newList.push_back(std::move(pb));
@@ -1589,6 +1593,8 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
         auto sites = Symbols()->ResolveSourceLineAll(bp.sourcePath, bp.requestedLine);
         bool newlyVerified = false;
         uint32_t primaryLine = bp.actualLine;
+        std::string primaryMatchedPath = bp.matchedSourcePath;
+        bool primaryViaSuffix = bp.viaPathSuffix;
         for (const auto& s : sites) {
             bool alreadyBound = false;
             for (const auto& ex : bp.boundSites) {
@@ -1607,9 +1613,13 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
                                 entry.boundPid = s.pid;
                                 entry.boundAddress = s.va;
                                 entry.actualLine = s.actualLine;
+                                entry.matchedSourcePath = s.matchedSourcePath;
+                                entry.viaPathSuffix = s.viaPathSuffix;
                                 entry.verified = true;
                                 newlyVerified = true;
                                 primaryLine = s.actualLine;
+                                primaryMatchedPath = s.matchedSourcePath;
+                                primaryViaSuffix = s.viaPathSuffix;
                             }
                             entry.boundSites.push_back({s.pid, s.va});
                             break;
@@ -1635,7 +1645,11 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
             jbp["id"] = bp.dapId;
             jbp["verified"] = true;
             jbp["line"] = primaryLine;
-            if (!bp.cond.parseError.empty()) jbp["message"] = bp.cond.parseError;
+            if (!bp.cond.parseError.empty()) {
+                jbp["message"] = bp.cond.parseError;
+            } else if (primaryViaSuffix && !primaryMatchedPath.empty()) {
+                jbp["message"] = "bound via path suffix: " + primaryMatchedPath;
+            }
             evBody["breakpoint"] = std::move(jbp);
             SendEvent("breakpoint", evBody);
         }

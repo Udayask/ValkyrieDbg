@@ -3827,6 +3827,44 @@ void TestProfiler_ExportFirefoxAndSummaryJson() {
     CHECK(!threads[0].Find("stringArray")->AsArray().empty());
 }
 
+void TestSymbols_WorktreePathSuffixMatching() {
+    // Pure helper: longest trailing path-component suffix match across worktrees
+    CHECK(wdbg::CountMatchingPathSuffixComponents(
+              "C:\\wtA\\src\\d3d12\\Foo.cpp", "C:\\wtA\\src\\d3d12\\Foo.cpp") == 5);
+    CHECK(wdbg::CountMatchingPathSuffixComponents(
+              "C:\\wtA\\src\\d3d12\\Foo.cpp", "D:\\other\\wtB\\src\\d3d12\\Foo.cpp") == 3);
+    CHECK(wdbg::CountMatchingPathSuffixComponents(
+              "C:\\wtA\\src\\d3d12\\Foo.cpp", "D:\\other\\wtB\\src\\dxgi\\Foo.cpp") == 1);
+    CHECK(wdbg::CountMatchingPathSuffixComponents(
+              "c:/wtA/Src/D3D12/foo.cpp", "D:\\alt\\src\\d3d12\\Foo.cpp") == 3);
+    CHECK(wdbg::CountMatchingPathSuffixComponents(
+              "C:\\wtA\\src\\d3d12\\Foo.cpp", "C:\\wtA\\src\\d3d12\\Bar.cpp") == 0);
+
+    // Adapter DAP annotation: when a BP binds via worktree path suffix, message notes the PDB path
+    AdapterFixture f;
+    f.InitializeAndLaunch();
+    auto& sym = f.server.GetSymbols();
+    sym.AddSourceLine("D:\\wt2\\src\\d3d12\\Foo.cpp", 42, 100, 0x180004200ULL, 42,
+                      "C:\\wt1\\src\\d3d12\\Foo.cpp", /*viaPathSuffix=*/true);
+
+    wdbg::Json args = wdbg::Json::MakeObject();
+    wdbg::Json src = wdbg::Json::MakeObject();
+    src["path"] = std::string("D:\\wt2\\src\\d3d12\\Foo.cpp");
+    args["source"] = std::move(src);
+    wdbg::Json bps = wdbg::Json::MakeArray();
+    wdbg::Json bp = wdbg::Json::MakeObject();
+    bp["line"] = 42;
+    bps.PushBack(std::move(bp));
+    args["breakpoints"] = std::move(bps);
+
+    auto resp = f.Request("setBreakpoints", args);
+    CHECK(resp["success"].AsBool());
+    const auto& arr = resp["body"]["breakpoints"].AsArray();
+    CHECK(arr.size() == 1);
+    CHECK(arr[0].Find("verified")->AsBool());
+    CHECK(arr[0].Find("message")->AsString() == "bound via path suffix: C:\\wt1\\src\\d3d12\\Foo.cpp");
+}
+
 
 int main() {
     struct TestCase {
@@ -3886,6 +3924,7 @@ int main() {
         {"Profiler: ClassifierTable x64 base & ARM64EC/FEX/GPU/Wine plug-in buckets (§8)", TestProfiler_ClassifierAndPlugInBuckets},
         {"Profiler: AggregateProfile hotspots, recursion guard, line heat, waits & PMU (§8)", TestProfiler_AggregateHotspotsRecursionAndMetrics},
         {"Profiler: Firefox Profiler JSON & Summary JSON/text exporters (§8)", TestProfiler_ExportFirefoxAndSummaryJson},
+        {"Symbols+Adapter: worktree path-suffix BP matching & DAP message (§7 P2)", TestSymbols_WorktreePathSuffixMatching},
     };
 
     int passed = 0;

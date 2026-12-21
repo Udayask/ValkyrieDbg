@@ -20,7 +20,12 @@ if _TOOLS_DIR not in sys.path:
 from e2e_test import DapClient  # noqa: E402
 
 
-def replay_dap_log(dap_jsonl_path: str, adapter_exe: str, timeout_s: float = 15.0) -> Dict[str, Any]:
+def replay_dap_log(
+    dap_jsonl_path: str,
+    adapter_exe: str,
+    timeout_s: float = 15.0,
+    port_override: int | None = None,
+) -> Dict[str, Any]:
     records: List[Dict[str, Any]] = []
     with open(dap_jsonl_path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -32,6 +37,7 @@ def replay_dap_log(dap_jsonl_path: str, adapter_exe: str, timeout_s: float = 15.
     sent_cmds: List[str] = []
     observed_stops: List[Dict[str, Any]] = []
     pending_wait_events: List[str] = []
+    last_stopped_tid: int | None = None
     try:
         for rec in records:
             direction = rec.get("dir")
@@ -45,11 +51,19 @@ def replay_dap_log(dap_jsonl_path: str, adapter_exe: str, timeout_s: float = 15.
                 for ename in pending_wait_events:
                     ev = dap.wait_event(ename, timeout=timeout_s)
                     if ename == "stopped":
-                        observed_stops.append(ev.get("body") or {})
+                        body = ev.get("body") or {}
+                        observed_stops.append(body)
+                        if body.get("threadId") is not None:
+                            last_stopped_tid = int(body["threadId"])
                 pending_wait_events.clear()
 
                 cmd = msg.get("command", "")
-                args = msg.get("arguments") or {}
+                args = dict(msg.get("arguments") or {})
+                if cmd in ("launch", "attach") and port_override is not None:
+                    args["port"] = int(port_override)
+                if cmd in ("stackTrace", "continue", "next", "stepIn", "stepOut", "pause"):
+                    if last_stopped_tid is not None and "threadId" in args:
+                        args["threadId"] = last_stopped_tid
                 sent_cmds.append(cmd)
                 if cmd == "disconnect":
                     dap.send(cmd, args)
@@ -81,10 +95,11 @@ def main() -> int:
         default=os.path.join(_REPO_ROOT, "build", "bin", "Release", "dbg_adapter.exe"),
         help="Path to dbg_adapter.exe",
     )
+    ap.add_argument("--port", type=int, default=None, help="Override launch/attach TCP port during replay")
     ap.add_argument("--timeout", type=float, default=15.0)
     args = ap.parse_args()
 
-    res = replay_dap_log(args.dap_jsonl, args.adapter, timeout_s=args.timeout)
+    res = replay_dap_log(args.dap_jsonl, args.adapter, timeout_s=args.timeout, port_override=args.port)
     print(json.dumps(res, indent=2))
     return 0
 

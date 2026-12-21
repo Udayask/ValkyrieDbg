@@ -430,98 +430,138 @@ std::vector<ResolvedBpSite> SymbolManager::ResolveSourceLineAll(const std::strin
     std::vector<ResolvedBpSite> results;
     std::unordered_map<uint64_t, bool> seenKey;
 
-    auto collectPass = [&](bool exactPathOnly) {
-        for (auto& [key, mod] : m_modules) {
-            if (!mod->diaSession || !mod->globalScope) continue;
+    auto collectFromSource = [&](uint32_t pid, IDiaSession* diaSession, IDiaSourceFile* srcFile,
+                                 const std::string& rawPdbPath, bool viaSuffix) {
+        ComPtr<IDiaEnumSymbols> compilands;
+        if (FAILED(srcFile->get_compilands(compilands.Put())) || !compilands) return;
 
-            ComPtr<IDiaEnumSourceFiles> enumFiles;
-            if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) {
-                continue;
-            }
-
-            ComPtr<IDiaSourceFile> srcFile;
-            ULONG fetched = 0;
-            while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
-                BSTR bName = nullptr;
-                if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
-                    std::string candidate = NormalizePathLower(BstrToUtf8(bName));
-                    bool matches = exactPathOnly ? (candidate == wantFull) : (FileNameLower(candidate) == wantName);
-                    if (!matches) continue;
-
-                    ComPtr<IDiaEnumSymbols> compilands;
-                    if (SUCCEEDED(srcFile->get_compilands(compilands.Put())) && compilands) {
-                        ComPtr<IDiaSymbol> comp;
-                        ULONG cf = 0;
-                        while (SUCCEEDED(compilands->Next(1, comp.Put(), &cf)) && cf == 1) {
-                            std::vector<ResolvedBpSite> bestSites;
-                            std::vector<ResolvedBpSite> fallbackSites;
-                            auto addSite = [&](uint64_t va, uint32_t actLine, std::vector<ResolvedBpSite>& dst) {
-                                uint64_t dedup = va ^ (static_cast<uint64_t>(key.pid) * 0x9E3779B97F4A7C15ULL);
-                                if (!seenKey[dedup]) {
-                                    seenKey[dedup] = true;
-                                    dst.push_back(ResolvedBpSite{key.pid, va, actLine});
-                                }
-                            };
-                            for (uint32_t probe = line; probe <= line + 15; ++probe) {
-                                bool foundAtProbe = false;
-                                ComPtr<IDiaEnumLineNumbers> lines;
-                                if (SUCCEEDED(mod->diaSession->findLinesByLinenum(
-                                        comp.Get(), srcFile.Get(), probe, 0, lines.Put())) &&
-                                    lines) {
-                                    ComPtr<IDiaLineNumber> ln;
-                                    ULONG lf = 0;
-                                    while (SUCCEEDED(lines->Next(1, ln.Put(), &lf)) && lf == 1) {
-                                        ULONGLONG va = 0;
-                                        DWORD actualLine = probe;
-                                        if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
-                                            ln->get_lineNumber(&actualLine);
-                                            if (actualLine >= line && actualLine <= line + 15) {
-                                                addSite(va, actualLine, bestSites);
-                                                foundAtProbe = true;
-                                            } else if (fallbackSites.empty() &&
-                                                       actualLine + 15 >= line && actualLine <= line + 15) {
-                                                addSite(va, actualLine, fallbackSites);
-                                            }
-                                        }
-                                    }
-                                }
-                                // Also resolve /O2 __forceinline & template inline sites via SymTagInlineSite!
-                                ComPtr<IDiaEnumLineNumbers> inlLines;
-                                if (SUCCEEDED(mod->diaSession->findInlineeLinesByLinenum(
-                                        comp.Get(), srcFile.Get(), probe, 0, inlLines.Put())) &&
-                                    inlLines) {
-                                    ComPtr<IDiaLineNumber> ln;
-                                    ULONG lf = 0;
-                                    while (SUCCEEDED(inlLines->Next(1, ln.Put(), &lf)) && lf == 1) {
-                                        ULONGLONG va = 0;
-                                        DWORD actualLine = probe;
-                                        if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
-                                            ln->get_lineNumber(&actualLine);
-                                            if (actualLine >= line && actualLine <= line + 15) {
-                                                addSite(va, actualLine, bestSites);
-                                                foundAtProbe = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if (foundAtProbe) break;
-                            }
-                            const auto& chosen = !bestSites.empty() ? bestSites : fallbackSites;
-                            for (const auto& s : chosen) {
-                                results.push_back(s);
+        ComPtr<IDiaSymbol> comp;
+        ULONG cf = 0;
+        while (SUCCEEDED(compilands->Next(1, comp.Put(), &cf)) && cf == 1) {
+            std::vector<ResolvedBpSite> bestSites;
+            std::vector<ResolvedBpSite> fallbackSites;
+            auto addSite = [&](uint64_t va, uint32_t actLine, std::vector<ResolvedBpSite>& dst) {
+                uint64_t dedup = va ^ (static_cast<uint64_t>(pid) * 0x9E3779B97F4A7C15ULL);
+                if (!seenKey[dedup]) {
+                    seenKey[dedup] = true;
+                    dst.push_back(ResolvedBpSite{pid, va, actLine, rawPdbPath, viaSuffix});
+                }
+            };
+            for (uint32_t probe = line; probe <= line + 15; ++probe) {
+                bool foundAtProbe = false;
+                ComPtr<IDiaEnumLineNumbers> lines;
+                if (SUCCEEDED(diaSession->findLinesByLinenum(
+                        comp.Get(), srcFile, probe, 0, lines.Put())) &&
+                    lines) {
+                    ComPtr<IDiaLineNumber> ln;
+                    ULONG lf = 0;
+                    while (SUCCEEDED(lines->Next(1, ln.Put(), &lf)) && lf == 1) {
+                        ULONGLONG va = 0;
+                        DWORD actualLine = probe;
+                        if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
+                            ln->get_lineNumber(&actualLine);
+                            if (actualLine >= line && actualLine <= line + 15) {
+                                addSite(va, actualLine, bestSites);
+                                foundAtProbe = true;
+                            } else if (fallbackSites.empty() &&
+                                       actualLine + 15 >= line && actualLine <= line + 15) {
+                                addSite(va, actualLine, fallbackSites);
                             }
                         }
                     }
                 }
+                // Also resolve /O2 __forceinline & template inline sites via SymTagInlineSite!
+                ComPtr<IDiaEnumLineNumbers> inlLines;
+                if (SUCCEEDED(diaSession->findInlineeLinesByLinenum(
+                        comp.Get(), srcFile, probe, 0, inlLines.Put())) &&
+                    inlLines) {
+                    ComPtr<IDiaLineNumber> ln;
+                    ULONG lf = 0;
+                    while (SUCCEEDED(inlLines->Next(1, ln.Put(), &lf)) && lf == 1) {
+                        ULONGLONG va = 0;
+                        DWORD actualLine = probe;
+                        if (SUCCEEDED(ln->get_virtualAddress(&va)) && va != 0) {
+                            ln->get_lineNumber(&actualLine);
+                            if (actualLine >= line && actualLine <= line + 15) {
+                                addSite(va, actualLine, bestSites);
+                                foundAtProbe = true;
+                            }
+                        }
+                    }
+                }
+                if (foundAtProbe) break;
+            }
+            const auto& chosen = !bestSites.empty() ? bestSites : fallbackSites;
+            for (const auto& s : chosen) {
+                results.push_back(s);
             }
         }
     };
 
     // Pass 1: exact full path match (disambiguates duplicate filenames across DLLs)
-    collectPass(true);
-    // Pass 2: filename-only fallback (essential when Wine / remote path differs from local path)
+    // While scanning, track the longest trailing path-component suffix match (>= 2) for worktree binding.
+    size_t bestSuffixCount = 0;
+    for (auto& [key, mod] : m_modules) {
+        if (!mod->diaSession || !mod->globalScope) continue;
+        ComPtr<IDiaEnumSourceFiles> enumFiles;
+        if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) continue;
+        ComPtr<IDiaSourceFile> srcFile;
+        ULONG fetched = 0;
+        while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
+            BSTR bName = nullptr;
+            if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
+                std::string rawName = BstrToUtf8(bName);
+                std::string candidate = NormalizePathLower(rawName);
+                if (candidate == wantFull) {
+                    collectFromSource(key.pid, mod->diaSession, srcFile.Get(), rawName, false);
+                } else {
+                    size_t sc = CountMatchingPathSuffixComponents(wantFull, candidate);
+                    if (sc > bestSuffixCount) bestSuffixCount = sc;
+                }
+            }
+        }
+    }
+
+    // Pass 2: worktree trailing path-component suffix match (>= 2 components, longest match wins)
+    if (results.empty() && bestSuffixCount >= 2) {
+        for (auto& [key, mod] : m_modules) {
+            if (!mod->diaSession || !mod->globalScope) continue;
+            ComPtr<IDiaEnumSourceFiles> enumFiles;
+            if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) continue;
+            ComPtr<IDiaSourceFile> srcFile;
+            ULONG fetched = 0;
+            while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
+                BSTR bName = nullptr;
+                if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
+                    std::string rawName = BstrToUtf8(bName);
+                    std::string candidate = NormalizePathLower(rawName);
+                    if (CountMatchingPathSuffixComponents(wantFull, candidate) == bestSuffixCount) {
+                        collectFromSource(key.pid, mod->diaSession, srcFile.Get(), rawName, true);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: filename-only fallback (essential when Wine / remote path differs completely from local path)
     if (results.empty()) {
-        collectPass(false);
+        for (auto& [key, mod] : m_modules) {
+            if (!mod->diaSession || !mod->globalScope) continue;
+            ComPtr<IDiaEnumSourceFiles> enumFiles;
+            if (FAILED(mod->diaSession->findFile(nullptr, nullptr, nsNone, enumFiles.Put())) || !enumFiles) continue;
+            ComPtr<IDiaSourceFile> srcFile;
+            ULONG fetched = 0;
+            while (SUCCEEDED(enumFiles->Next(1, srcFile.Put(), &fetched)) && fetched == 1) {
+                BSTR bName = nullptr;
+                if (SUCCEEDED(srcFile->get_fileName(&bName)) && bName) {
+                    std::string rawName = BstrToUtf8(bName);
+                    std::string candidate = NormalizePathLower(rawName);
+                    if (FileNameLower(candidate) == wantName) {
+                        collectFromSource(key.pid, mod->diaSession, srcFile.Get(), rawName, false);
+                    }
+                }
+            }
+        }
     }
     return results;
 }

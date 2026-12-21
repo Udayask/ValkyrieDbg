@@ -351,9 +351,11 @@ public:
 
     // --- Test programming helpers ---
 
-    void AddSourceLine(const std::string& file, uint32_t reqLine, uint32_t pid, uint64_t va, uint32_t actualLine) {
+    void AddSourceLine(const std::string& file, uint32_t reqLine, uint32_t pid, uint64_t va, uint32_t actualLine,
+                       const std::string& matchedSourcePath = "", bool viaPathSuffix = false) {
         std::lock_guard<std::mutex> lk(m_mtx);
-        m_sourceSites[file + ":" + std::to_string(reqLine)].push_back(ResolvedBpSite{pid, va, actualLine});
+        m_sourceSites[file + ":" + std::to_string(reqLine)].push_back(
+            ResolvedBpSite{pid, va, actualLine, matchedSourcePath, viaPathSuffix});
     }
 
     void ClearSourceSitesForPidRange(uint32_t pid, uint64_t base, uint32_t size) {

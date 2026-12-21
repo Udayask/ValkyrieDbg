@@ -2772,6 +2772,158 @@ def tc193_mcp_agent_drives_session(wine=False, fastmcp=False):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def tc195_mcp_fault_reporting_run_to_line_and_replay():
+    """§7.8 + P2: env non-filing, run_to_line, replay_dap.py, adapter-crash auto-report, and B47 lost-agent auto-report."""
+    tmp_dir = tempfile.mkdtemp(prefix="valk_mcp_78_")
+    issues_dir = os.path.join(tmp_dir, "issues")
+    log_dir = os.path.join(tmp_dir, "logs")
+    client = _StdioMcpClient(issues_dir, log_dir)
+    agent_proc = None
+    try:
+        # 1. Environment error (unreachable agent, auto_start_agent=False) -> class='environment', NO issue bundle!
+        bad_port = _port()
+        env_res = client.call_tool("debug_launch", {
+            "program": TEST_HOST_EXE,
+            "cwd": DBG_DIR,
+            "host": "127.0.0.1",
+            "port": bad_port,
+            "auto_start_agent": False,
+            "timeout_s": 5.0,
+        })
+        assert env_res.get("class") == "environment", env_res
+        assert "not reachable" in env_res.get("error", "").lower(), env_res
+        existing_issues = [d for d in os.listdir(issues_dir) if d.startswith("VDI-")] if os.path.isdir(issues_dir) else []
+        assert not existing_issues, f"environment error must not create issue bundle: {existing_issues}"
+
+        # 2. run_to_line (with text anchor) + replay_dap.py on recorded dap.jsonl
+        port1 = _port()
+        st1 = client.call_tool("debug_launch", {
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "target_dlls": "test_host.exe,fake_d3d12.dll",
+            "symbol_paths": [DBG_DIR],
+            "port": port1,
+            "auto_start_agent": True,
+            "stop_on_entry": True,
+            "timeout_s": 20.0,
+        })
+        assert st1["state"] == "stopped", st1
+        rtl = client.call_tool("run_to_line", {
+            "file": FAKE_D3D12_CPP,
+            "text": "rec.vertexCount = vertexCountPerInstance;",
+            "timeout_s": 20.0,
+        })
+        assert rtl["state"] == "stopped" and "DrawInstanced" in rtl["frame"]["function"], rtl
+        step_res = client.call_tool("step_over", {"timeout_s": 15.0})
+        assert step_res["state"] == "stopped" and step_res["frame"]["line"] != rtl["frame"]["line"], step_res
+
+        # Record a bundle to get dap.jsonl, then finish session cleanly
+        rep_iss = client.call_tool("report_debugger_issue", {
+            "summary": "replay fixture capture",
+            "expected": "ok",
+            "observed": "ok",
+            "issue_class": "limitation",
+        })
+        dap_jsonl = os.path.join(rep_iss["report"], "dap.jsonl")
+        assert os.path.isfile(dap_jsonl), rep_iss
+        ex1 = client.call_tool("continue_execution", {"timeout_s": 15.0})
+        assert ex1["state"] == "exited" and ex1["exit_code"] == 0, ex1
+        client.call_tool("debug_stop", {"mode": "terminate"})
+
+        # Replay recorded dap.jsonl on a fresh port and verify it reproduces the stops!
+        replay_port = _port()
+        rr = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "tools", "replay_dap.py"), dap_jsonl,
+             "--adapter", ADAPTER_EXE, "--port", str(replay_port), "--timeout", "15"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert rr.returncode == 0, (rr.returncode, rr.stdout, rr.stderr)
+        replay_out = json.loads(rr.stdout)
+        assert replay_out["replayed_requests"] >= 5 and len(replay_out["stops"]) >= 2, replay_out
+
+        # 3. Kill dbg_adapter.exe mid-stop -> next tool call returns debugger_issue (auto=True) + full bundle
+        port2 = _port()
+        st2 = client.call_tool("debug_launch", {
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "target_dlls": "test_host.exe,fake_d3d12.dll",
+            "symbol_paths": [DBG_DIR],
+            "port": port2,
+            "auto_start_agent": True,
+            "breakpoints": [{"file": FAKE_D3D12_CPP, "text": "rec.vertexCount = vertexCountPerInstance;"}],
+            "timeout_s": 20.0,
+        })
+        assert st2["state"] == "stopped", st2
+        sstat = client.call_tool("session_status")
+        adapter_pid = sstat.get("adapter_pid")
+        assert adapter_pid and int(adapter_pid) > 0, sstat
+        subprocess.run(["taskkill", "/F", "/PID", str(adapter_pid)], capture_output=True, timeout=10)
+        time.sleep(0.3)
+
+        ev_crash = client.call_tool("evaluate", {"expression": "vertexCountPerInstance"})
+        assert "debugger_issue" in ev_crash, ev_crash
+        crash_iss = ev_crash["debugger_issue"]
+        assert crash_iss.get("auto") is True and crash_iss.get("class") == "debugger_bug", crash_iss
+        cdir = crash_iss["report"]
+        for fn in ("issue.md", "dap.jsonl", "stop.json"):
+            assert os.path.isfile(os.path.join(cdir, fn)), (fn, os.listdir(cdir))
+        flight_logs = os.listdir(os.path.join(cdir, "flight"))
+        assert any(f.startswith("session_") and f.endswith(".jsonl") for f in flight_logs), flight_logs
+        client.call_tool("debug_stop", {"mode": "terminate"})
+
+        # 4. Kill local dbg_agent.exe mid-session -> B47 auto-report (terminated without exited)
+        port3 = _port()
+        agent_proc = subprocess.Popen(
+            [AGENT_EXE, "--console", "--port", str(port3)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                s = socket.create_connection(("127.0.0.1", port3), timeout=0.2)
+                s.close()
+                break
+            except OSError:
+                time.sleep(0.1)
+
+        st3 = client.call_tool("debug_launch", {
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "target_dlls": "test_host.exe,fake_d3d12.dll",
+            "symbol_paths": [DBG_DIR],
+            "port": port3,
+            "auto_start_agent": False,
+            "breakpoints": [{"file": FAKE_D3D12_CPP, "text": "rec.vertexCount = vertexCountPerInstance;"}],
+            "timeout_s": 20.0,
+        })
+        assert st3["state"] == "stopped", st3
+        agent_proc.kill()
+        agent_proc.wait(timeout=5)
+        agent_proc = None
+        time.sleep(0.3)
+
+        b47_res = client.call_tool("continue_execution", {"timeout_s": 5.0})
+        assert b47_res["state"] == "exited" and b47_res.get("connection_lost") is True, b47_res
+        assert "debugger_issue" in b47_res, b47_res
+        b47_iss = b47_res["debugger_issue"]
+        assert b47_iss.get("auto") is True and "B47" in b47_iss.get("summary", ""), b47_iss
+        assert os.path.isfile(os.path.join(b47_iss["report"], "issue.md")), b47_iss
+        client.call_tool("debug_stop", {"mode": "terminate"})
+    finally:
+        client.close()
+        if agent_proc is not None:
+            try:
+                agent_proc.kill()
+                agent_proc.wait(timeout=3)
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -2915,4 +3067,6 @@ EXTENDED_TESTS = [
      tc193_mcp_both_servers),
     ("194. [Wine 9.0] [MCP] Agent drives Wine session (BpSpec.text, */&/cast, read_memory, step)",
      lambda: tc193_mcp_agent_drives_session(wine=True)),
+    ("195. [MCP §7.8 + P2] Auto-reports (adapter crash, B47 agent kill), env non-filing, run_to_line & replay_dap.py",
+     tc195_mcp_fault_reporting_run_to_line_and_replay),
 ]
