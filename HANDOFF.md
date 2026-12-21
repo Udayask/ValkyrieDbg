@@ -430,7 +430,7 @@ Each platform has two sample sources:
 - **PMU source** (high rate, hardware counters; sees native, Wine-unix, driver and kernel code):
   - Android: `simpleperf record`, run as root over adb. Code inside Wine can't open the PMU, but the Linux side can.
   - WoA: an ETW kernel session (SampledProfile + PMC profile sources + kernel stackwalk + CSwitch/ReadyThread), run by the native ARM64EC agent. Needs admin.
-- **Agent timer sampler** (about 1 kHz, round-robin over threads): `SuspendThread` → `GetThreadContext` → fp walk → `ResumeThread`.
+- **Agent timer sampler** (about 1 kHz, round-robin over threads): `SuspendThread` → `GetThreadContext` → copy a raw stack snapshot (a few KB from SP) → `ResumeThread`. The host unwinds the snapshot with `SymbolManager::UnwindStack`, which picks the x64 or ARM64 unwinder per address. The agent does **not** walk frame pointers: MSVC x64 code keeps no RBP chain, so only `.pdata` unwinding is reliable there.
   - It is the only way to get **guest x64 RIPs for emulated code**. PMU samples there land in anonymous FEX/xtajit JIT memory, which has no guest PC.
   - It is also the only source on Windows x64 and WSL Wine, which makes it the CI test bed.
 
@@ -445,7 +445,7 @@ Each platform has two sample sources:
 - **Optional accurate mode: `--call-graph dwarf`.**
   - It captures stack bytes and registers. They are unwound offline with `SymbolManager::UnwindStack`, using a `ReadMemFn` backed by the stack snapshot plus the PE image bytes stored in the bundle.
   - This recovers the caller of a leaf function, which an fp walk drops while lr isn't saved yet.
-- FEX JIT frames end the fp walk; the timer sampler covers that gap.
+- FEX JIT frames end the on-device fp walk. The timer sampler covers that gap: its context holds the guest x64 RIP/RSP, and the host unwinds the guest stack with the x64 `.pdata`.
 
 #### EC classification (`profiler/classify.hpp`)
 The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange` kind and module into these buckets:
@@ -605,3 +605,45 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
 5. **The timer sampler under FEX without a debugger:** does `GetThreadContext` on a suspended emulated thread return the guest RIP? Is `SuspendThread` safe there, given the case-64 history?
 6. **WoA ETW:** can an elevated native ARM64EC agent run SampledProfile + PMC + stackwalk? Do the stacks pass through ARM64EC code and xtajit64 code? Which PMC sources does Snapdragon expose?
 7. **Monitor mode:** is periodic `EnumProcessModulesEx` polling good enough for DLLs that load and unload during a profile, or is a debug attach needed for exact module events?
+
+### 8.8 Work split and ordering
+Two implementers work in parallel:
+- **x64 implementer:** builds the shared core and everything that can be tested on Windows x64 and WSL Wine on the dev PC.
+- **ARM64 implementer:** runs the Phase 0 spikes on the phone and WoA, then adds the ARM64EC-specific layers on top of the core.
+
+The x64 side starts first. **The phone isn't available for Phase 0 yet**, so the x64 implementer begins with step 1 below and must not freeze protocol v5 until the spike results are written into §8.7.
+
+#### Ownership
+
+| x64 implementer (dev PC: Windows x64 + WSL) | ARM64 implementer (phone + WoA) |
+|---|---|
+| Protocol v5. One owner and one version bump; reserve the ARM64 fields listed under the contracts below. | Phase 0 spikes (§8.7); results written back into §8.7. |
+| The `valk_symbols` static library refactor (`adapter/CMakeLists.txt`). | ARM64EC classification buckets (CHPE kinds, thunks, FEX JIT, emulator runtime, Wine PE/unix, GPU driver). |
+| Agent timer sampler: `ProfilerSessionT`, backend additions, monitor mode. | Validating the timer sampler under Wine ARM64EC/FEX (guest RIP, case-64 `SuspendThread` risk). |
+| `valk_prof` core: model, symbolize, aggregate, Firefox + summary exporters, `.valkprof` bundle. | The simpleperf backend: adb runner, perf.data reader, ELF/kallsyms, PMU metrics per cluster, off-CPU. |
+| The ETW collector, built and tested on **x64 Windows** (SampledProfile, PMC and CSwitch/ReadyThread all exist there). | Porting and validating the ETW collector on WoA (PMC source list, stacks through EC/xtajit64 code). |
+| VSIX tool window, heat margin and the Profile… command. | Linux↔Windows tid mapping (`unix_tid`, SP-range fallback) and Wine unix-call stitching. |
+| `--prof` workloads and the `prof` tier on Windows x64 / WSL Wine; unit tests for the core. | `prof` cases in `--tier wine-ec` on the phone, and the SimpleTri12 + Adreno `d3d12.dll` real-world check. |
+
+#### Contracts the x64 side must honour
+These keep the ARM64 layers additive, so the core doesn't have to be rewritten:
+1. **Stack snapshot, host-side unwinding.** The timer sampler sends the full registers plus raw stack bytes, and the host unwinds with `SymbolManager::UnwindStack` (§8.3). No agent-side frame walking, and no unwinder for x64 only.
+2. **`ProfSample` keeps the full `X64Regs`**, including the x87/MM block: on ARM64EC it holds lr and x6–x17 (`X64Arch::Arm64EcGpr`). It also carries the stack bytes, `cpu`, `tid`, an optional `unixTid` and a source tag (timer / ETW / perf). Don't trim it to RIP/RSP.
+3. **Protocol v5 reserves the ARM64 fields up front:** a per-sample counter-value array (PMC/PMU), a code-kind byte, and `unixTid` in `ProfThreads`. The phone bootstrap then needs only one restart.
+4. **Classification is a plug-in table** (`profiler/classify.hpp`) keyed on module and code range. The x64 side ships the x64 PE, kernel and "unknown" buckets; the ARM64 side adds the rest without touching the aggregator.
+5. **Sample sources sit behind one importer interface** (agent stream, ETW, perf.data). The aggregator and exporters must not know which source a sample came from.
+6. **No silent x64 assumptions.** Anything that relies on `0xCC`, an RBP chain, `[RSP]` return addresses or x64-only `.pdata` gets marked `// ARM64: see HANDOFF §8` instead.
+7. **Existing invariants still hold:** single `send()` per frame, keying by `(pid, baseAddress)`, `/MT` + `/Z7`, DIA without registration, no OS or DIA headers in the `.inl` cores, and test pipes drained (CLAUDE.md).
+
+#### Ordering
+1. **Now (x64 side; needs no protocol):**
+   - the `valk_symbols` refactor, keeping `dbg_adapter` unchanged in behaviour (`--tier core` stays green);
+   - `profile_model.hpp`, aggregate, classification table skeleton and both exporters, driven by synthetic samples in unit tests;
+   - the `--prof` workloads in `test_harness/`;
+   - a **draft** v5 layout (`ProfConfig`, `ProfSample`, `ProfThreads`) proposed in this section, not yet merged.
+2. **When the phone is free (ARM64 side):** the Phase 0 spikes. Results go into §8.7 and may change the v5 draft.
+3. **Freeze v5:** both sides agree the layout. Then bump `kProtocolVersion` once, on both sides.
+4. **x64 side:** agent timer sampler and monitor mode, ETW on x64 Windows, the `prof` tier on Windows x64 / WSL, then the VSIX.
+5. **ARM64 side:** review and harden the core; add ARM64EC classification, the simpleperf backend, the WoA ETW port, tid mapping, and the phone `wine-ec` runs.
+
+Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit that the other side verifies before building on it.
