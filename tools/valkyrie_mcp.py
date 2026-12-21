@@ -210,6 +210,9 @@ class ValkyrieMcpSession:
         self._tool_seq: int = 0
         self._session_issues: List[Dict[str, Any]] = []
         self._adapter_pid: Optional[int] = None
+        self._session_mode: str = ""  # "launch" | "attach" | ""
+        self._flight_scan_offset: int = 0
+        self._seen_flight_warnings: set[str] = set()
 
     # ------------------------------------------------------------------
     # Internal helpers (caller holds self._lock)
@@ -330,6 +333,20 @@ class ValkyrieMcpSession:
                     suspect_hint="connection",
                 )
                 raise _AdapterFaultError(msg, issue) from ex
+            # §7.8: auto-file DAP error responses for server-built requests (not user-typed evaluate or launch/attach env errors)
+            _server_built = {
+                "configurationDone", "setBreakpoints", "setFunctionBreakpoints",
+                "stackTrace", "scopes", "variables", "threads", "modules",
+                "continue", "next", "stepIn", "stepOut", "pause",
+            }
+            if command in _server_built and self._state in ("stopped", "running", "starting"):
+                issue = self._auto_file_issue(
+                    summary=f"DAP request '{command}' returned error response",
+                    expected=f"successful DAP response for {command}",
+                    observed=msg,
+                    suspect_hint=command,
+                )
+                raise _AdapterFaultError(msg, issue) from ex
             raise
         return resp
 
@@ -345,10 +362,12 @@ class ValkyrieMcpSession:
     def _diagnose_unbound_reason(self, file_path: str, bp_resp: Dict[str, Any], modules: List[Dict[str, Any]]) -> str:
         msg = (bp_resp.get("message") or "").strip()
         target_mods = [m for m in modules if m.get("isUserCode")]
-        if not target_mods and modules:
-            target_mods = modules
+        has_target_filter = bool((self._launch_args.get("targetDlls") or "").strip())
         if not target_mods:
-            return "module not loaded yet"
+            # When target_dlls is set and none of those target modules are loaded yet, do not fall back to system DLLs (ntdll/kernel32).
+            if has_target_filter or not modules:
+                return "module not loaded yet"
+            target_mods = modules
         mismatched = [m for m in target_mods if "mismatch" in (m.get("symbolStatus") or "").lower()]
         if mismatched:
             names = ", ".join(m.get("name", "?") for m in mismatched)
@@ -478,7 +497,8 @@ class ValkyrieMcpSession:
         if unbound:
             summary["unbound_breakpoints"] = unbound
 
-        # §7.8 cheap stop invariant check: breakpoint stop should match a bound BP line if any source BPs exist
+        # §7.8 cheap post-stop invariant checks + flight-recorder warning scan
+        auto_issue: Optional[Dict[str, Any]] = None
         if reason == "breakpoint" and top_line > 0 and self._bp_map:
             bound_lines = {
                 (os.path.normcase(rec["file"]), int(b.get("line") or 0))
@@ -487,9 +507,43 @@ class ValkyrieMcpSession:
                 if b.get("verified")
             }
             if bound_lines and not self._func_bps and top_src:
-                if (os.path.normcase(top_src), top_line) not in bound_lines:
-                    # Could be explicit __debugbreak() — only note as suspected if no debugbreak text
-                    pass
+                src_text = "\n".join(summary["source"])
+                if (os.path.normcase(top_src), top_line) not in bound_lines and "__debugbreak" not in src_text:
+                    auto_issue = self._auto_file_issue(
+                        summary=f"Breakpoint stop at {os.path.basename(top_src)}:{top_line} did not match any bound BP line",
+                        expected=f"Stop on one of {sorted({ln for _, ln in bound_lines})}",
+                        observed=f"Stopped at {top_src}:{top_line}",
+                        suspect_hint="breakpoint",
+                    )
+
+        if auto_issue is None and top_frame.get("ip", "").startswith("0x"):
+            try:
+                ip_val = int(top_frame["ip"], 16)
+            except ValueError:
+                ip_val = 0
+            if ip_val != 0:
+                mods_for_ip = self._query_modules_raw()
+                ranges: List[Tuple[int, int]] = []
+                for m in mods_for_ip:
+                    ar = m.get("addressRange") or ""
+                    if "-" in ar:
+                        lo_s, hi_s = ar.split("-", 1)
+                        try:
+                            ranges.append((int(lo_s.strip(), 16), int(hi_s.strip(), 16)))
+                        except ValueError:
+                            pass
+                if ranges and not any(lo <= ip_val < hi for lo, hi in ranges):
+                    auto_issue = self._auto_file_issue(
+                        summary=f"Frame 0 IP {top_frame['ip']} is outside every loaded module",
+                        expected="Frame 0 IP inside a loaded module image range",
+                        observed=f"IP={top_frame['ip']} across {len(ranges)} loaded modules",
+                        suspect_hint="stack",
+                    )
+
+        if auto_issue is None:
+            auto_issue = self._scan_flight_log_warnings()
+        if auto_issue is not None:
+            summary["debugger_issue"] = auto_issue
 
         return summary
 
@@ -762,32 +816,47 @@ class ValkyrieMcpSession:
         with open(os.path.join(bdir, "modules.json"), "w", encoding="utf-8") as f:
             json.dump(mods, f, indent=2)
         if self._last_stop_body:
+            stop_snap: Dict[str, Any] = {
+                "stop": self._last_stop_body,
+                "thread_id": self._last_thread_id,
+                "frames": self._last_frames[:10],
+            }
+            # Best-effort top-frame locals & registers snapshot when adapter is still live (§7.8)
+            if self._state == "stopped" and self._dap is not None and self._last_frames:
+                try:
+                    top_fid = self._last_frames[0]["id"]
+                    sc_resp = self._dap.request("scopes", {"frameId": top_fid}, timeout=3.0)
+                    scopes = sc_resp.get("body", {}).get("scopes", [])
+                    if scopes:
+                        lv = self._dap.request("variables", {"variablesReference": scopes[0]["variablesReference"]}, timeout=3.0)
+                        stop_snap["locals"] = [
+                            {"name": v.get("name", ""), "type": v.get("type", ""), "value": v.get("value", "")}
+                            for v in lv.get("body", {}).get("variables", [])[:50]
+                        ]
+                    if len(scopes) >= 2:
+                        rv = self._dap.request("variables", {"variablesReference": scopes[1]["variablesReference"]}, timeout=3.0)
+                        stop_snap["registers"] = {
+                            r.get("name", ""): r.get("value", "")
+                            for r in rv.get("body", {}).get("variables", [])
+                        }
+                except Exception:
+                    pass
             with open(os.path.join(bdir, "stop.json"), "w", encoding="utf-8") as f:
-                json.dump(
-                    {
-                        "stop": self._last_stop_body,
-                        "thread_id": self._last_thread_id,
-                        "frames": self._last_frames[:10],
-                    },
-                    f,
-                    indent=2,
-                )
+                json.dump(stop_snap, f, indent=2)
 
-        # Copy flight-recorder session log matching adapter PID (or latest session_*.jsonl)
+        # Copy flight-recorder session log matching THIS adapter's PID (never steal an unrelated VS session log)
         flight_dir = os.path.join(bdir, "flight")
         os.makedirs(flight_dir, exist_ok=True)
-        if os.path.isdir(self.log_dir):
-            pattern = f"session_*_{self._adapter_pid}.jsonl" if self._adapter_pid else "session_*.jsonl"
+        if os.path.isdir(self.log_dir) and self._adapter_pid:
+            pattern = f"session_*_{self._adapter_pid}.jsonl"
             matches = sorted(glob.glob(os.path.join(self.log_dir, pattern)), key=os.path.getmtime, reverse=True)
-            if not matches:
-                matches = sorted(glob.glob(os.path.join(self.log_dir, "session_*.jsonl")), key=os.path.getmtime, reverse=True)
             if matches:
                 try:
                     shutil.copy2(matches[0], os.path.join(flight_dir, os.path.basename(matches[0])))
                 except OSError:
                     pass
 
-        # Optional --android-triage snapshot
+        # Optional --android-triage snapshot (ps + /proc/<pid>/task/*/{wchan,syscall})
         if self.android_triage and shutil.which("adb"):
             adir = os.path.join(bdir, "android")
             os.makedirs(adir, exist_ok=True)
@@ -796,6 +865,17 @@ class ValkyrieMcpSession:
                                    stdin=subprocess.DEVNULL)  # never let a child read the MCP stdin
                 with open(os.path.join(adir, "ps.txt"), "w", encoding="utf-8") as f:
                     f.write(r.stdout)
+                wchan_cmd = (
+                    "for p in $(pgrep -f 'wine|dbg_agent' 2>/dev/null); do "
+                    "echo \"=== PID $p ===\"; "
+                    "for t in /proc/$p/task/*; do "
+                    "echo \"tid=$(basename $t) wchan=$(cat $t/wchan 2>/dev/null) syscall=$(cat $t/syscall 2>/dev/null)\"; "
+                    "done; done"
+                )
+                rw = subprocess.run(["adb", "shell", wchan_cmd], capture_output=True, text=True, timeout=5,
+                                    stdin=subprocess.DEVNULL)
+                with open(os.path.join(adir, "wchan_syscall.txt"), "w", encoding="utf-8") as f:
+                    f.write(rw.stdout)
             except Exception:
                 pass
 
@@ -860,6 +940,55 @@ class ValkyrieMcpSession:
             suspect_hint=suspect_hint,
         )
 
+    def _scan_flight_log_warnings(self) -> Optional[Dict[str, Any]]:
+        """§7.8: Scan new records in this adapter's flight-recorder log for err / step warn / soft-step failures."""
+        if not self._adapter_pid or not os.path.isdir(self.log_dir):
+            return None
+        matches = sorted(
+            glob.glob(os.path.join(self.log_dir, f"session_*_{self._adapter_pid}.jsonl")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        if not matches:
+            return None
+        found: Optional[Tuple[str, str, Dict[str, Any]]] = None
+        try:
+            with open(matches[0], "r", encoding="utf-8", errors="replace") as f:
+                f.seek(self._flight_scan_offset)
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    lvl = (rec.get("level") or "").lower()
+                    comp = (rec.get("comp") or "").lower()
+                    msg = rec.get("msg") or ""
+                    is_diag_fault = (
+                        (lvl == "err" and msg not in ("launch_failed", "attach_failed"))
+                        or (lvl == "warn" and comp == "step")
+                        or msg in ("soft_step_arm_failed", "soft_step_undecodable", "filtered_bp_step_lost")
+                    )
+                    if is_diag_fault:
+                        dedup_key = f"{comp}:{msg}"
+                        if dedup_key not in self._seen_flight_warnings:
+                            self._seen_flight_warnings.add(dedup_key)
+                            found = (comp, msg, rec)
+                self._flight_scan_offset = f.tell()
+        except OSError:
+            return None
+        if found is None:
+            return None
+        comp, msg, rec = found
+        return self._auto_file_issue(
+            summary=f"Flight recorder {rec.get('level')} in {comp}: {msg}",
+            expected="No flight-recorder errors or step warnings during debug session",
+            observed=json.dumps(rec.get("data") or rec)[:300],
+            suspect_hint=comp or msg,
+        )
+
     # ------------------------------------------------------------------
     # Public tool implementations
     # ------------------------------------------------------------------
@@ -915,6 +1044,9 @@ class ValkyrieMcpSession:
 
             os.makedirs(self.log_dir, exist_ok=True)
             self._state = "starting"
+            self._session_mode = "launch"
+            self._flight_scan_offset = 0
+            self._seen_flight_warnings.clear()
             self._launch_time = time.monotonic()
             self._agent_info_line = ""
             self._last_exception = None
@@ -1033,9 +1165,14 @@ class ValkyrieMcpSession:
     ) -> Dict[str, Any]:
         with self._lock:
             if self._dap is not None:
-                self._stop_locked(mode="detach")
+                # Terminate a previous launch session so we don't leave its launched target running!
+                prev_mode = "terminate" if self._session_mode == "launch" else "detach"
+                self._stop_locked(mode=prev_mode)
             os.makedirs(self.log_dir, exist_ok=True)
             self._state = "starting"
+            self._session_mode = "attach"
+            self._flight_scan_offset = 0
+            self._seen_flight_warnings.clear()
             self._launch_time = time.monotonic()
             self._agent_info_line = ""
             self._last_exception = None
@@ -1656,6 +1793,9 @@ class ValkyrieMcpSession:
                 pass
             self._dap = None
         self._adapter_pid = None
+        self._session_mode = ""
+        self._flight_scan_offset = 0
+        self._seen_flight_warnings.clear()
         self._state = "idle"
         self._clear_stop_cache()
         return {"state": "idle", "mode": mode, "issues": list(self._session_issues)}
@@ -1726,9 +1866,22 @@ class ValkyrieMcpSession:
             return {"issues": items[:100]}
 
     def cleanup_on_exit(self) -> None:
-        with self._lock:
-            if self._dap is not None:
-                self._stop_locked(mode="terminate")
+        # Never block up to 600s behind an in-flight FastMCP worker wait when stdin closes (§7 review)
+        acquired = self._lock.acquire(timeout=2.0)
+        try:
+            if acquired:
+                if self._dap is not None:
+                    self._stop_locked(mode="terminate")
+            else:
+                dap = self._dap
+                if dap is not None:
+                    try:
+                        dap.close()
+                    except Exception:
+                        pass
+        finally:
+            if acquired:
+                self._lock.release()
 
 
 # ----------------------------------------------------------------------

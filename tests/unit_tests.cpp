@@ -3691,6 +3691,20 @@ void TestProfiler_ClassifierAndPlugInBuckets() {
     vk.dllName = "vulkan.adreno.so";
     mods.push_back(vk);
 
+    wdbg::ModuleInfo wineVkDll{};
+    wineVkDll.pid = 10;
+    wineVkDll.baseAddress = 0x7F1500000000ULL;
+    wineVkDll.imageSize = 0x10000;
+    wineVkDll.dllName = "winevulkan.dll";
+    mods.push_back(wineVkDll);
+
+    wdbg::ModuleInfo wineVkSo{};
+    wineVkSo.pid = 10;
+    wineVkSo.baseAddress = 0x7F1800000000ULL;
+    wineVkSo.imageSize = 0x10000;
+    wineVkSo.dllName = "winevulkan.so";
+    mods.push_back(wineVkSo);
+
     wdbg::ModuleInfo wineSo{};
     wineSo.pid = 10;
     wineSo.baseAddress = 0x7F2000000000ULL;
@@ -3698,18 +3712,33 @@ void TestProfiler_ClassifierAndPlugInBuckets() {
     wineSo.dllName = "ntdll.so";
     mods.push_back(wineSo);
 
-    // Base x64 table: kernel, PE CodeKind, unknown outside modules
+    // Base x64 table: kernel (x64 + arm64 Linux linear map), PE CodeKind, exact range boundaries, unknown outside
     auto baseCls = ClassifierTable::CreateX64Base();
-    CHECK(baseCls.Classify(10, 0xFFFFF80001000000ULL, "ntoskrnl", mods) == EcBucket::Kernel);
-    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x2000, "Draw", mods) == EcBucket::NativeArm64EC);
-    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x9100, "LegacyX64", mods) == EcBucket::X64Pe);
+    wdbg::CodeKind kOut = wdbg::CodeKind::Arm64;
+    CHECK(baseCls.Classify(10, 0xFFFFF80001000000ULL, "ntoskrnl", mods, &kOut) == EcBucket::Kernel);
+    CHECK(kOut == wdbg::CodeKind::X64);  // does not force Arm64 on x64
+    CHECK(baseCls.Classify(10, 0xFFFF000008000000ULL, "el1_irq", mods) == EcBucket::Kernel);
+    // Exact module range boundaries: [base, base + imageSize)
+    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x1000, "Draw", mods) == EcBucket::NativeArm64EC);
+    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x8FFF, "DrawEnd", mods) == EcBucket::NativeArm64EC);
+    CHECK(baseCls.Classify(10, d3d.baseAddress + 0x9000, "LegacyX64", mods) == EcBucket::X64Pe);
+    CHECK(baseCls.Classify(10, d3d.baseAddress + d3d.imageSize - 1, "Tail", mods) == EcBucket::X64Pe);
+    CHECK(baseCls.Classify(10, d3d.baseAddress + d3d.imageSize, "PastEnd", mods) == EcBucket::Unknown);
     CHECK(baseCls.Classify(10, 0x0000000050001000ULL, "", mods) == EcBucket::Unknown);
 
-    // Plug-in ARM64EC table: thunks, emulator runtime, GPU driver, Wine unix, FEX JIT
+    // ResolvedFrame::codeKind hint is honored when module has no codeRanges
+    ResolvedFrame hintFr{wineVkDll.baseAddress + 0x100, 10, "winevulkan.dll", "vkCmdDraw", "", 0,
+                         EcBucket::Unknown, wdbg::CodeKind::Arm64EC};
+    CHECK(baseCls.ClassifyFrame(hintFr, 10, mods) == EcBucket::NativeArm64EC);
+
+    // Plug-in ARM64EC table: thunks (NOT #native body!), Wine rules before GPU driver, FEX JIT
     auto ecCls = ClassifierTable::CreateWithArm64EcRules();
     CHECK(ecCls.Classify(10, d3d.baseAddress + 0x2000, "$ientry_thunk$Draw", mods) == EcBucket::EcThunk);
     CHECK(ecCls.Classify(10, d3d.baseAddress + 0x2000, "__os_arm64x_check_icall", mods) == EcBucket::EcThunk);
+    CHECK(ecCls.Classify(10, d3d.baseAddress + 0x2000, "#DrawNativeBody", mods) == EcBucket::NativeArm64EC);
     CHECK(ecCls.Classify(10, fex.baseAddress + 0x100, "FEX::Run", mods) == EcBucket::EmulatorRuntime);
+    CHECK(ecCls.Classify(10, wineVkDll.baseAddress + 0x100, "vkQueueSubmit", mods) == EcBucket::WinePe);
+    CHECK(ecCls.Classify(10, wineVkSo.baseAddress + 0x100, "wine_vkQueueSubmit", mods) == EcBucket::WineUnix);
     CHECK(ecCls.Classify(10, vk.baseAddress + 0x100, "vkQueueSubmit", mods) == EcBucket::GpuDriver);
     CHECK(ecCls.Classify(10, wineSo.baseAddress + 0x100, "unix_call", mods) == EcBucket::WineUnix);
     CHECK(ecCls.Classify(10, 0x0000000050001000ULL, "", mods) == EcBucket::FexJit);
@@ -3725,9 +3754,11 @@ void TestProfiler_AggregateHotspotsRecursionAndMetrics() {
 
     ResolvedFrame mainFr{0x140001000ULL, 10, "test_host.exe", "main", "test_host.cpp", 10, EcBucket::X64Pe};
     ResolvedFrame hotA{0x7FF800001000ULL, 10, "d3d12.dll", "ProfHotA", "fake_d3d12.cpp", 710, EcBucket::NativeArm64EC};
-    ResolvedFrame hotB{0x7FF800002000ULL, 10, "d3d12.dll", "ProfHotB", "fake_d3d12.cpp", 720, EcBucket::NativeArm64EC};
+    ResolvedFrame hotAInl{0x7FF800001010ULL, 10, "d3d12.dll", "ProfHotA", "inline_helper.hpp", 10, EcBucket::NativeArm64EC};
+    ResolvedFrame hotB{0x7FF800002000ULL, 10, "d3d12.dll", "ProfHotB", "fake_d3d12.cpp", 720, EcBucket::X64Pe};
 
-    // 30 samples in ProfHotA (with recursive self-call: total must NOT double-count!) on big cluster (2)
+    // 25 samples in ProfHotA (fake_d3d12.cpp:710) + 5 samples inlined into inline_helper.hpp:10
+    // Recursive stack {hotA, hotB, hotA, hotB, mainFr}: neither ProfHotA nor edge hotB->hotA may double-count!
     for (int i = 0; i < 30; ++i) {
         ProfSample ps{};
         ps.pid = 10; ps.tid = 100; ps.weightNs = 1000000ULL; ps.cpuCluster = 2;
@@ -3735,26 +3766,30 @@ void TestProfiler_AggregateHotspotsRecursionAndMetrics() {
             {static_cast<uint16_t>(CounterKind::CpuCycles), 1000},
             {static_cast<uint16_t>(CounterKind::Instructions), 2500},
             {static_cast<uint16_t>(CounterKind::L1dCacheRefill), 10},
+            {static_cast<uint16_t>(CounterKind::L1iTlbRefill), 5},
+            {static_cast<uint16_t>(CounterKind::L1dTlbRefill), 25},
         };
-        ps.frames = {hotA, hotA, mainFr};
+        const ResolvedFrame& leaf = (i < 25) ? hotA : hotAInl;
+        ps.frames = {leaf, hotB, hotA, hotB, mainFr};
         s.samples.push_back(std::move(ps));
     }
-    // 10 samples in ProfHotB on little cluster (0) -> 3:1 split (75% vs 25%)
+    // 10 samples in ProfHotB with NO counters -> pmuByCluster MUST stay empty!
     for (int i = 0; i < 10; ++i) {
         ProfSample ps{};
         ps.pid = 10; ps.tid = 100; ps.weightNs = 1000000ULL; ps.cpuCluster = 0;
-        ps.counters = {
-            {static_cast<uint16_t>(CounterKind::CpuCycles), 1000},
-            {static_cast<uint16_t>(CounterKind::Instructions), 500},
-            {static_cast<uint16_t>(CounterKind::L1dCacheRefill), 50},
-        };
         ps.frames = {hotB, mainFr};
         s.samples.push_back(std::move(ps));
     }
-    // 9 off-CPU + 1 on-CPU sample on Waiter thread -> 90% off-CPU wait
-    for (int i = 0; i < 9; ++i) {
+    // 6 explicit "futex" + 3 leaf-frame-classified "gpu" off-CPU samples + 1 on-CPU sample on Waiter
+    for (int i = 0; i < 6; ++i) {
         ProfSample ps{};
         ps.pid = 10; ps.tid = 101; ps.weightNs = 1000000ULL; ps.isOffCpu = true; ps.waitReason = "futex";
+        s.samples.push_back(std::move(ps));
+    }
+    for (int i = 0; i < 3; ++i) {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 101; ps.weightNs = 1000000ULL; ps.isOffCpu = true;
+        ps.frames = {ResolvedFrame{0x7F1000000100ULL, 10, "kgsl.so", "kgsl_ioctl_wait", "", 0, EcBucket::GpuDriver}};
         s.samples.push_back(std::move(ps));
     }
     {
@@ -3765,28 +3800,53 @@ void TestProfiler_AggregateHotspotsRecursionAndMetrics() {
     }
 
     auto rep = AggregateProfile(s);
+    CHECK(rep.totalSamples == 50);
     CHECK(rep.onCpuSamples == 41);
     CHECK(rep.offCpuSamples == 9);
     CHECK(rep.hotspots.size() == 3);
+
+    // Exact hotspot checks: ProfHotA (30 self, 30 total), ProfHotB (11 self, 41 total), main (0 self, 40 total)
     CHECK(rep.hotspots[0].functionName == "ProfHotA");
-    // Recursion guard: ProfHotA appeared twice in each stack, yet totalSamples MUST equal 30 (not 60)!
-    CHECK(rep.hotspots[0].selfSamples == 30);
-    CHECK(rep.hotspots[0].totalSamples == 30);
-    CHECK(rep.hotspots[0].selfPct > 72.0 && rep.hotspots[0].selfPct < 74.0); // 30/41 = 73.17%
-    // Per-cluster IPC: big cluster (2) IPC = 2.5, L1D MPKI = 4.0
-    CHECK(rep.hotspots[0].pmuByCluster.at(2).Ipc() > 2.49 && rep.hotspots[0].pmuByCluster.at(2).Ipc() < 2.51);
-    CHECK(rep.hotspots[0].pmuByCluster.at(2).L1dMpki() > 3.99 && rep.hotspots[0].pmuByCluster.at(2).L1dMpki() < 4.01);
-    // Line heat map populated for VS source margin
-    CHECK(rep.fileLineHeatPct.at("fake_d3d12.cpp").at(710) > 72.0);
-    // Waiter thread is 90% off-CPU
-    bool sawWaiter = false;
-    for (const auto& t : rep.threads) {
-        if (t.tid == 101) {
-            sawWaiter = true;
-            CHECK(t.offCpuPct > 89.9 && t.offCpuPct < 90.1);
+    CHECK(rep.hotspots[0].selfSamples == 30 && rep.hotspots[0].totalSamples == 30);
+    CHECK(rep.hotspots[1].functionName == "ProfHotB");
+    CHECK(rep.hotspots[1].selfSamples == 11 && rep.hotspots[1].totalSamples == 41);
+    CHECK(rep.hotspots[1].pmuByCluster.empty());  // no counters -> no empty PMU block!
+    CHECK(rep.hotspots[2].functionName == "main");
+    CHECK(rep.hotspots[2].selfSamples == 0 && rep.hotspots[2].totalSamples == 40);
+
+    // Per-cluster IPC & TLB MPKI on cluster 2: IPC=2.5, L1D=4.0, L1iTLB=2.0, L1dTLB=10.0; cluster 0 absent!
+    CHECK(rep.globalPmuByCluster.size() == 1 && rep.globalPmuByCluster.count(2) == 1);
+    const auto& pm2 = rep.hotspots[0].pmuByCluster.at(2);
+    CHECK(pm2.Ipc() > 2.499 && pm2.Ipc() < 2.501);
+    CHECK(pm2.L1dMpki() > 3.999 && pm2.L1dMpki() < 4.001);
+    CHECK(pm2.L1iTlbMpki() > 1.999 && pm2.L1iTlbMpki() < 2.001);
+    CHECK(pm2.L1dTlbMpki() > 9.999 && pm2.L1dTlbMpki() < 10.001);
+
+    // Exact bucket breakdown: NativeArm64EC = 30 samples, X64Pe = 11 samples
+    CHECK(rep.buckets.size() == 2);
+    CHECK(rep.buckets[0].bucket == EcBucket::NativeArm64EC && rep.buckets[0].id == "native_arm64ec" && rep.buckets[0].samples == 30);
+    CHECK(rep.buckets[1].bucket == EcBucket::X64Pe && rep.buckets[1].id == "x64_pe" && rep.buckets[1].samples == 11);
+
+    // Call edge dedup: d3d12.dll!ProfHotB -> d3d12.dll!ProfHotA appeared twice per recursive stack, MUST equal 30 (<= 100%)!
+    bool sawBtoA = false;
+    for (const auto& e : rep.callEdges) {
+        CHECK(e.samples <= rep.onCpuSamples);
+        if (e.caller == "d3d12.dll!ProfHotB" && e.callee == "d3d12.dll!ProfHotA") {
+            sawBtoA = true;
+            CHECK(e.samples == 30);
         }
     }
-    CHECK(sawWaiter);
+    CHECK(sawBtoA);
+
+    // Line heat keyed by (sourceFile, line): fake_d3d12.cpp:710 (25/41) & inline_helper.hpp:10 (5/41) stay separate!
+    CHECK(rep.fileLineHeatPct.at("fake_d3d12.cpp").at(710) > 60.9 && rep.fileLineHeatPct.at("fake_d3d12.cpp").at(710) < 61.1);
+    CHECK(rep.fileLineHeatPct.at("inline_helper.hpp").at(10) > 12.1 && rep.fileLineHeatPct.at("inline_helper.hpp").at(10) < 12.3);
+    CHECK(rep.fileLineHeatPct.at("fake_d3d12.cpp").count(10) == 0);
+
+    // Off-CPU topWaits: futex = 6 samples, gpu (from leaf frame) = 3 samples
+    CHECK(rep.topWaits.size() == 2);
+    CHECK(rep.topWaits[0].reason == "futex" && rep.topWaits[0].samples == 6);
+    CHECK(rep.topWaits[1].reason == "gpu" && rep.topWaits[1].samples == 3);
 }
 
 void TestProfiler_ExportFirefoxAndSummaryJson() {
@@ -3797,34 +3857,102 @@ void TestProfiler_ExportFirefoxAndSummaryJson() {
     s.hostDesc = "Android Winlator";
     s.sampleRateHz = 1000;
     s.startTimeNs = 1000000ULL;
+    wdbg::ModuleInfo mod{};
+    mod.pid = 42; mod.baseAddress = 0x7FF800000000ULL; mod.imageSize = 0x10000;
+    mod.dllName = "d3d12.dll"; mod.pdbPath = "d3d12.pdb";
+    mod.codeRanges = {{0x1000, 0x4000, wdbg::CodeKind::Arm64EC}};
+    s.modules.push_back(mod);
     s.threads.push_back(ProfThreadInfo{42, 420, 9001, 0, 0, "Main"});
-    ProfSample ps{};
-    ps.pid = 42; ps.tid = 420; ps.timestampNs = 2000000ULL; ps.weightNs = 1000000ULL;
-    ps.frames = {
+
+    // Deliberately push out-of-order timestamps + an off-CPU wait sample to verify sorting & Wait markers!
+    ProfSample sLate{};
+    sLate.pid = 42; sLate.tid = 420; sLate.timestampNs = 4000000ULL; sLate.weightNs = 2000000ULL;  // 2.0 ms
+    sLate.frames = {
         ResolvedFrame{0x7FF800001000ULL, 42, "d3d12.dll", "Draw", "d3d12_proxy.cpp", 463, EcBucket::NativeArm64EC},
         ResolvedFrame{0x140001000ULL, 42, "SimpleTri12.exe", "main", "main.cpp", 20, EcBucket::X64Pe},
     };
-    s.samples.push_back(ps);
+    ProfSample sEarly = sLate;
+    sEarly.timestampNs = 2000000ULL;
+    sEarly.weightNs = 1000000ULL;  // 1.0 ms
+    ProfSample sWait{};
+    sWait.pid = 42; sWait.tid = 420; sWait.timestampNs = 3000000ULL; sWait.weightNs = 1000000ULL;
+    sWait.isOffCpu = true; sWait.waitReason = "futex";
+    s.samples = {sLate, sWait, sEarly};
 
     auto rep = AggregateProfile(s);
     wdbg::Json sumJson = ExportSummaryJson(s, rep);
     CHECK(sumJson["schema"].AsString() == "valkyrie-prof-summary-v1");
     CHECK(sumJson["hotspots"].AsArray().size() == 2);
     CHECK(sumJson["ecBreakdown"].AsArray().size() == 1);
+    CHECK(sumJson["ecBreakdown"].AsArray()[0].Find("id")->AsString() == "native_arm64ec");
+    CHECK(sumJson["callEdges"].AsArray().size() == 1);
+    CHECK(sumJson["topWaits"].AsArray().size() == 1);
+    CHECK(sumJson["topWaits"].AsArray()[0].Find("reason")->AsString() == "futex");
+    CHECK(sumJson.Find("globalPmu") == nullptr);  // no counters -> omitted!
     std::string txt = ExportSummaryText(s, rep);
     CHECK(txt.find("SimpleTri12.exe") != std::string::npos);
     CHECK(txt.find("d3d12.dll!Draw") != std::string::npos);
 
+    // Firefox Profiler v48 schema completeness & column consistency checks (must load in profiler.firefox.com)
     wdbg::Json ffJson = ExportFirefoxProfilerJson(s);
     CHECK(ffJson["meta"]["version"].AsInt() == 29);
+    CHECK(ffJson["meta"]["preprocessedProfileVersion"].AsInt() == 48);
     CHECK(ffJson["meta"]["categories"].AsArray().size() == static_cast<size_t>(EcBucket::Count));
+    CHECK(ffJson["meta"].Find("markerSchema") && ffJson["meta"]["markerSchema"].IsArray() &&
+          !ffJson["meta"]["markerSchema"].AsArray().empty());
+    CHECK(ffJson.Find("pages") && ffJson["pages"].IsArray());
+    CHECK(ffJson.Find("counters") && ffJson["counters"].IsArray());
+    CHECK(ffJson.Find("profilerOverhead") && ffJson["profilerOverhead"].IsArray());
+
     const auto& threads = ffJson["threads"].AsArray();
     CHECK(threads.size() == 1);
-    CHECK(threads[0].Find("samples")->Find("length")->AsInt() == 1);
-    CHECK(threads[0].Find("stackTable")->Find("length")->AsInt() == 2);
-    CHECK(threads[0].Find("frameTable")->Find("length")->AsInt() == 2);
-    CHECK(threads[0].Find("funcTable")->Find("length")->AsInt() == 2);
-    CHECK(!threads[0].Find("stringArray")->AsArray().empty());
+    const auto& t0 = threads[0];
+
+    // On-CPU samples: 2 (wait excluded from CPU samples!), sorted by time (1.0 ms then 3.0 ms), weights in ms (1.0, 2.0)
+    const auto* smp = t0.Find("samples");
+    CHECK(smp && smp->Find("length")->AsInt() == 2);
+    CHECK(smp->Find("weightType")->AsString() == "tracing-ms");
+    const auto& times = smp->Find("time")->AsArray();
+    const auto& weights = smp->Find("weight")->AsArray();
+    CHECK(times.size() == 2 && weights.size() == 2 && smp->Find("stack")->AsArray().size() == 2);
+    CHECK(times[0].AsDouble() == 1.0 && times[1].AsDouble() == 3.0);
+    CHECK(weights[0].AsDouble() == 1.0 && weights[1].AsDouble() == 2.0);
+
+    // Off-CPU Wait marker emitted in thread.markers
+    const auto* mks = t0.Find("markers");
+    CHECK(mks && mks->Find("length")->AsInt() == 1);
+    CHECK(mks->Find("data")->AsArray().size() == 1 && mks->Find("name")->AsArray().size() == 1);
+    CHECK(mks->Find("startTime")->AsArray().size() == 1 && mks->Find("endTime")->AsArray().size() == 1);
+    CHECK(mks->Find("phase")->AsArray().size() == 1 && mks->Find("category")->AsArray().size() == 1);
+
+    // Required v48..v58 tables & columns with consistent lengths
+    const auto* frt = t0.Find("frameTable");
+    CHECK(frt && frt->Find("length")->AsInt() == 2);
+    for (const char* col : {"address", "inlineDepth", "func", "nativeSymbol", "innerWindowID",
+                            "implementation", "category", "subcategory", "line", "column"}) {
+        CHECK(frt->Find(col) && frt->Find(col)->AsArray().size() == 2);
+    }
+    const auto* ft = t0.Find("funcTable");
+    CHECK(ft && ft->Find("length")->AsInt() == 2);
+    for (const char* col : {"name", "fileName", "lineNumber", "columnNumber", "isJS", "relevantForJS", "resource"}) {
+        CHECK(ft->Find(col) && ft->Find(col)->AsArray().size() == 2);
+    }
+    const auto* stt = t0.Find("stackTable");
+    CHECK(stt && stt->Find("length")->AsInt() == 2);
+    for (const char* col : {"prefix", "frame", "category", "subcategory"}) {
+        CHECK(stt->Find(col) && stt->Find(col)->AsArray().size() == 2);
+    }
+    const auto* rt = t0.Find("resourceTable");
+    CHECK(rt && rt->Find("length")->AsInt() == 1);
+    for (const char* col : {"lib", "name", "host", "type"}) {
+        CHECK(rt->Find(col) && rt->Find(col)->AsArray().size() == 1);
+    }
+    const auto* nst = t0.Find("nativeSymbols");
+    CHECK(nst && nst->Find("length")->AsInt() == 0);
+    for (const char* col : {"libIndex", "address", "name", "functionSize"}) {
+        CHECK(nst->Find(col) && nst->Find(col)->AsArray().size() == 0);
+    }
+    CHECK(!t0.Find("stringArray")->AsArray().empty());
 }
 
 void TestSymbols_WorktreePathSuffixMatching() {

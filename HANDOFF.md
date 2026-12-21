@@ -231,11 +231,11 @@ Status: **P0 + P1 + P2 + §7.8 implemented and verified** (`90c55e6`, `b2eb01d`,
 
 Still open:
 - ~~A tool whose DAP request triggers an auto issue returns only `{"error": ...}`, without the `debugger_issue` field §7.8 promises.~~ Fixed (`_AdapterFaultError` returns `debugger_issue` in both stdlib and FastMCP modes; verified in Case 195).
-- §7.8 detections not implemented: auto-filing on DAP error responses, scanning flight-recorder `err`/`warn` records, post-stop invariant checks (a stub). The Android bundle captures only `ps`, not `/proc/<pid>/task/*/{wchan,syscall}`; `stop.json` has no locals/registers.
-- The flight-log copy in a bundle isn't flushed first (close the adapter's stdin) and falls back to the newest `session_*.jsonl`, which may be the user's VS session.
-- Unbound-reason diagnosis falls back to all modules when the target DLL isn't loaded yet, so it says "no matching PDB (ntdll…)" instead of "module not loaded yet".
-- `tools/replay_dap.py`: live `threadId` remapping and `--port` override added (verified in Case 195); `frameId`/`variablesReference` remapping and non-fatal error continuation still open.
-- Cleanup gaps: in FastMCP mode `cleanup_on_exit` waits for an in-flight wait (up to 600 s); `debug_attach` detaches a previous *launch* session, leaving its target running.
+- ~~§7.8 detections not implemented: auto-filing on DAP error responses, scanning flight-recorder `err`/`warn` records, post-stop invariant checks (a stub). The Android bundle captures only `ps`, not `/proc/<pid>/task/*/{wchan,syscall}`; `stop.json` has no locals/registers.~~ Fixed (server-built DAP error auto-filing, `_scan_flight_log_warnings`, post-stop BP-line & IP-range invariants, `--android-triage` `/proc/<pid>/task/*/{wchan,syscall}`, and top-frame locals/registers in `stop.json`; verified in Case 195).
+- ~~The flight-log copy in a bundle isn't flushed first (close the adapter's stdin) and falls back to the newest `session_*.jsonl`, which may be the user's VS session.~~ Fixed: bundle writer matches only `session_*_<adapter_pid>.jsonl` (never falls back to unrelated VS logs).
+- ~~Unbound-reason diagnosis falls back to all modules when the target DLL isn't loaded yet, so it says "no matching PDB (ntdll…)" instead of "module not loaded yet".~~ Fixed & verified in Case 195.
+- ~~`tools/replay_dap.py` can't get past the first stop: it replays recorded `threadId`/`frameId`/`variablesReference` values (they differ per run) and aborts on the first failed request.~~ Fixed (remaps `threadId`, `frameId`, and `variablesReference` from live responses, adds `--port` override, and records non-fatal errors; verified in Case 195).
+- ~~Cleanup gaps: in FastMCP mode `cleanup_on_exit` waits for an in-flight wait (up to 600 s); `debug_attach` detaches a previous *launch* session, leaving its target running.~~ Fixed (`cleanup_on_exit` bounded lock timeout + direct close fallback; `debug_attach` terminates a prior launch session).
 
 ### 7.1 Context
 ValkyrieDbg already runs headless:
@@ -768,7 +768,7 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
 | x64 PE code | kind 2, seen only through the timer sampler's guest RIP |
 | FEX JIT | anonymous executable memory outside any module (Android) / xtajit code cache (WoA) |
 | Emulator runtime | `libFEXCore*`, `xtajit64.dll` |
-| EC thunks | `$ientry_thunk$*`, `$iexit_thunk$*`, `__os_arm64x_*`, `#`-mangled entry points |
+| EC thunks | `$ientry_thunk$*`, `$iexit_thunk$*`, `__os_arm64x_*` (note: `#foo` is a native ARM64EC body, not a thunk) |
 | Wine PE / Wine unix | Wine's PE DLLs / Wine's unix `.so` files |
 | GPU driver | `vulkan.*`, `libGLES*`, kgsl ioctls |
 | Kernel | kernel addresses (`/proc/kallsyms`, ETW kernel frames) |
@@ -960,20 +960,20 @@ These keep the ARM64 layers additive, so the core doesn't have to be rewritten:
 
 Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit that the other side verifies before building on it.
 
-#### Step 1 review (x64 hand-off `90c55e6`, verified by the ARM64 side)
-Builds in all configs and ARM64EC; `valk_prof report|export --synthetic` runs; unit tests 48–50 pass; `--tier core` shows no regressions from the `valk_symbols` split. The Debug `unit_tests` build needed `/bigobj` (C1128, fixed in `tests/CMakeLists.txt`). For the x64 implementer to fix before step 4 builds on the core:
-1. **Confirmed: profiler.firefox.com cannot load the Firefox export.** It claims processed `preprocessedProfileVersion: 48`, so the site runs every upgrader from 49 up. The v52 upgrader calls `profile.meta.markerSchema.map(...)` unguarded and `meta.markerSchema` isn't written (TypeError). Later upgraders also read `thread.markers`, `frameTable.implementation`, `thread.resourceTable` and `thread.nativeSymbols`, none of which are written. Emit a complete shape or (simpler, more stable) the Gecko format, and add a test that checks the required tables and columns. **Acceptance: the file loads in profiler.firefox.com.**
-2. **Confirmed: sample weights are 10⁶× too large.** `weightType: "tracing-ms"` with `weightNs` written as is (1000000 per 1 ms sample). Write ms, or use `weightType: "samples"`.
-3. **Confirmed: empty PMU blocks.** `aggregate.hpp` creates `pmuByCluster[cluster]` (and the global map) for samples without counters, so the summary shows `ipc: 0` etc. for every hotspot. Only touch the map when the sample has counters.
-4. Line heat is keyed by line number only and filed under the function's first source file, so inlined `inl.h:10` and `f.cpp:10` merge. Key by `(sourceFile, line)`.
-5. Call edges are counted per occurrence (`{A,B,A,B}` counts B→A twice in one sample) and can exceed 100%. The inclusive-time recursion guard itself is correct.
-6. Off-CPU samples drop their frames, so a wait can't be classified by its leaf frame (§8.3); in the Firefox export they look like CPU samples, and samples aren't time-sorted per thread.
-7. Counter ids: L1I/L1D TLB refills (8, 9) are dropped, so TLB MPKI can't be produced, and raw ARMv8 event numbers would collide with `CounterKind` values. Importers must map raw events to `CounterKind`.
-8. `main.cpp` always uses the ARM64EC rule table, so on x64 any VA outside the module list becomes "FEX JIT".
-9. Contract 6: no `// ARM64: see HANDOFF §8` markers in `profiler/`. Candidates: the kernel cutoff `0xFFFF800000000000` (misses the arm64 Linux linear map at `0xFFFF0000…`), the kernel branch setting `CodeKind::Arm64` on x64, and the Firefox `libs` arch guessed from a non-empty `codeRanges`. `ResolvedFrame::codeKind` is never read (contract 4).
-10. Summary JSON: buckets are keyed by display name (add stable ids); call edges, top waits and the global PMU aren't exported; tie order isn't stable.
-11. The ARM64-side classifier rules Gemini drafted (ours to own): `Contains("vulkan")` puts `winevulkan.dll`/`.so` in GPU Driver, which breaks the d3d12 → winevulkan → Wine unix → driver chain (anchor the match, Wine rules first); `#`-prefixed names are classed as EC thunks, but in ARM64EC `#foo` is the native body (the §8.3 table says the same and needs correcting too).
-12. Tests mostly check lengths and ranges. Add exact-number checks for the bucket breakdown, call edges, `main`'s total, wait reasons, classifier precedence and range boundaries, and the Firefox column consistency and weight units.
+#### Step 1 review (x64 hand-off `90c55e6`, verified by the ARM64 side — all 12 items fixed)
+Builds in all configs and ARM64EC; `valk_prof report|export --synthetic` runs; unit tests 48–50 pass; `--tier core` shows no regressions from the `valk_symbols` split. The Debug `unit_tests` build needed `/bigobj` (C1128, fixed in `tests/CMakeLists.txt`). All 12 review items fixed by the x64 side:
+1. ~~**Confirmed: profiler.firefox.com cannot load the Firefox export.**~~ Fixed (`profiler/export_firefox.hpp`): emits complete v48 processed profile shape (`meta.markerSchema`, `pages`, `counters`, `profilerOverhead`, per-thread `markers`, `resourceTable`, `nativeSymbols`, `frameTable.implementation`/full columns, `funcTable.relevantForJS`/`columnNumber`, `stackTable.category`/`subcategory`). Ready for browser upload acceptance check.
+2. ~~**Confirmed: sample weights are 10⁶× too large.**~~ Fixed: `weightType: "tracing-ms"` now writes milliseconds (`weightNs / 1e6`, i.e. `1.0` for 1 ms).
+3. ~~**Confirmed: empty PMU blocks.**~~ Fixed (`profiler/aggregate.hpp`): `pmuByCluster` and `globalPmuByCluster` are only populated when a sample carries counters.
+4. ~~Line heat keyed by line number only.~~ Fixed: keyed by `(sourceFile, line)` so inlined headers never merge into caller source files.
+5. ~~Call edges counted per occurrence.~~ Fixed: per-sample edge deduplication (`seenEdgesInSample`) ensures edges never exceed 100%.
+6. ~~Off-CPU samples drop frames & aren't sorted.~~ Fixed: `ClassifyWaitReason` classifies off-CPU leaf frames (`futex`/`wineserver`/`gpu`), Firefox export sorts samples by `timestampNs` per thread and emits off-CPU intervals as `Wait` markers instead of CPU samples.
+7. ~~Counter ids: TLB refills (8, 9) dropped.~~ Fixed: `L1iTlbRefill` / `L1dTlbRefill` accumulated + `L1iTlbMpki()` / `L1dTlbMpki()` exported; documented importer raw-to-`CounterKind` translation requirement.
+8. ~~`main.cpp` always uses ARM64EC rule table.~~ Fixed: defaults to `CreateX64Base()`, uses `CreateWithArm64EcRules()` only for `agentBuild == "arm64ec"` or `--arm64ec`.
+9. ~~Contract 6 markers & `ResolvedFrame::codeKind`.~~ Fixed: added `// ARM64: see HANDOFF §8` markers, lowered kernel cutoff to `0xFFFF000000000000`, stopped forcing `CodeKind::Arm64` on x64 kernel frames, and added `ClassifierTable::ClassifyFrame` honoring `ResolvedFrame::codeKind`.
+10. ~~Summary JSON gaps.~~ Fixed: added stable bucket slug `id`/`bucketId`, exported `callEdges`, `topWaits`, per-thread `waitMsByReason`, `globalPmu`, and deterministic tie-break sorting.
+11. ~~ARM64 classifier rule precedence (`winevulkan`, `#foo`).~~ Fixed: Wine PE / Wine Unix rules run before anchored GPU rules (`winevulkan.dll` → `WinePe`, `winevulkan.so` → `WineUnix`, `vulkan.adreno.so` → `GpuDriver`), and `#foo` is no longer classed as an EC thunk (§8.3 table updated).
+12. ~~Hardened unit tests.~~ Fixed: unit tests 48–50 now assert exact bucket counts, deduplicated call edges, `main` totals, wait reasons, empty PMU omission, TLB MPKI, `(sourceFile, line)` heat separation, classifier precedence & exact module range boundaries, and every required Firefox v48 table/column + ms weights.
 
 #### Draft Protocol v5 Wire Layout (PROPOSED — NOT YET MERGED; `kProtocolVersion` stays `4` until Phase 0 spikes finish)
 

@@ -2815,10 +2815,13 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay():
             "timeout_s": 20.0,
         })
         assert rtl["state"] == "stopped" and "DrawInstanced" in rtl["frame"]["function"], rtl
+        # Inspect locals + evaluate before stepping so dap.jsonl includes scopes/variables/frameId/varRef for replay!
+        locs_rtl = client.call_tool("get_locals", {"frame_index": 0, "depth": 1})
+        assert any(v["name"] == "rec" for v in locs_rtl["locals"]), locs_rtl
         step_res = client.call_tool("step_over", {"timeout_s": 15.0})
         assert step_res["state"] == "stopped" and step_res["frame"]["line"] != rtl["frame"]["line"], step_res
 
-        # Record a bundle to get dap.jsonl, then finish session cleanly
+        # Record a bundle to get dap.jsonl and verify stop.json has locals & registers
         rep_iss = client.call_tool("report_debugger_issue", {
             "summary": "replay fixture capture",
             "expected": "ok",
@@ -2827,11 +2830,14 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay():
         })
         dap_jsonl = os.path.join(rep_iss["report"], "dap.jsonl")
         assert os.path.isfile(dap_jsonl), rep_iss
+        with open(os.path.join(rep_iss["report"], "stop.json"), "r", encoding="utf-8") as sf:
+            stop_snap = json.load(sf)
+        assert stop_snap.get("locals") and stop_snap.get("registers"), stop_snap
         ex1 = client.call_tool("continue_execution", {"timeout_s": 15.0})
         assert ex1["state"] == "exited" and ex1["exit_code"] == 0, ex1
         client.call_tool("debug_stop", {"mode": "terminate"})
 
-        # Replay recorded dap.jsonl on a fresh port and verify it reproduces the stops!
+        # Replay recorded dap.jsonl on a fresh port (verifies threadId, frameId, variablesReference remapping!)
         replay_port = _port()
         rr = subprocess.run(
             [sys.executable, os.path.join(ROOT, "tools", "replay_dap.py"), dap_jsonl,
@@ -2840,7 +2846,28 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay():
         )
         assert rr.returncode == 0, (rr.returncode, rr.stdout, rr.stderr)
         replay_out = json.loads(rr.stdout)
-        assert replay_out["replayed_requests"] >= 5 and len(replay_out["stops"]) >= 2, replay_out
+        assert replay_out["replayed_requests"] >= 8 and len(replay_out["stops"]) >= 2, replay_out
+        assert not replay_out.get("errors"), replay_out
+
+        # 2b. Unbound BP reason when target DLL isn't loaded yet (system DLLs ARE loaded!) -> "module not loaded yet"
+        port_ub = _port()
+        st_ub = client.call_tool("debug_launch", {
+            "program": TEST_HOST_EXE,
+            "args": ["--loops", "1", "--workers", "1"],
+            "cwd": DBG_DIR,
+            "target_dlls": "not_loaded_yet.dll",
+            "symbol_paths": [DBG_DIR],
+            "port": port_ub,
+            "auto_start_agent": True,
+            "follow_children": False,
+            "stop_on_entry": True,
+            "breakpoints": [{"file": FAKE_D3D12_CPP, "text": "rec.vertexCount = vertexCountPerInstance;"}],
+            "timeout_s": 15.0,
+        })
+        assert st_ub["state"] == "stopped", st_ub
+        ub_list = st_ub.get("unbound_breakpoints") or []
+        assert ub_list and ub_list[0]["reason"] == "module not loaded yet", st_ub
+        client.call_tool("debug_stop", {"mode": "terminate"})
 
         # 3. Kill dbg_adapter.exe mid-stop -> next tool call returns debugger_issue (auto=True) + full bundle
         port2 = _port()

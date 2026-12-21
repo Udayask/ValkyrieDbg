@@ -1,6 +1,6 @@
 #pragma once
 
-// ValkyrieProf Summary JSON & human-readable text exporters (HANDOFF §8.3).
+// ValkyrieProf Summary JSON & human-readable text exporters (HANDOFF §8.3, §8.8 Step 1 review).
 // Consumed by the CLI, future VSIX Profiler tool window + source heat margin, and MCP.
 
 #include "aggregate.hpp"
@@ -12,6 +12,30 @@
 #include <string>
 
 namespace wdbg::prof {
+
+namespace detail {
+
+inline Json SerializePmuMap(const std::map<uint8_t, DerivedPmuMetrics>& pmuByCluster) {
+    auto round2 = [](double v) { return std::round(v * 100.0) / 100.0; };
+    Json pmuObj = Json::MakeObject();
+    for (const auto& [cid, pm] : pmuByCluster) {
+        Json cobj = Json::MakeObject();
+        cobj["cycles"] = static_cast<int64_t>(pm.cycles);
+        cobj["instructions"] = static_cast<int64_t>(pm.instructions);
+        cobj["ipc"] = round2(pm.Ipc());
+        cobj["l1dMpki"] = round2(pm.L1dMpki());
+        cobj["l2dMpki"] = round2(pm.L2dMpki());
+        cobj["branchMpki"] = round2(pm.BranchMpki());
+        cobj["frontendStallPct"] = round2(pm.FrontendStallPct());
+        cobj["backendStallPct"] = round2(pm.BackendStallPct());
+        cobj["l1iTlbMpki"] = round2(pm.L1iTlbMpki());
+        cobj["l1dTlbMpki"] = round2(pm.L1dTlbMpki());
+        pmuObj["cluster_" + std::to_string(cid)] = std::move(cobj);
+    }
+    return pmuObj;
+}
+
+} // namespace detail
 
 inline Json ExportSummaryJson(const ProfileSessionData& session, const AggregateReport& rep, size_t topN = 50) {
     auto round2 = [](double v) { return std::round(v * 100.0) / 100.0; };
@@ -26,6 +50,10 @@ inline Json ExportSummaryJson(const ProfileSessionData& session, const Aggregate
     root["onCpuSamples"] = static_cast<int64_t>(rep.onCpuSamples);
     root["offCpuSamples"] = static_cast<int64_t>(rep.offCpuSamples);
 
+    if (!rep.globalPmuByCluster.empty()) {
+        root["globalPmu"] = detail::SerializePmuMap(rep.globalPmuByCluster);
+    }
+
     Json hotArr = Json::MakeArray();
     for (size_t i = 0; i < rep.hotspots.size() && i < topN; ++i) {
         const auto& h = rep.hotspots[i];
@@ -34,26 +62,14 @@ inline Json ExportSummaryJson(const ProfileSessionData& session, const Aggregate
         item["module"] = h.moduleName;
         item["function"] = h.functionName;
         item["sourceFile"] = h.sourceFile;
+        item["bucketId"] = std::string(EcBucketId(h.bucket));
         item["bucket"] = std::string(EcBucketName(h.bucket));
         item["selfSamples"] = static_cast<int64_t>(h.selfSamples);
         item["totalSamples"] = static_cast<int64_t>(h.totalSamples);
         item["selfPct"] = round2(h.selfPct);
         item["totalPct"] = round2(h.totalPct);
         if (!h.pmuByCluster.empty()) {
-            Json pmuObj = Json::MakeObject();
-            for (const auto& [cid, pm] : h.pmuByCluster) {
-                Json cobj = Json::MakeObject();
-                cobj["cycles"] = static_cast<int64_t>(pm.cycles);
-                cobj["instructions"] = static_cast<int64_t>(pm.instructions);
-                cobj["ipc"] = round2(pm.Ipc());
-                cobj["l1dMpki"] = round2(pm.L1dMpki());
-                cobj["l2dMpki"] = round2(pm.L2dMpki());
-                cobj["branchMpki"] = round2(pm.BranchMpki());
-                cobj["frontendStallPct"] = round2(pm.FrontendStallPct());
-                cobj["backendStallPct"] = round2(pm.BackendStallPct());
-                pmuObj["cluster_" + std::to_string(cid)] = std::move(cobj);
-            }
-            item["pmu"] = std::move(pmuObj);
+            item["pmu"] = detail::SerializePmuMap(h.pmuByCluster);
         }
         hotArr.PushBack(std::move(item));
     }
@@ -62,12 +78,36 @@ inline Json ExportSummaryJson(const ProfileSessionData& session, const Aggregate
     Json buckArr = Json::MakeArray();
     for (const auto& b : rep.buckets) {
         Json item = Json::MakeObject();
+        item["id"] = b.id.empty() ? std::string(EcBucketId(b.bucket)) : b.id;
         item["bucket"] = b.name;
         item["samples"] = static_cast<int64_t>(b.samples);
         item["pct"] = round2(b.pct);
         buckArr.PushBack(std::move(item));
     }
     root["ecBreakdown"] = std::move(buckArr);
+
+    Json edgeArr = Json::MakeArray();
+    for (size_t i = 0; i < rep.callEdges.size() && i < topN; ++i) {
+        const auto& e = rep.callEdges[i];
+        Json item = Json::MakeObject();
+        item["caller"] = e.caller;
+        item["callee"] = e.callee;
+        item["samples"] = static_cast<int64_t>(e.samples);
+        item["pct"] = round2(e.pct);
+        edgeArr.PushBack(std::move(item));
+    }
+    root["callEdges"] = std::move(edgeArr);
+
+    Json waitArr = Json::MakeArray();
+    for (size_t i = 0; i < rep.topWaits.size() && i < topN; ++i) {
+        const auto& w = rep.topWaits[i];
+        Json item = Json::MakeObject();
+        item["reason"] = w.reason;
+        item["samples"] = static_cast<int64_t>(w.samples);
+        item["pct"] = round2(w.pct);
+        waitArr.PushBack(std::move(item));
+    }
+    root["topWaits"] = std::move(waitArr);
 
     Json lineHeat = Json::MakeObject();
     for (const auto& [file, lines] : rep.fileLineHeatPct) {
@@ -88,6 +128,13 @@ inline Json ExportSummaryJson(const ProfileSessionData& session, const Aggregate
         item["onCpuSamples"] = static_cast<int64_t>(t.onCpuSamples);
         item["offCpuSamples"] = static_cast<int64_t>(t.offCpuSamples);
         item["offCpuPct"] = round2(t.offCpuPct);
+        if (!t.waitByReasonNs.empty()) {
+            Json wm = Json::MakeObject();
+            for (const auto& [r, wns] : t.waitByReasonNs) {
+                wm[r] = round2(static_cast<double>(wns) / 1e6);
+            }
+            item["waitMsByReason"] = std::move(wm);
+        }
         thrArr.PushBack(std::move(item));
     }
     root["threads"] = std::move(thrArr);

@@ -62,12 +62,12 @@ public:
     // Full hybrid ARM64EC / Android / WoA rule set (§8.3 table), registered as plug-in rules on top of the x64 base.
     static ClassifierTable CreateWithArm64EcRules() {
         ClassifierTable tbl;
-        // 1. EC thunks (highest priority — inside a PE module with thunk symbol names)
+        // 1. EC thunks (highest priority — inside a PE module with thunk symbol names).
+        // Note: `#`-prefixed ARM64EC names (`#MyFunc`) are native ARM64EC function bodies, NOT thunks.
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (detail::Contains(ctx.functionName, "$ientry_thunk$") ||
                 detail::Contains(ctx.functionName, "$iexit_thunk$") ||
-                detail::Contains(ctx.functionName, "__os_arm64x_") ||
-                (!ctx.functionName.empty() && ctx.functionName.front() == '#')) {
+                detail::Contains(ctx.functionName, "__os_arm64x_")) {
                 out = EcBucket::EcThunk;
                 return true;
             }
@@ -83,18 +83,31 @@ public:
             }
             return false;
         });
-        // 3. GPU driver modules
+        // 3. Wine PE & Wine unix modules BEFORE GPU driver so winevulkan.dll / winevulkan.so
+        //    stay in Wine PE / Wine Unix (preserving d3d12 -> winevulkan -> Wine unix -> GPU driver).
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
             std::string n = detail::ToLowerAscii(ctx.module->dllName);
-            if (detail::Contains(n, "vulkan") || detail::Contains(n, "libgles") ||
+            bool isSo = (n.size() >= 3 && n.substr(n.size() - 3) == ".so");
+            if (detail::StartsWith(n, "wine") || n == "ntdll.dll" || n == "ntdll.so") {
+                out = isSo ? EcBucket::WineUnix : EcBucket::WinePe;
+                return true;
+            }
+            return false;
+        });
+        // 4. GPU driver modules (anchored matches — does not swallow winevulkan)
+        tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
+            if (!ctx.hasModule || !ctx.module) return false;
+            std::string n = detail::ToLowerAscii(ctx.module->dllName);
+            if (detail::StartsWith(n, "vulkan.") || detail::StartsWith(n, "vulkan_") ||
+                detail::StartsWith(n, "libvulkan") || detail::StartsWith(n, "libgles") ||
                 detail::Contains(n, "kgsl") || detail::Contains(n, "adreno")) {
                 out = EcBucket::GpuDriver;
                 return true;
             }
             return false;
         });
-        // 4. Wine unix .so libraries
+        // 5. Remaining Wine / Linux unix .so libraries
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
             std::string n = detail::ToLowerAscii(ctx.module->dllName);
@@ -104,9 +117,10 @@ public:
             }
             return false;
         });
-        // 5. Anonymous executable memory outside any module on ARM64EC/FEX -> FEX/xtajit JIT
+        // 6. Anonymous executable memory outside any module on ARM64EC/FEX -> FEX/xtajit JIT
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
-            if (!ctx.hasModule && ctx.va != 0 && ctx.va < 0xFFFF800000000000ULL) {
+            // ARM64: see HANDOFF §8 — Linux arm64 kernel linear map starts at 0xFFFF000000000000.
+            if (!ctx.hasModule && ctx.va != 0 && ctx.va < 0xFFFF000000000000ULL) {
                 out = EcBucket::FexJit;
                 return true;
             }
@@ -116,15 +130,20 @@ public:
     }
 
     EcBucket Classify(uint32_t pid, uint64_t va, const std::string& functionName,
-                      const std::vector<ModuleInfo>& modules, CodeKind* outCodeKind = nullptr) const {
-        // Kernel address space (canonical high half on x64 / ARM64)
-        if (va >= 0xFFFF800000000000ULL) {
-            if (outCodeKind) *outCodeKind = CodeKind::Arm64;
+                      const std::vector<ModuleInfo>& modules, CodeKind* outCodeKind = nullptr,
+                      const CodeKind* hintCodeKind = nullptr) const {
+        // ARM64: see HANDOFF §8 — x64 canonical kernel space begins at 0xFFFF800000000000, while
+        // arm64 Linux kernel linear map begins at 0xFFFF000000000000 (TTBR1).
+        if (va >= 0xFFFF000000000000ULL) {
+            if (outCodeKind) {
+                // ARM64: see HANDOFF §8 — preserve caller hint instead of forcing CodeKind::Arm64 on x64.
+                *outCodeKind = hintCodeKind ? *hintCodeKind : CodeKind::X64;
+            }
             return EcBucket::Kernel;
         }
 
         const ModuleInfo* foundMod = nullptr;
-        CodeKind kind = CodeKind::X64;
+        CodeKind kind = hintCodeKind ? *hintCodeKind : CodeKind::X64;
         for (const auto& m : modules) {
             if ((pid == 0 || m.pid == pid) && va >= m.baseAddress && va - m.baseAddress < m.imageSize) {
                 foundMod = &m;
@@ -142,13 +161,18 @@ public:
             if (rule(ctx, b)) return b;
         }
 
-        // Base classification by PE CodeRange kind
+        // Base classification by PE CodeRange kind (or importer-supplied ResolvedFrame::codeKind)
         if (foundMod) {
             if (kind == CodeKind::Arm64) return EcBucket::NativeArm64;
             if (kind == CodeKind::Arm64EC) return EcBucket::NativeArm64EC;
             return EcBucket::X64Pe;
         }
         return EcBucket::Unknown;
+    }
+
+    EcBucket ClassifyFrame(const ResolvedFrame& fr, uint32_t fallbackPid,
+                           const std::vector<ModuleInfo>& modules) const {
+        return Classify(fr.pid ? fr.pid : fallbackPid, fr.va, fr.functionName, modules, nullptr, &fr.codeKind);
     }
 
 private:

@@ -25,6 +25,8 @@ struct DerivedPmuMetrics {
     uint64_t branchMispred = 0;
     uint64_t stallFrontend = 0;
     uint64_t stallBackend = 0;
+    uint64_t l1iTlbRefills = 0;
+    uint64_t l1dTlbRefills = 0;
 
     double Ipc() const { return cycles > 0 ? static_cast<double>(instructions) / static_cast<double>(cycles) : 0.0; }
     double L1dMpki() const { return instructions > 0 ? (static_cast<double>(l1dRefills) * 1000.0) / static_cast<double>(instructions) : 0.0; }
@@ -32,6 +34,8 @@ struct DerivedPmuMetrics {
     double BranchMpki() const { return instructions > 0 ? (static_cast<double>(branchMispred) * 1000.0) / static_cast<double>(instructions) : 0.0; }
     double FrontendStallPct() const { return cycles > 0 ? (static_cast<double>(stallFrontend) * 100.0) / static_cast<double>(cycles) : 0.0; }
     double BackendStallPct() const { return cycles > 0 ? (static_cast<double>(stallBackend) * 100.0) / static_cast<double>(cycles) : 0.0; }
+    double L1iTlbMpki() const { return instructions > 0 ? (static_cast<double>(l1iTlbRefills) * 1000.0) / static_cast<double>(instructions) : 0.0; }
+    double L1dTlbMpki() const { return instructions > 0 ? (static_cast<double>(l1dTlbRefills) * 1000.0) / static_cast<double>(instructions) : 0.0; }
 };
 
 struct FunctionStats {
@@ -46,12 +50,14 @@ struct FunctionStats {
     uint64_t totalWeightNs = 0;
     double selfPct = 0.0;
     double totalPct = 0.0;
-    std::map<uint32_t, uint64_t> lineSelfWeightNs;  // line -> self weight ns (for VS source heat margin)
+    // Keyed by (sourceFile, line) so inlined header lines never merge into the caller's source file.
+    std::map<std::pair<std::string, uint32_t>, uint64_t> lineSelfWeightNs;
     std::map<uint8_t, DerivedPmuMetrics> pmuByCluster;
 };
 
 struct BucketStats {
     EcBucket bucket = EcBucket::Unknown;
+    std::string id;
     std::string name;
     uint64_t samples = 0;
     uint64_t weightNs = 0;
@@ -63,6 +69,14 @@ struct CallEdgeStats {
     std::string callee;
     uint64_t samples = 0;
     uint64_t weightNs = 0;
+    double pct = 0.0;
+};
+
+struct WaitReasonStats {
+    std::string reason;
+    uint64_t samples = 0;
+    uint64_t weightNs = 0;
+    double pct = 0.0;
 };
 
 struct ThreadSummary {
@@ -83,9 +97,10 @@ struct AggregateReport {
     uint64_t offCpuSamples = 0;
     uint64_t totalOnCpuWeightNs = 0;
     uint64_t totalOffCpuWeightNs = 0;
-    std::vector<FunctionStats> hotspots;       // Sorted by selfWeightNs descending
-    std::vector<BucketStats> buckets;          // Non-zero EC buckets sorted by weightNs descending
-    std::vector<CallEdgeStats> callEdges;      // Caller -> Callee sorted by weightNs descending
+    std::vector<FunctionStats> hotspots;       // Sorted by selfWeightNs desc, totalWeightNs desc, key asc
+    std::vector<BucketStats> buckets;          // Non-zero EC buckets sorted by weightNs desc, bucket asc
+    std::vector<CallEdgeStats> callEdges;      // Caller -> Callee sorted by weightNs desc, caller/callee asc
+    std::vector<WaitReasonStats> topWaits;     // Off-CPU wait reasons sorted by weightNs desc, reason asc
     std::vector<ThreadSummary> threads;        // Per-thread on/off-CPU summary
     std::map<std::string, std::map<uint32_t, double>> fileLineHeatPct;  // sourceFile -> line -> self %
     std::map<uint8_t, DerivedPmuMetrics> globalPmuByCluster;
@@ -93,19 +108,42 @@ struct AggregateReport {
 
 namespace detail {
 
-inline void AccumulateCounters(const std::vector<ProfCounterValue>& counters, DerivedPmuMetrics& dst) {
+inline bool AccumulateCounters(const std::vector<ProfCounterValue>& counters, DerivedPmuMetrics& dst) {
+    bool any = false;
     for (const auto& c : counters) {
         switch (static_cast<CounterKind>(c.counterId)) {
-        case CounterKind::CpuCycles: dst.cycles += c.value; break;
-        case CounterKind::Instructions: dst.instructions += c.value; break;
-        case CounterKind::L1dCacheRefill: dst.l1dRefills += c.value; break;
-        case CounterKind::L2dCacheRefill: dst.l2dRefills += c.value; break;
-        case CounterKind::BranchMispred: dst.branchMispred += c.value; break;
-        case CounterKind::StallFrontend: dst.stallFrontend += c.value; break;
-        case CounterKind::StallBackend: dst.stallBackend += c.value; break;
+        case CounterKind::CpuCycles: dst.cycles += c.value; any = true; break;
+        case CounterKind::Instructions: dst.instructions += c.value; any = true; break;
+        case CounterKind::L1dCacheRefill: dst.l1dRefills += c.value; any = true; break;
+        case CounterKind::L2dCacheRefill: dst.l2dRefills += c.value; any = true; break;
+        case CounterKind::BranchMispred: dst.branchMispred += c.value; any = true; break;
+        case CounterKind::StallFrontend: dst.stallFrontend += c.value; any = true; break;
+        case CounterKind::StallBackend: dst.stallBackend += c.value; any = true; break;
+        case CounterKind::L1iTlbRefill: dst.l1iTlbRefills += c.value; any = true; break;
+        case CounterKind::L1dTlbRefill: dst.l1dTlbRefills += c.value; any = true; break;
         default: break;
         }
     }
+    return any;
+}
+
+inline std::string ClassifyWaitReason(const ProfSample& s) {
+    if (!s.waitReason.empty()) return s.waitReason;
+    if (!s.frames.empty()) {
+        std::string fn = detail::ToLowerAscii(s.frames[0].functionName);
+        std::string mod = detail::ToLowerAscii(s.frames[0].moduleName);
+        if (detail::Contains(fn, "futex") || detail::Contains(fn, "ntwaitfor") || detail::Contains(fn, "sleep")) {
+            return "futex";
+        }
+        if (detail::Contains(fn, "wineserver") || detail::Contains(fn, "server_call") || detail::Contains(fn, "pipe")) {
+            return "wineserver";
+        }
+        if (detail::Contains(fn, "kgsl") || detail::Contains(fn, "vkqueue") || detail::Contains(mod, "kgsl")) {
+            return "gpu";
+        }
+        if (!s.frames[0].functionName.empty()) return s.frames[0].functionName;
+    }
+    return "wait";
 }
 
 inline std::string MakeFuncKey(const ResolvedFrame& f) {
@@ -124,6 +162,7 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
     std::unordered_map<std::string, FunctionStats> fnMap;
     std::unordered_map<uint8_t, BucketStats> bucketMap;
     std::unordered_map<std::string, CallEdgeStats> edgeMap;
+    std::unordered_map<std::string, WaitReasonStats> waitMap;
     std::unordered_map<uint64_t, ThreadSummary> threadMap;
 
     for (const auto& ti : session.threads) {
@@ -149,7 +188,12 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
             rep.totalOffCpuWeightNs += w;
             ++ts.offCpuSamples;
             ts.offCpuWeightNs += w;
-            ts.waitByReasonNs[s.waitReason.empty() ? std::string("wait") : s.waitReason] += w;
+            std::string reason = detail::ClassifyWaitReason(s);
+            ts.waitByReasonNs[reason] += w;
+            auto& wr = waitMap[reason];
+            if (wr.reason.empty()) wr.reason = reason;
+            ++wr.samples;
+            wr.weightNs += w;
             continue;
         }
 
@@ -157,12 +201,19 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
         rep.totalOnCpuWeightNs += w;
         ++ts.onCpuSamples;
         ts.onCpuWeightNs += w;
-        detail::AccumulateCounters(s.counters, rep.globalPmuByCluster[s.cpuCluster]);
+        if (!s.counters.empty()) {
+            DerivedPmuMetrics tmp{};
+            if (detail::AccumulateCounters(s.counters, tmp)) {
+                detail::AccumulateCounters(s.counters, rep.globalPmuByCluster[s.cpuCluster]);
+            }
+        }
 
         if (s.frames.empty()) {
-            EcBucket b = classifier ? classifier->Classify(s.pid, s.regs.rip, "", session.modules) : EcBucket::Unknown;
+            EcBucket b = classifier ? classifier->Classify(s.pid, s.regs.rip, "", session.modules, nullptr, &s.codeKind)
+                                    : EcBucket::Unknown;
             auto& bs = bucketMap[static_cast<uint8_t>(b)];
             bs.bucket = b;
+            bs.id = EcBucketId(b);
             bs.name = EcBucketName(b);
             ++bs.samples;
             bs.weightNs += w;
@@ -171,11 +222,12 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
 
         // Leaf frame owns self time, EC bucket attribution, line heat, and leaf PMU counters.
         std::unordered_set<std::string> seenInSample;
+        std::unordered_set<std::string> seenEdgesInSample;
         for (size_t i = 0; i < s.frames.size(); ++i) {
             const auto& fr = s.frames[i];
             EcBucket b = fr.bucket;
             if (b == EcBucket::Unknown && classifier) {
-                b = classifier->Classify(fr.pid ? fr.pid : s.pid, fr.va, fr.functionName, session.modules);
+                b = classifier->ClassifyFrame(fr, s.pid, session.modules);
             }
             const std::string key = detail::MakeFuncKey(fr);
             auto& fs = fnMap[key];
@@ -190,12 +242,18 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
                 ++fs.selfSamples;
                 fs.selfWeightNs += w;
                 if (!fr.sourceFile.empty() && fr.line != 0) {
-                    fs.lineSelfWeightNs[fr.line] += w;
+                    fs.lineSelfWeightNs[{fr.sourceFile, fr.line}] += w;
                 }
-                detail::AccumulateCounters(s.counters, fs.pmuByCluster[s.cpuCluster]);
+                if (!s.counters.empty()) {
+                    DerivedPmuMetrics tmp{};
+                    if (detail::AccumulateCounters(s.counters, tmp)) {
+                        detail::AccumulateCounters(s.counters, fs.pmuByCluster[s.cpuCluster]);
+                    }
+                }
 
                 auto& bs = bucketMap[static_cast<uint8_t>(b)];
                 bs.bucket = b;
+                bs.id = EcBucketId(b);
                 bs.name = EcBucketName(b);
                 ++bs.samples;
                 bs.weightNs += w;
@@ -205,36 +263,39 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
                 ++fs.totalSamples;
                 fs.totalWeightNs += w;
             }
+            // Edge recursion guard: credit each caller->callee edge at most once per sample!
             if (i + 1 < s.frames.size()) {
                 const std::string callerKey = detail::MakeFuncKey(s.frames[i + 1]);
                 const std::string ekey = callerKey + "->" + key;
-                auto& es = edgeMap[ekey];
-                if (es.caller.empty()) {
-                    es.caller = callerKey;
-                    es.callee = key;
+                if (seenEdgesInSample.insert(ekey).second) {
+                    auto& es = edgeMap[ekey];
+                    if (es.caller.empty()) {
+                        es.caller = callerKey;
+                        es.callee = key;
+                    }
+                    ++es.samples;
+                    es.weightNs += w;
                 }
-                ++es.samples;
-                es.weightNs += w;
             }
         }
     }
 
     const double denom = rep.totalOnCpuWeightNs > 0 ? static_cast<double>(rep.totalOnCpuWeightNs) : 1.0;
+    const double offDenom = rep.totalOffCpuWeightNs > 0 ? static_cast<double>(rep.totalOffCpuWeightNs) : 1.0;
 
     rep.hotspots.reserve(fnMap.size());
     for (auto& [k, fs] : fnMap) {
         fs.selfPct = (static_cast<double>(fs.selfWeightNs) * 100.0) / denom;
         fs.totalPct = (static_cast<double>(fs.totalWeightNs) * 100.0) / denom;
-        if (!fs.sourceFile.empty()) {
-            for (const auto& [ln, lw] : fs.lineSelfWeightNs) {
-                rep.fileLineHeatPct[fs.sourceFile][ln] += (static_cast<double>(lw) * 100.0) / denom;
-            }
+        for (const auto& [fileLine, lw] : fs.lineSelfWeightNs) {
+            rep.fileLineHeatPct[fileLine.first][fileLine.second] += (static_cast<double>(lw) * 100.0) / denom;
         }
         rep.hotspots.push_back(std::move(fs));
     }
     std::sort(rep.hotspots.begin(), rep.hotspots.end(), [](const FunctionStats& a, const FunctionStats& b) {
         if (a.selfWeightNs != b.selfWeightNs) return a.selfWeightNs > b.selfWeightNs;
-        return a.totalWeightNs > b.totalWeightNs;
+        if (a.totalWeightNs != b.totalWeightNs) return a.totalWeightNs > b.totalWeightNs;
+        return a.key < b.key;
     });
 
     for (auto& [k, bs] : bucketMap) {
@@ -242,14 +303,27 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
         rep.buckets.push_back(std::move(bs));
     }
     std::sort(rep.buckets.begin(), rep.buckets.end(), [](const BucketStats& a, const BucketStats& b) {
-        return a.weightNs > b.weightNs;
+        if (a.weightNs != b.weightNs) return a.weightNs > b.weightNs;
+        return static_cast<uint8_t>(a.bucket) < static_cast<uint8_t>(b.bucket);
     });
 
     for (auto& [k, es] : edgeMap) {
+        es.pct = (static_cast<double>(es.weightNs) * 100.0) / denom;
         rep.callEdges.push_back(std::move(es));
     }
     std::sort(rep.callEdges.begin(), rep.callEdges.end(), [](const CallEdgeStats& a, const CallEdgeStats& b) {
-        return a.weightNs > b.weightNs;
+        if (a.weightNs != b.weightNs) return a.weightNs > b.weightNs;
+        if (a.caller != b.caller) return a.caller < b.caller;
+        return a.callee < b.callee;
+    });
+
+    for (auto& [k, wr] : waitMap) {
+        wr.pct = (static_cast<double>(wr.weightNs) * 100.0) / offDenom;
+        rep.topWaits.push_back(std::move(wr));
+    }
+    std::sort(rep.topWaits.begin(), rep.topWaits.end(), [](const WaitReasonStats& a, const WaitReasonStats& b) {
+        if (a.weightNs != b.weightNs) return a.weightNs > b.weightNs;
+        return a.reason < b.reason;
     });
 
     for (auto& [k, ts] : threadMap) {
@@ -258,7 +332,11 @@ inline AggregateReport AggregateProfile(const ProfileSessionData& session,
         rep.threads.push_back(std::move(ts));
     }
     std::sort(rep.threads.begin(), rep.threads.end(), [](const ThreadSummary& a, const ThreadSummary& b) {
-        return (a.onCpuWeightNs + a.offCpuWeightNs) > (b.onCpuWeightNs + b.offCpuWeightNs);
+        const uint64_t ta = a.onCpuWeightNs + a.offCpuWeightNs;
+        const uint64_t tb = b.onCpuWeightNs + b.offCpuWeightNs;
+        if (ta != tb) return ta > tb;
+        if (a.pid != b.pid) return a.pid < b.pid;
+        return a.tid < b.tid;
     });
 
     return rep;

@@ -83,16 +83,25 @@ int main(int argc, char** argv) {
 
     bool synthetic = false;
     bool asJson = false;
+    bool forceArm64Ec = false;
     std::string firefoxOut;
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--synthetic") == 0) synthetic = true;
         else if (std::strcmp(argv[i], "--json") == 0) asJson = true;
+        else if (std::strcmp(argv[i], "--arm64ec") == 0) forceArm64Ec = true;
         else if (std::strcmp(argv[i], "--firefox") == 0 && i + 1 < argc) firefoxOut = argv[++i];
     }
 
+    auto makeClassifier = [&](const wdbg::prof::ProfileSessionData& sess) {
+        if (forceArm64Ec || sess.agentBuild == "arm64ec") {
+            return wdbg::prof::ClassifierTable::CreateWithArm64EcRules();
+        }
+        return wdbg::prof::ClassifierTable::CreateX64Base();
+    };
+
     if (cmd == "report" && synthetic) {
         auto sess = MakeSyntheticDemoSession();
-        auto cls = wdbg::prof::ClassifierTable::CreateWithArm64EcRules();
+        auto cls = makeClassifier(sess);
         auto rep = wdbg::prof::AggregateProfile(sess, &cls);
         if (asJson) {
             std::string s = wdbg::prof::ExportSummaryJson(sess, rep).Dump();
@@ -107,7 +116,7 @@ int main(int argc, char** argv) {
 
     if (cmd == "export" && synthetic && !firefoxOut.empty()) {
         auto sess = MakeSyntheticDemoSession();
-        auto cls = wdbg::prof::ClassifierTable::CreateWithArm64EcRules();
+        auto cls = makeClassifier(sess);
         std::string s = wdbg::prof::ExportFirefoxProfilerJson(sess, &cls).Dump();
         std::ofstream ofs(firefoxOut, std::ios::binary);
         if (!ofs) {

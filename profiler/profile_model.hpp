@@ -47,6 +47,22 @@ enum class EcBucket : uint8_t {
     Count = 11,
 };
 
+inline const char* EcBucketId(EcBucket b) {
+    switch (b) {
+    case EcBucket::NativeArm64: return "native_arm64";
+    case EcBucket::NativeArm64EC: return "native_arm64ec";
+    case EcBucket::X64Pe: return "x64_pe";
+    case EcBucket::FexJit: return "fex_jit";
+    case EcBucket::EmulatorRuntime: return "emulator_runtime";
+    case EcBucket::EcThunk: return "ec_thunk";
+    case EcBucket::WinePe: return "wine_pe";
+    case EcBucket::WineUnix: return "wine_unix";
+    case EcBucket::GpuDriver: return "gpu_driver";
+    case EcBucket::Kernel: return "kernel";
+    default: return "unknown";
+    }
+}
+
 inline const char* EcBucketName(EcBucket b) {
     switch (b) {
     case EcBucket::NativeArm64: return "Native ARM64";
@@ -79,7 +95,9 @@ inline const char* EcBucketColor(EcBucket b) {
     }
 }
 
-// Well-known hardware counter ids (ARMv8 PMU & WoA/x64 PMC).
+// Normalized hardware counter ids (ARMv8 PMU & WoA/x64 PMC).
+// Importers MUST translate platform/raw PMU event numbers (e.g. ARMv8 L1D_CACHE_REFILL = 0x03,
+// BR_MIS_PRED = 0x10) into these normalized CounterKind values so raw ids never collide here.
 enum class CounterKind : uint16_t {
     CpuCycles = 1,
     Instructions = 2,

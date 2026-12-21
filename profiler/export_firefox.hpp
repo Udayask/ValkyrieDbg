@@ -1,12 +1,15 @@
 #pragma once
 
-// Firefox Profiler processed profile format exporter (HANDOFF §8.3).
-// Produces a valid processed profile JSON that loads directly into https://profiler.firefox.com
-// ("Load a profile from file") with EC-bucket categories, per-thread stack/frame/func tables, and samples.
+// Firefox Profiler processed profile format v48 exporter (HANDOFF §8.3, §8.8 Step 1 review).
+// Emits the complete v48 processed profile shape (meta.markerSchema, libs, per-thread markers,
+// resourceTable, nativeSymbols, frameTable.implementation, stackTable categories, ms tracing weights,
+// time-sorted on-CPU samples, and off-CPU Wait interval markers) so profiler.firefox.com upgrades
+// and loads the file cleanly without missing-field TypeErrors.
 
 #include "aggregate.hpp"
 #include "json.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -18,7 +21,7 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
                                       const ClassifierTable* classifier = nullptr) {
     Json root = Json::MakeObject();
 
-    // 1. Meta block (Firefox Profiler processed format v29)
+    // 1. Meta block (Firefox Profiler processed format v48)
     Json meta = Json::MakeObject();
     meta["interval"] = session.sampleRateHz > 0 ? (1000.0 / static_cast<double>(session.sampleRateHz)) : 1.0;
     meta["startTime"] = static_cast<double>(session.startTimeNs) / 1e6;
@@ -28,6 +31,9 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
     meta["version"] = 29;
     meta["preprocessedProfileVersion"] = 48;
     meta["symbolicated"] = true;
+    meta["usesOnlyOneStackType"] = true;
+    meta["sourceCodeIsNotOnSearchfox"] = true;
+    meta["keepProfileThreadOrder"] = true;
     meta["platform"] = session.hostDesc.empty() ? std::string("Windows") : session.hostDesc;
     meta["sampleUnits"] = Json::MakeObject();
     meta["sampleUnits"]["time"] = "ms";
@@ -47,24 +53,58 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
         cats.PushBack(std::move(c));
     }
     meta["categories"] = std::move(cats);
+
+    // Marker schema (required by profiler.firefox.com v52+ upgraders; also renders off-CPU Wait markers)
+    Json markerSchema = Json::MakeArray();
+    {
+        Json ws = Json::MakeObject();
+        ws["name"] = "Wait";
+        ws["tooltipLabel"] = "{marker.data.reason}";
+        ws["tableLabel"] = "{marker.name} — {marker.data.reason}";
+        Json disp = Json::MakeArray();
+        disp.PushBack("marker-chart");
+        disp.PushBack("marker-table");
+        ws["display"] = std::move(disp);
+        Json fields = Json::MakeArray();
+        Json fReason = Json::MakeObject();
+        fReason["key"] = "reason";
+        fReason["label"] = "Wait Reason";
+        fReason["format"] = "string";
+        fields.PushBack(std::move(fReason));
+        ws["fields"] = std::move(fields);
+        markerSchema.PushBack(std::move(ws));
+    }
+    meta["markerSchema"] = std::move(markerSchema);
     root["meta"] = std::move(meta);
 
     // 2. Libs table
     Json libs = Json::MakeArray();
-    for (const auto& m : session.modules) {
+    std::unordered_map<std::string, int64_t> modNameToLibIdx;
+    for (size_t li = 0; li < session.modules.size(); ++li) {
+        const auto& m = session.modules[li];
         Json jl = Json::MakeObject();
+        // ARM64: see HANDOFF §8 — derive lib arch from session.agentBuild / PE hybrid codeRanges.
+        std::string arch = (!m.codeRanges.empty() || session.agentBuild == "arm64ec") ? "arm64ec" : "x86_64";
+        jl["arch"] = arch;
         jl["name"] = m.dllName;
         jl["path"] = m.dllName;
         jl["debugName"] = m.pdbPath;
         jl["debugPath"] = m.pdbPath;
+        jl["breakpadId"] = "";
+        jl["codeId"] = Json();
         jl["start"] = static_cast<int64_t>(m.baseAddress);
         jl["end"] = static_cast<int64_t>(m.baseAddress + m.imageSize);
-        jl["arch"] = m.codeRanges.empty() ? "x86_64" : "arm64ec";
         libs.PushBack(std::move(jl));
+        if (!m.dllName.empty()) {
+            modNameToLibIdx[detail::ToLowerAscii(m.dllName)] = static_cast<int64_t>(li);
+        }
     }
     root["libs"] = std::move(libs);
+    root["pages"] = Json::MakeArray();
+    root["profilerOverhead"] = Json::MakeArray();
+    root["counters"] = Json::MakeArray();
 
-    // 3. Group samples by (pid, tid)
+    // 3. Group samples by (pid, tid) and sort each thread's samples by timestampNs ascending
     struct ThreadBucket {
         uint32_t pid = 0;
         uint32_t tid = 0;
@@ -88,8 +128,12 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
     for (const auto& s : session.samples) {
         getThreadBucket(s.pid, s.tid, "").samples.push_back(&s);
     }
+    for (auto& tb : tBuckets) {
+        std::stable_sort(tb.samples.begin(), tb.samples.end(),
+                         [](const ProfSample* a, const ProfSample* b) { return a->timestampNs < b->timestampNs; });
+    }
 
-    // 4. Emit per-thread tables (stringArray, funcTable, frameTable, stackTable, samples)
+    // 4. Emit per-thread tables (stringArray, resourceTable, nativeSymbols, funcTable, frameTable, stackTable, samples, markers)
     Json threadsArr = Json::MakeArray();
     for (const auto& tb : tBuckets) {
         std::vector<std::string> strings;
@@ -103,11 +147,34 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
             return id;
         };
 
+        // resourceTable: one entry per loaded module (type 1 = library)
+        Json resLib = Json::MakeArray();
+        Json resName = Json::MakeArray();
+        Json resHost = Json::MakeArray();
+        Json resType = Json::MakeArray();
+        std::unordered_map<int64_t, int64_t> libToResIdx;
+        for (size_t li = 0; li < session.modules.size(); ++li) {
+            int64_t rid = static_cast<int64_t>(libToResIdx.size());
+            libToResIdx[static_cast<int64_t>(li)] = rid;
+            resLib.PushBack(static_cast<int64_t>(li));
+            resName.PushBack(intern(session.modules[li].dllName));
+            resHost.PushBack(Json());
+            resType.PushBack(1);
+        }
+
+        // nativeSymbols table (empty when pre-symbolicated, still required by v53+ upgraders)
+        Json nsLib = Json::MakeArray();
+        Json nsAddr = Json::MakeArray();
+        Json nsName = Json::MakeArray();
+        Json nsSize = Json::MakeArray();
+
         std::unordered_map<std::string, int64_t> funcMap;
         Json funcName = Json::MakeArray();
         Json funcFile = Json::MakeArray();
         Json funcLine = Json::MakeArray();
+        Json funcCol = Json::MakeArray();
         Json funcIsJs = Json::MakeArray();
+        Json funcRelevantForJs = Json::MakeArray();
         Json funcResource = Json::MakeArray();
         auto internFunc = [&](const ResolvedFrame& fr) -> int64_t {
             std::string k = detail::MakeFuncKey(fr);
@@ -118,37 +185,62 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
             funcName.PushBack(intern(fr.functionName.empty() ? k : fr.functionName));
             funcFile.PushBack(fr.sourceFile.empty() ? Json() : Json(intern(fr.sourceFile)));
             funcLine.PushBack(fr.line ? Json(static_cast<int64_t>(fr.line)) : Json());
+            funcCol.PushBack(Json());
             funcIsJs.PushBack(false);
-            funcResource.PushBack(-1);
+            funcRelevantForJs.PushBack(false);
+            int64_t resId = -1;
+            if (!fr.moduleName.empty()) {
+                auto mit = modNameToLibIdx.find(detail::ToLowerAscii(fr.moduleName));
+                if (mit != modNameToLibIdx.end()) {
+                    auto rit = libToResIdx.find(mit->second);
+                    if (rit != libToResIdx.end()) resId = rit->second;
+                }
+            }
+            funcResource.PushBack(resId);
             return id;
         };
 
         std::unordered_map<std::string, int64_t> frameMap;
+        Json frameAddr = Json::MakeArray();
+        Json frameInlineDepth = Json::MakeArray();
         Json frameFunc = Json::MakeArray();
+        Json frameNativeSym = Json::MakeArray();
+        Json frameInnerWin = Json::MakeArray();
+        Json frameImpl = Json::MakeArray();
         Json frameCat = Json::MakeArray();
         Json frameSubcat = Json::MakeArray();
         Json frameLine = Json::MakeArray();
-        auto internFrame = [&](const ResolvedFrame& fr, uint32_t pid) -> int64_t {
+        Json frameCol = Json::MakeArray();
+        auto internFrame = [&](const ResolvedFrame& fr, uint32_t pid, int64_t& outCat) -> int64_t {
             EcBucket b = fr.bucket;
             if (b == EcBucket::Unknown && classifier) {
-                b = classifier->Classify(fr.pid ? fr.pid : pid, fr.va, fr.functionName, session.modules);
+                b = classifier->ClassifyFrame(fr, pid, session.modules);
             }
-            std::string k = detail::MakeFuncKey(fr) + ":" + std::to_string(fr.line) + ":" + std::to_string(static_cast<int>(b));
+            outCat = static_cast<int64_t>(b);
+            std::string k = detail::MakeFuncKey(fr) + ":" + std::to_string(fr.line) + ":" + std::to_string(outCat);
             auto it = frameMap.find(k);
             if (it != frameMap.end()) return it->second;
             int64_t id = static_cast<int64_t>(frameMap.size());
             frameMap[k] = id;
+            frameAddr.PushBack(-1);
+            frameInlineDepth.PushBack(0);
             frameFunc.PushBack(internFunc(fr));
-            frameCat.PushBack(static_cast<int64_t>(b));
+            frameNativeSym.PushBack(Json());
+            frameInnerWin.PushBack(Json());
+            frameImpl.PushBack(Json());
+            frameCat.PushBack(outCat);
             frameSubcat.PushBack(0);
             frameLine.PushBack(fr.line ? Json(static_cast<int64_t>(fr.line)) : Json());
+            frameCol.PushBack(Json());
             return id;
         };
 
         std::unordered_map<std::string, int64_t> stackMap;
         Json stackPrefix = Json::MakeArray();
         Json stackFrame = Json::MakeArray();
-        auto internStack = [&](int64_t prefixId, int64_t frameId) -> int64_t {
+        Json stackCat = Json::MakeArray();
+        Json stackSubcat = Json::MakeArray();
+        auto internStack = [&](int64_t prefixId, int64_t frameId, int64_t catId) -> int64_t {
             std::string k = std::to_string(prefixId) + ":" + std::to_string(frameId);
             auto it = stackMap.find(k);
             if (it != stackMap.end()) return it->second;
@@ -156,27 +248,65 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
             stackMap[k] = id;
             stackPrefix.PushBack(prefixId >= 0 ? Json(prefixId) : Json());
             stackFrame.PushBack(frameId);
+            stackCat.PushBack(catId);
+            stackSubcat.PushBack(0);
             return id;
         };
 
         Json sampleStacks = Json::MakeArray();
         Json sampleTimes = Json::MakeArray();
         Json sampleWeights = Json::MakeArray();
+        int64_t onCpuSampleCount = 0;
+
+        Json mkData = Json::MakeArray();
+        Json mkName = Json::MakeArray();
+        Json mkStart = Json::MakeArray();
+        Json mkEnd = Json::MakeArray();
+        Json mkPhase = Json::MakeArray();
+        Json mkCat = Json::MakeArray();
+        int64_t markerCount = 0;
+
         for (const ProfSample* s : tb.samples) {
+            double startMs = static_cast<double>(s->timestampNs >= session.startTimeNs ? (s->timestampNs - session.startTimeNs) : 0) / 1e6;
+            double weightMs = static_cast<double>(s->weightNs ? s->weightNs : 1000000ULL) / 1e6;
+
+            if (s->isOffCpu) {
+                // Off-CPU waits go into markers (not CPU samples) so they never pollute on-CPU flame graphs.
+                std::string reason = detail::ClassifyWaitReason(*s);
+                Json payload = Json::MakeObject();
+                payload["type"] = "Wait";
+                payload["reason"] = reason;
+                mkData.PushBack(std::move(payload));
+                mkName.PushBack(intern("Wait"));
+                mkStart.PushBack(startMs);
+                mkEnd.PushBack(startMs + weightMs);
+                mkPhase.PushBack(1);  // Interval marker
+                mkCat.PushBack(static_cast<int64_t>(EcBucket::Unknown));
+                ++markerCount;
+                continue;
+            }
+
             int64_t curStack = -1;
             // Firefox stackTable builds root -> leaf via prefix pointers
             for (size_t ri = s->frames.size(); ri > 0; --ri) {
-                int64_t fid = internFrame(s->frames[ri - 1], s->pid);
-                curStack = internStack(curStack, fid);
+                int64_t catId = static_cast<int64_t>(EcBucket::Unknown);
+                int64_t fid = internFrame(s->frames[ri - 1], s->pid, catId);
+                curStack = internStack(curStack, fid, catId);
             }
             sampleStacks.PushBack(curStack >= 0 ? Json(curStack) : Json());
-            double ms = static_cast<double>(s->timestampNs >= session.startTimeNs ? (s->timestampNs - session.startTimeNs) : 0) / 1e6;
-            sampleTimes.PushBack(ms);
-            sampleWeights.PushBack(static_cast<int64_t>(s->weightNs ? s->weightNs : 1000000ULL));
+            sampleTimes.PushBack(startMs);
+            sampleWeights.PushBack(weightMs);  // tracing-ms expects milliseconds (1 ms = 1.0, not 1e6!)
+            ++onCpuSampleCount;
         }
 
         Json jt = Json::MakeObject();
         jt["processType"] = "default";
+        jt["processStartupTime"] = 0;
+        jt["processShutdownTime"] = Json();
+        jt["registerTime"] = 0;
+        jt["unregisterTime"] = Json();
+        jt["pausedRanges"] = Json::MakeArray();
+        jt["showMarkersInTimeline"] = true;
         jt["processName"] = session.targetName;
         jt["pid"] = std::to_string(tb.pid);
         jt["tid"] = static_cast<int64_t>(tb.tid);
@@ -187,36 +317,72 @@ inline Json ExportFirefoxProfilerJson(const ProfileSessionData& session,
         for (const auto& s : strings) strArr.PushBack(s);
         jt["stringArray"] = std::move(strArr);
 
+        Json rt = Json::MakeObject();
+        rt["length"] = static_cast<int64_t>(libToResIdx.size());
+        rt["lib"] = std::move(resLib);
+        rt["name"] = std::move(resName);
+        rt["host"] = std::move(resHost);
+        rt["type"] = std::move(resType);
+        jt["resourceTable"] = std::move(rt);
+
+        Json nst = Json::MakeObject();
+        nst["length"] = 0;
+        nst["libIndex"] = std::move(nsLib);
+        nst["address"] = std::move(nsAddr);
+        nst["name"] = std::move(nsName);
+        nst["functionSize"] = std::move(nsSize);
+        jt["nativeSymbols"] = std::move(nst);
+
         Json ft = Json::MakeObject();
         ft["length"] = static_cast<int64_t>(funcMap.size());
         ft["name"] = std::move(funcName);
         ft["fileName"] = std::move(funcFile);
         ft["lineNumber"] = std::move(funcLine);
+        ft["columnNumber"] = std::move(funcCol);
         ft["isJS"] = std::move(funcIsJs);
+        ft["relevantForJS"] = std::move(funcRelevantForJs);
         ft["resource"] = std::move(funcResource);
         jt["funcTable"] = std::move(ft);
 
         Json frt = Json::MakeObject();
         frt["length"] = static_cast<int64_t>(frameMap.size());
+        frt["address"] = std::move(frameAddr);
+        frt["inlineDepth"] = std::move(frameInlineDepth);
         frt["func"] = std::move(frameFunc);
+        frt["nativeSymbol"] = std::move(frameNativeSym);
+        frt["innerWindowID"] = std::move(frameInnerWin);
+        frt["implementation"] = std::move(frameImpl);
         frt["category"] = std::move(frameCat);
         frt["subcategory"] = std::move(frameSubcat);
         frt["line"] = std::move(frameLine);
+        frt["column"] = std::move(frameCol);
         jt["frameTable"] = std::move(frt);
 
         Json stt = Json::MakeObject();
         stt["length"] = static_cast<int64_t>(stackMap.size());
         stt["prefix"] = std::move(stackPrefix);
         stt["frame"] = std::move(stackFrame);
+        stt["category"] = std::move(stackCat);
+        stt["subcategory"] = std::move(stackSubcat);
         jt["stackTable"] = std::move(stt);
 
         Json smp = Json::MakeObject();
-        smp["length"] = static_cast<int64_t>(tb.samples.size());
+        smp["length"] = onCpuSampleCount;
         smp["stack"] = std::move(sampleStacks);
         smp["time"] = std::move(sampleTimes);
         smp["weight"] = std::move(sampleWeights);
         smp["weightType"] = "tracing-ms";
         jt["samples"] = std::move(smp);
+
+        Json mks = Json::MakeObject();
+        mks["length"] = markerCount;
+        mks["data"] = std::move(mkData);
+        mks["name"] = std::move(mkName);
+        mks["startTime"] = std::move(mkStart);
+        mks["endTime"] = std::move(mkEnd);
+        mks["phase"] = std::move(mkPhase);
+        mks["category"] = std::move(mkCat);
+        jt["markers"] = std::move(mks);
 
         threadsArr.PushBack(std::move(jt));
     }
