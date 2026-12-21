@@ -210,6 +210,7 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 8. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
 9. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
 10. **Agentic debugging (MCP server):** let Claude Code / Gemini CLI drive a live debug session through tools. Proposed design in §7, waiting for review.
+11. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** hotspots, call trees, PMU metrics, an EC/emulation breakdown and wait analysis on Android Winlator and Windows-on-ARM. Proposed design in §8, waiting for review.
 
 ---
 
@@ -365,3 +366,242 @@ Names are verbs, and descriptions say what blocks and what's destructive.
 5. **Source excerpts:** serving them from local files only under the given roots is enough of a guard against reading arbitrary files.
 6. **Scope:** is one session at a time enough for real use (one game, several processes via `followChildren`), or are concurrent sessions on different ports needed?
 7. **Anything the adapter emits** that this summary would hide but an agent needs (e.g. `breakpoint` "changed" events after a DLL reload re-binds breakpoints).
+
+---
+
+## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — proposed, for review
+
+Status: design only, nothing implemented yet. The intended flow: an implementation is drafted against this section, then verified and productized. §8.7 lists the assumptions that must be settled first (Phase 0). Don't build past Phase 1 until they are.
+
+### 8.1 Context
+There is no VTune-class profiler for ARM64EC code:
+- VTune is x86-only.
+- WPA/ETW works on Windows-on-ARM (WoA), but knows nothing about the EC/x64 split.
+- On Android (Winlator: Wine ARM64EC + FEX), nothing understands PE images, PDBs or the CHPE code map.
+
+ValkyrieDbg already has most of the hard pieces: DIA symbolization keyed by `(pid, base)`, a verified ARM64 unwinder, the CHPE code map per module, an agent that runs inside Windows or Wine, root `adb` on the phone, and a VSIX.
+
+Goal: profile an ARM64EC (or x64) DLL, such as the Adreno `d3d12.dll` layer, on **Android Winlator and WoA from day one**. v1 delivers:
+1. **Hotspots** (function, source line, instruction) and top-down / bottom-up call trees.
+2. **Hardware-counter metrics:** IPC, cache/TLB MPKI, branch MPKI, frontend/backend stall share.
+3. **An EC/emulation breakdown:** native ARM64EC vs FEX/xtajit-emulated x64 vs thunks vs Wine PE vs Wine unix vs GPU driver vs kernel. No existing tool offers this.
+4. **Thread timelines with wait analysis.**
+
+Results go both to a standard trace file (Firefox Profiler format) and to a VS tool window with a source-line heat margin.
+
+### 8.2 Facts the design relies on (verified in the code)
+- **Symbols** (`adapter/dia_symbols.hpp`, `SymbolManager`):
+  - `OnModuleLoad(ModuleInfo, ReadMemFn)` loads the PDB and caches `.pdata` (x64 and ARM64 `ExtraRFETable`).
+  - `ResolveAddress(pid, va)` returns a `SourceLocation`.
+  - `UnwindStack(pid, regs, readMem, maxFrames)` picks the x64 or ARM64 unwinder per address.
+  - Everything reads target memory through `ReadMemFn`, so it can run offline against captured bytes.
+- **Code map:** `ModuleInfo::codeRanges` (`protocol/wire_protocol.hpp`, `protocol/pe_hybrid.hpp`; kind 0 = ARM64, 1 = ARM64EC, 2 = x64). The agent builds it with `InspectRemotePeModule(hProcess, base, hFileFallback, out)` (`agent/pe_inspector.hpp`), which needs only a process handle, not debug events.
+- **Agent primitives:** the agent backend already has `SuspendThread`, `GetThreadContext` and `ReadMemory` (`agent/win32_process_backend.hpp`).
+- **Wire protocol** (`protocol/wire_protocol.hpp`):
+  - `kProtocolVersion = 4`.
+  - Requests 1–17 (the last is `ListProcesses = 17`); events 100–107 (the last is `EvtDiagLog = 107`).
+  - Single-`send()` framing (a CLAUDE.md invariant).
+- **Build:** `adapter/CMakeLists.txt` builds `dia_symbols.cpp` and `tcp_client.cpp` straight into `dbg_adapter`. There is no reusable symbols library yet.
+- **ARM64 frame chain:** the Windows ARM64 ABI requires a valid x29/lr frame chain (ETW fast stackwalk relies on it). ARM64EC PE code can therefore be walked by frame pointer.
+- **Known phone constraints** (CLAUDE.md):
+  - `adb shell` is root.
+  - FEX single-step traps per translated block.
+  - `SuspendThread` on a sibling that is mid-dispatch of its own int3 has blocked the agent before (case 64).
+  - `DebugBreakProcess` against a thread spinning in emulated code kills the target.
+  - `ntdll` frames are native ARM64.
+
+### 8.3 Design
+
+```
+                         ┌──────────── device (phone or WoA box) ─────────────┐
+valk_prof.exe (x64 host) │ dbg_agent.exe (v5)         PMU source               │
+ ├ capture orchestrator ─┼─ TCP 47110: module/thread  ├ Android: simpleperf    │
+ │                       │   maps, timer sampler,     │   (adb shell, root)    │
+ │                       │   ETW collector (WoA)      └ WoA: ETW kernel session│
+ │                       └─────────────────────────────────────────────────────┘
+ ├ importers: agent sample stream, perf.data (pulled over adb)
+ ├ symbolize: SymbolManager (PE/PDB + ARM64/x64 unwind), ELF symtab, kallsyms
+ ├ classify (EC buckets) → aggregate → .valkprof bundle
+ └ exporters: Firefox Profiler JSON, summary JSON/text ──► VSIX tool window + source heat margin
+```
+
+#### Hybrid sampling (the key decision)
+Each platform has two sample sources:
+- **PMU source** (high rate, hardware counters; sees native, Wine-unix, driver and kernel code):
+  - Android: `simpleperf record`, run as root over adb. Code inside Wine can't open the PMU, but the Linux side can.
+  - WoA: an ETW kernel session (SampledProfile + PMC profile sources + kernel stackwalk + CSwitch/ReadyThread), run by the native ARM64EC agent. Needs admin.
+- **Agent timer sampler** (about 1 kHz, round-robin over threads): `SuspendThread` → `GetThreadContext` → fp walk → `ResumeThread`.
+  - It is the only way to get **guest x64 RIPs for emulated code**. PMU samples there land in anonymous FEX/xtajit JIT memory, which has no guest PC.
+  - It is also the only source on Windows x64 and WSL Wine, which makes it the CI test bed.
+
+#### Monitor mode (default)
+- The agent opens the target **without `DEBUG_PROCESS`**, either by attaching to a PID or by launching it normally.
+- It enumerates modules with `EnumProcessModulesEx` + `InspectRemotePeModule`.
+- It snapshots modules periodically and timestamps them, so DLL loads and unloads during the run are still covered.
+- No debugger overhead (debug events, OutputDebugString round trips) skews the profile. Profiling from inside a debug session is Phase 5.
+
+#### Unwinding
+- **Default: on-device frame-pointer walk.** `simpleperf --call-graph fp` on Android, and the ETW kernel stackwalk on WoA.
+- **Optional accurate mode: `--call-graph dwarf`.**
+  - It captures stack bytes and registers. They are unwound offline with `SymbolManager::UnwindStack`, using a `ReadMemFn` backed by the stack snapshot plus the PE image bytes stored in the bundle.
+  - This recovers the caller of a leaf function, which an fp walk drops while lr isn't saved yet.
+- FEX JIT frames end the fp walk; the timer sampler covers that gap.
+
+#### EC classification (`profiler/classify.hpp`)
+The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange` kind and module into these buckets:
+
+| Bucket | Rule |
+|---|---|
+| Native ARM64EC / ARM64 | PE `CodeRange` kind 1 / 0 |
+| x64 PE code | kind 2, seen only through the timer sampler's guest RIP |
+| FEX JIT | anonymous executable memory outside any module (Android) / xtajit code cache (WoA) |
+| Emulator runtime | `libFEXCore*`, `xtajit64.dll` |
+| EC thunks | `$ientry_thunk$*`, `$iexit_thunk$*`, `__os_arm64x_*`, `#`-mangled entry points |
+| Wine PE / Wine unix | Wine's PE DLLs / Wine's unix `.so` files |
+| GPU driver | `vulkan.*`, `libGLES*`, kgsl ioctls |
+| Kernel | kernel addresses (`/proc/kallsyms`, ETW kernel frames) |
+
+- The buckets become Firefox Profiler *categories* (colours) and the breakdown table.
+- EC transitions are estimated from thunk samples; exact counts are Phase 5.
+
+#### Hardware metrics
+- **Android:** grouped simpleperf events:
+  - `cpu-cycles` and `instructions`
+  - raw ARMv8 events: `L1D_CACHE_REFILL 0x03`, `L2D_CACHE_REFILL 0x17`, `BR_MIS_PRED 0x10`, `STALL_FRONTEND 0x23`, `STALL_BACKEND 0x24`, L1I/L1D TLB refills
+  - Derived per function: IPC, MPKI, frontend/backend stall share.
+  - Split **per core cluster** (big.LITTLE) by the sample's `cpu` field. A function's IPC on a little core says nothing about a big core.
+- **WoA:** the same metrics, from whatever PMC sources `TraceQueryInformation(TraceProfileSourceListInfo)` reports, attached per sample (`TracePmcCounterListInfo`).
+
+#### Wait analysis
+- **Android:** `simpleperf --trace-offcpu` plus `sched:sched_switch` / `sched_wakeup`. A wait is classified by its leaf frame:
+  - futex = Wine sync
+  - wineserver pipe/socket read = server IPC
+  - kgsl ioctl = GPU wait
+- **WoA:** CSwitch + ReadyThread with stacks and wait reason.
+- Both feed per-thread running/waiting tracks in the timeline.
+
+#### Linux↔Windows ids (Android)
+- **pid:** the `/proc/*` process that maps the target EXE at the base the agent reports.
+- **tid:**
+  - Primary: read Wine's `ntdll_thread_data.unix_tid` from the TEB, using a table of offsets per Wine version, and check it against `/proc/<pid>/task`.
+  - Fallback: match the sampled SP to TEB stack ranges (requires dwarf mode).
+  - Last resort: Linux tids labelled with their `comm` names.
+
+#### Wine unix calls
+- Wine switches to a separate stack for unix calls.
+- v1: unix-side stacks end in a synthetic `[Wine unix call]` frame and are attributed to the owning Windows thread.
+- Stitching them to the PE frames through Wine's saved `syscall_frame` is Phase 5.
+
+#### Protocol v5
+- Adapter and agent bump together; the B30 refusal applies.
+- **New requests:**
+  - `ProfModules = 18`: pid → `ModuleInfo[]`, including `codeRanges`, without a debug attach.
+  - `ProfThreads = 19`: tid, TEB stack base/limit, thread name, unix tid when available.
+  - `ProfStart = 20`: `ProfConfig` (pid, rate, stack depth, the sources to enable).
+  - `ProfStop = 21`.
+- **New events:**
+  - `EvtProfSamples = 108`: batched `ProfSample` records, one `send()` per frame.
+  - `EvtProfStatus = 109`: started/stopped, dropped samples, errors such as "ETW needs elevation".
+- After deploying, the phone bootstrap agent must be restarted (CLAUDE.md).
+
+#### Output
+- **`.valkprof` bundle:** a zip holding the profile model, the captured PE header/`.pdata` bytes, and metadata (agent build, host, events).
+- **Exporters:**
+  - Firefox Profiler processed format: per-thread tables, EC-bucket categories, counter tracks, markers for module loads.
+  - Summary JSON + text: top-N self/total, per-line heat, the EC breakdown, top waits. The VSIX consumes it, and so could a future MCP `profile` tool (§7).
+- **Privacy:** profiles stay local. Firefox Profiler is opened with "load from file" only; nothing is uploaded unless the user shares it.
+
+### 8.4 Phases
+**Phase 0: spikes.** Go/no-go per platform; record the findings here before writing Phase 2/3 code. See §8.7.
+
+**Phase 1: core plus timer sampler.** Works on Windows x64, WSL Wine and the phone.
+- Protocol v5 as above.
+- `ProfilerSessionT<Traits>`: OS-free, like `debug_session.inl`, with its own sampler thread.
+- New `ProcessBackendConcept` members: `OpenForProfiling`, `EnumModules`, `ThreadStackRange`, `ThreadUnixTid`.
+- Move `dia_symbols.cpp` and `tcp_client.cpp` into a static library `valk_symbols` that both `dbg_adapter` and `valk_prof` link.
+- `valk_prof.exe record|report|export`, with the summary and Firefox exporters.
+
+**Phase 2: Android PMU backend.**
+- Run simpleperf over adb and pull `perf.data`, the mapped `.so` files (cached in `%LocalAppData%\ValkyrieDbg\prof-cache`) and `/proc/kallsyms`.
+- Our own perf.data reader (`MMAP2` / `COMM` / `SAMPLE` with ip, tid, time, cpu, period, callchain, regs, stack).
+- An ELF `.symtab`/`.dynsym` symbolizer (function level).
+- Derived metrics with the per-cluster split, and off-CPU analysis.
+
+**Phase 3: WoA ETW backend.**
+- `agent/etw_collector.cpp`, compiled into both agents and disabled at runtime under Wine (via `agent_host_info`).
+- A real-time `ProcessTrace` consumer filtered by pid, which forwards SampledProfile + PMC + stacks + CSwitch/ReadyThread as `EvtProfSamples`.
+- A clear error when the agent isn't elevated.
+
+**Phase 4: VSIX.**
+- A Profiler tool window: hotspot grid (self/total, IPC, MPKI, EC bucket), caller/callee pane, EC breakdown bar, wait table, "Open in Firefox Profiler".
+- A source heat margin (`IWpfTextViewMarginProvider`, per-line percentages from the summary JSON).
+- A "Profile…" command that reuses the Launch Dialog's target, agent and adb fields and resolves `valk_prof.exe` like `dbg_adapter.exe` (`LaunchConfig.ResolveNativePaths`).
+- `valk_prof.exe` bundled in the VSIX.
+
+**Phase 5: later.**
+- Wine `syscall_frame` stack stitching.
+- FEX guest-PC attribution through perf maps, if FEX can emit them.
+- Profiling from a breakpoint inside a debug session (a DAP custom request).
+- Exact EC transition counts.
+
+### 8.5 Files
+- **New:**
+  - `profiler/`:
+    - `main.cpp`, `profile_model.hpp`, `capture_agent.cpp`, `symbolize.cpp`, `classify.hpp`, `aggregate.hpp`
+    - `export_firefox.cpp`, `export_summary.cpp`
+    - `adb_runner.cpp`, `android_simpleperf.cpp`, `perf_data_reader.hpp`, `elf_symbols.hpp`
+    - `CMakeLists.txt`
+  - Agent: `agent/profiler_session.hpp` / `.inl` and `agent/etw_collector.cpp`.
+  - VSIX: `vsix/ProfilerToolWindow.xaml(.cs)`, `vsix/ProfileHeatMargin.cs`, `vsix/ValkyrieProfileCommand.cs`.
+- **Modified:**
+  - `protocol/wire_protocol.hpp` (v5)
+  - `agent/agent_traits.hpp`, `agent/win32_process_backend.hpp`, `agent/tcp_server.cpp`
+  - `adapter/CMakeLists.txt` (`valk_symbols` library) and `adapter/tcp_client.*` (profiling calls)
+  - root `CMakeLists.txt` (`add_subdirectory(profiler)`)
+  - `vsix/ValkyrieCommands.vsct` and `vsix/ValkyrieDbg.csproj` (bundle `valk_prof.exe`)
+  - `test_harness/` (`--prof` workloads)
+  - `tests/unit_tests.cpp`
+  - `tools/tests_extended.py` and `tools/run_all_tests.py` (a `prof` tier)
+  - `CLAUDE.md`
+- **Reused:**
+  - `SymbolManager` (`adapter/dia_symbols.cpp`), `adapter/arm64_unwind.hpp`, `protocol/pe_hybrid.hpp`, `InspectRemotePeModule` (`agent/pe_inspector.cpp`), `adapter/json.hpp`
+  - `tools/wine_target.py`'s adb and port conventions
+
+### 8.6 Verification
+1. **Test workloads** (`test_host --prof <scenario>`, driving exports in `fake_d3d12`, which is ARM64EC in the EC harness). Each runs for a fixed duration and prints its expected ratios.
+   - `ProfHotA` vs `ProfHotB`: a known 3:1 CPU split.
+   - `ProfPtrChase` (64 MB random pointer chase) vs `ProfSeqScan` with the same instruction count: the MPKI gap.
+   - `ProfThunkStorm`: x64 `test_host` → ARM64EC callee in a tight loop, so thunks dominate a bucket.
+   - `ProfWaiter`: a thread blocked on an event 90% of the time.
+2. **Unit tests** (mock backend through `TestX64AgentTraits`):
+   - the perf.data parser on checked-in vectors
+   - ELF lookup
+   - classifier tables (`CodeRange` kinds, thunk names)
+   - aggregation math (self/total, derived metrics)
+   - Firefox export schema sanity
+   - `ProfilerSessionT` sampling, suspend/resume balance, and batching
+3. **Python cases 184+** (182/183 are reserved for §7), in a new `prof` tier:
+   - **Windows x64 and WSL Wine** (timer sampler):
+     - `ProfHotA`/`ProfHotB` is within ±10% of 3:1.
+     - The hot line resolves to the right source line.
+     - `ProfWaiter` is ≥80% off-CPU.
+   - **Android** (`VALK_WINE_TARGET=android`, every `wine-ec` combination):
+     - the same checks through simpleperf
+     - `ProfPtrChase` L1D/L2 MPKI ≥ 5× `ProfSeqScan`
+     - a non-zero thunk bucket for `ProfThunkStorm`
+     - with the x64 harness: a non-zero FEX-JIT bucket, and `ProfHotA` attributed through the guest RIP
+   - **WoA** (manual or elevated runner): the ETW path with the same assertions.
+4. **Real-world check:** profile `SimpleTri12.exe` with the Adreno ARM64EC `d3d12.dll` on the phone.
+   - The flame graph should show d3d12 → winevulkan → Wine unix → Vulkan driver.
+   - The EC breakdown and per-cluster IPC should look plausible.
+   - The heat margin in VS should line up with `d3d12_proxy.cpp`.
+5. **Regression** after the v5 bump and the `valk_symbols` refactor: `unit_tests.exe`, `--tier core` and `--tier wine-ec --jobs 1` all stay green.
+
+### 8.7 Points to corroborate (for the reviewer) — Phase 0 spikes
+1. **simpleperf on the phone:** as root, can it open the PMU events listed in §8.3 on this kernel (`simpleperf list`, `perf_event_paranoid`)? Does `--call-graph fp -p <wine pid>` walk frames in ARM64EC PE code?
+2. **PE images in `/proc/<pid>/maps`:** are they file-backed or anonymous (MSVC `FileAlignment` 0x200 suggests anonymous)? The pid match and the symbolizer both depend on the answer.
+3. **The fp chain across Wine's syscall dispatcher:** does the frame-pointer chain survive it, and what does a sample inside a unix call (e.g. `vkQueueSubmit`) look like?
+4. **`unix_tid`:** does `ntdll_thread_data.unix_tid` sit at a stable TEB offset in the Proton 9 ARM64EC build? If not, does SP-range matching work?
+5. **The timer sampler under FEX without a debugger:** does `GetThreadContext` on a suspended emulated thread return the guest RIP? Is `SuspendThread` safe there, given the case-64 history?
+6. **WoA ETW:** can an elevated native ARM64EC agent run SampledProfile + PMC + stackwalk? Do the stacks pass through ARM64EC code and xtajit64 code? Which PMC sources does Snapdragon expose?
+7. **Monitor mode:** is periodic `EnumProcessModulesEx` polling good enough for DLLs that load and unload during a profile, or is a debug attach needed for exact module events?
