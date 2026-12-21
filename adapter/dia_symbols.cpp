@@ -1,4 +1,5 @@
 #include "dia_symbols.hpp"
+#include "value_format.hpp"
 
 #include <cvconst.h>
 #include <dia2.h>
@@ -1456,6 +1457,32 @@ bool TryFormatStdString(IDiaSymbol* udt, uint64_t addr, const ReadMemFn& readMem
     }
 }
 
+// Raw bits of a DIA constant (S_CONSTANT / enumerator) VARIANT, laid out like the value in memory, so it can be
+// fed to FormatTypedValue as an "enregistered" value.
+bool VariantToBits(const VARIANT& var, uint64_t& bits) {
+    switch (var.vt) {
+    case VT_I1: bits = static_cast<uint64_t>(static_cast<int64_t>(var.cVal)); return true;
+    case VT_UI1: bits = var.bVal; return true;
+    case VT_I2: bits = static_cast<uint64_t>(static_cast<int64_t>(var.iVal)); return true;
+    case VT_UI2: bits = var.uiVal; return true;
+    case VT_I4: bits = static_cast<uint64_t>(static_cast<int64_t>(var.lVal)); return true;
+    case VT_UI4: bits = var.ulVal; return true;
+    case VT_INT: bits = static_cast<uint64_t>(static_cast<int64_t>(var.intVal)); return true;
+    case VT_UINT: bits = var.uintVal; return true;
+    case VT_I8: bits = static_cast<uint64_t>(var.llVal); return true;
+    case VT_UI8: bits = var.ullVal; return true;
+    case VT_BOOL: bits = var.boolVal ? 1 : 0; return true;
+    case VT_R4: {
+        uint32_t b = 0;
+        std::memcpy(&b, &var.fltVal, 4);
+        bits = b;
+        return true;
+    }
+    case VT_R8: std::memcpy(&bits, &var.dblVal, 8); return true;
+    default: return false;
+    }
+}
+
 } // namespace
 
 VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::string& name, IDiaSymbol* typeSym,
@@ -1508,36 +1535,45 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
             v.value = "<unreadable>";
             return v;
         }
+        const bool hex = valfmt::HexDisplayFlag();
+        const unsigned size = static_cast<unsigned>(len);
+        uint64_t rawBits = 0;
+        std::memcpy(&rawBits, buf.data(), static_cast<size_t>(len));
+        v.hasRaw = true;
+        v.rawSize = static_cast<uint8_t>(len);
         if (bt == btBool) {
             v.value = buf[0] ? "true" : "false";
+            v.raw = buf[0] ? 1 : 0;
         } else if (bt == btChar) {
-            char c = static_cast<char>(buf[0]);
-            char tmp[32];
-            std::snprintf(tmp, sizeof(tmp), "%d ('%c')", static_cast<int>(c), (c >= 32 && c < 127) ? c : '.');
-            v.value = tmp;
+            v.value = valfmt::FormatChar(buf[0], hex);
+            v.isSigned = true;
+            v.raw = static_cast<uint64_t>(valfmt::SignExtend(rawBits, 1));
         } else if (bt == btFloat && len == 4) {
             float f = 0;
             std::memcpy(&f, buf.data(), 4);
             char tmp[64];
             std::snprintf(tmp, sizeof(tmp), "%.6g", f);
             v.value = tmp;
+            v.isFloat = true;
+            v.f = f;
         } else if (bt == btFloat && len == 8) {
             double d = 0;
             std::memcpy(&d, buf.data(), 8);
             char tmp[64];
             std::snprintf(tmp, sizeof(tmp), "%.12g", d);
             v.value = tmp;
+            v.isFloat = true;
+            v.f = d;
+        } else if (bt == btFloat) {
+            v.hasRaw = false;
+            v.value = "<unsupported float size>";
         } else if (bt == btInt || bt == btLong) {
-            int64_t val = 0;
-            if (len == 1) val = static_cast<int8_t>(buf[0]);
-            else if (len == 2) { int16_t x; std::memcpy(&x, buf.data(), 2); val = x; }
-            else if (len == 4) { int32_t x; std::memcpy(&x, buf.data(), 4); val = x; }
-            else { std::memcpy(&val, buf.data(), 8); }
-            v.value = std::to_string(val);
+            v.value = valfmt::FormatIntegral(rawBits, size, /*isSigned=*/true, hex);
+            v.isSigned = true;
+            v.raw = static_cast<uint64_t>(valfmt::SignExtend(rawBits, size));
         } else {
-            uint64_t val = 0;
-            std::memcpy(&val, buf.data(), static_cast<size_t>(len));
-            v.value = std::to_string(val) + " (" + Hex64(val) + ")";
+            v.value = valfmt::FormatIntegral(rawBits, size, /*isSigned=*/false, hex);
+            v.raw = valfmt::MaskToSize(rawBits, size);
         }
         return v;
     }
@@ -1548,8 +1584,18 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
             v.value = "<unreadable>";
             return v;
         }
-        int64_t val = 0;
-        std::memcpy(&val, buf.data(), static_cast<size_t>(len));
+        uint64_t rawBits = 0;
+        std::memcpy(&rawBits, buf.data(), static_cast<size_t>(len));
+        DWORD enumBt = btInt;
+        typeSym->get_baseType(&enumBt);
+        const bool enumSigned = (enumBt == btInt || enumBt == btLong || enumBt == btChar);
+        const unsigned enumSize = static_cast<unsigned>(len);
+        const int64_t val = enumSigned ? valfmt::SignExtend(rawBits, enumSize)
+                                       : static_cast<int64_t>(valfmt::MaskToSize(rawBits, enumSize));
+        v.hasRaw = true;
+        v.rawSize = static_cast<uint8_t>(len);
+        v.isSigned = enumSigned;
+        v.raw = static_cast<uint64_t>(val);
 
         // Look up enumerator name
         std::string enumMatch;
@@ -1587,7 +1633,8 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
                 }
             }
         }
-        v.value = enumMatch.empty() ? std::to_string(val) : (enumMatch + " (" + std::to_string(val) + ")");
+        v.value = valfmt::FormatEnum(enumMatch, static_cast<uint64_t>(val), enumSize, enumSigned,
+                                     valfmt::HexDisplayFlag());
         return v;
     }
 
@@ -1600,6 +1647,15 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
         uint64_t ptrVal = 0;
         std::memcpy(&ptrVal, buf.data(), 8);
         v.value = Hex64(ptrVal);
+        {
+            BOOL isRefPtr = FALSE;
+            typeSym->get_reference(&isRefPtr);
+            if (!isRefPtr) {  // a pointer's scalar value is its address; references stay non-scalar
+                v.hasRaw = true;
+                v.rawSize = 8;
+                v.raw = ptrVal;
+            }
+        }
 
         if (ptrVal != 0) {
             ComPtr<IDiaSymbol> inner;
@@ -1669,8 +1725,8 @@ VariableView SymbolManager::FormatTypedValue(LoadedModule& mod, const std::strin
             if (TryFormatStdString(typeSym, addr, readMem, prettyStr)) {
                 v.value = std::move(prettyStr);
             } else if (TryReadStdVector(typeSym, addr, readMem, vecView)) {
-                v.value = "{ size=" + std::to_string(vecView.size) +
-                          ", capacity=" + std::to_string(vecView.capacity) + " }";
+                v.value = "{ size=" + valfmt::FormatCount(vecView.size, valfmt::HexDisplayFlag()) +
+                          ", capacity=" + valfmt::FormatCount(vecView.capacity, valfmt::HexDisplayFlag()) + " }";
             } else if (udtName.rfind("std::atomic<", 0) == 0) {
                 uint64_t valAddr = 0;
                 ComPtr<IDiaSymbol> valType;
@@ -1731,7 +1787,8 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
         while (SUCCEEDED(children->Next(1, sym.Put(), &fetched)) && fetched == 1) {
             DWORD dataKind = 0;
             sym->get_dataKind(&dataKind);
-            if (dataKind != DataIsLocal && dataKind != DataIsParam && dataKind != DataIsObjectPtr) {
+            if (dataKind != DataIsLocal && dataKind != DataIsParam && dataKind != DataIsObjectPtr &&
+                dataKind != DataIsConstant) {
                 continue;
             }
 
@@ -1771,6 +1828,12 @@ std::vector<VariableView> SymbolManager::GetFrameLocals(const UnwoundFrame& fram
                     varAddr = va;
                     hasAddr = true;
                 }
+            } else if (locType == LocIsConstant) {
+                // Folded `const`/`constexpr` local (S_CONSTANT): the value lives in the PDB, not the target.
+                VARIANT var{};
+                VariantInit(&var);
+                if (SUCCEEDED(sym->get_value(&var))) isEnreg = VariantToBits(var, regVal);
+                VariantClear(&var);
             }
 
             ComPtr<IDiaSymbol> typeSym;
@@ -1856,13 +1919,19 @@ std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, c
             VariableView szVar{};
             szVar.name = "[size]";
             szVar.typeName = "size_t";
-            szVar.value = std::to_string(vecView.size);
+            szVar.value = valfmt::FormatCount(vecView.size, valfmt::HexDisplayFlag());
+            szVar.hasRaw = true;
+            szVar.rawSize = 8;
+            szVar.raw = vecView.size;
             out.push_back(std::move(szVar));
 
             VariableView capVar{};
             capVar.name = "[capacity]";
             capVar.typeName = "size_t";
-            capVar.value = std::to_string(vecView.capacity);
+            capVar.value = valfmt::FormatCount(vecView.capacity, valfmt::HexDisplayFlag());
+            capVar.hasRaw = true;
+            capVar.rawSize = 8;
+            capVar.raw = vecView.capacity;
             out.push_back(std::move(capVar));
 
             uint64_t limit = std::min<uint64_t>(vecView.size, 64);
@@ -1937,12 +2006,20 @@ std::vector<VariableView> SymbolManager::ExpandVariableHandle(uint32_t handle, c
                         std::memcpy(&raw, rawBuf.data(), static_cast<size_t>(storageBytes));
                         uint64_t mask = (bitLen == 64) ? ~0ULL : ((1ULL << bitLen) - 1ULL);
                         uint64_t extracted = (raw >> bitPos) & mask;
+                        const bool hex = valfmt::HexDisplayFlag();
+                        bv.hasRaw = true;
+                        bv.rawSize = static_cast<uint8_t>(storageBytes);
                         if ((baseType == btInt || baseType == btLong) && bitLen < 64 &&
                             (extracted & (1ULL << (bitLen - 1)))) {
                             int64_t signedVal = static_cast<int64_t>(extracted | ~mask);
-                            bv.value = std::to_string(signedVal);
+                            bv.value = hex ? valfmt::HexPadded(extracted, static_cast<unsigned>((bitLen + 7) / 8))
+                                           : std::to_string(signedVal);
+                            bv.isSigned = true;
+                            bv.raw = static_cast<uint64_t>(signedVal);
                         } else {
-                            bv.value = std::to_string(extracted) + " (" + Hex64(extracted) + ")";
+                            bv.value = hex ? valfmt::HexPadded(extracted, static_cast<unsigned>((bitLen + 7) / 8))
+                                           : std::to_string(extracted) + " (" + Hex64(extracted) + ")";
+                            bv.raw = extracted;
                         }
                     } else {
                         bv.value = "<unreadable>";
@@ -1977,6 +2054,171 @@ bool SymbolManager::IndexPointerHandle(uint32_t handle, int64_t index, const Rea
 
     uint64_t elemAddr = static_cast<uint64_t>(static_cast<int64_t>(exp.address) + index * static_cast<int64_t>(elemSize));
     outVar = FormatTypedValue(mod, "[" + std::to_string(index) + "]", elemType.Get(), elemAddr, true, 0, false, readMem);
+    return true;
+}
+
+bool SymbolManager::LookupGlobalOrConstant(LoadedModule& mod, const std::string& name, const ReadMemFn& readMem,
+                                           VariableView& out) {
+    if (!mod.globalScope) return false;
+    auto tryScope = [&](IDiaSymbol* scope, const std::wstring& wName) -> bool {
+        ComPtr<IDiaEnumSymbols> syms;
+        if (FAILED(scope->findChildren(SymTagData, wName.c_str(), nsfCaseSensitive, syms.Put())) || !syms) {
+            return false;
+        }
+        ComPtr<IDiaSymbol> sym;
+        ULONG fetched = 0;
+        while (SUCCEEDED(syms->Next(1, sym.Put(), &fetched)) && fetched == 1) {
+            DWORD locType = 0;
+            sym->get_locationType(&locType);
+            if (locType == LocIsStatic) {
+                ULONGLONG va = 0;
+                if (SUCCEEDED(sym->get_virtualAddress(&va)) && va != 0) {
+                    ComPtr<IDiaSymbol> tSym;
+                    sym->get_type(tSym.Put());
+                    out = FormatTypedValue(mod, name, tSym.Get(), va, true, 0, false, readMem);
+                    return true;
+                }
+            } else if (locType == LocIsConstant) {
+                // constexpr / static const / class-scope static constexpr folded into S_CONSTANT
+                VARIANT var{};
+                VariantInit(&var);
+                uint64_t bits = 0;
+                bool ok = SUCCEEDED(sym->get_value(&var)) && VariantToBits(var, bits);
+                VariantClear(&var);
+                if (ok) {
+                    ComPtr<IDiaSymbol> tSym;
+                    sym->get_type(tSym.Put());
+                    out = FormatTypedValue(mod, name, tSym.Get(), 0, false, bits, true, readMem);
+                    out.address = 0;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (tryScope(mod.globalScope, Utf8ToWide(name))) return true;
+
+    // `Cls::kX` declared in-class only lives under the UDT.
+    const size_t sep = name.rfind("::");
+    if (sep != std::string::npos && sep > 0 && sep + 2 < name.size()) {
+        const std::wstring wCls = Utf8ToWide(name.substr(0, sep));
+        const std::wstring wMem = Utf8ToWide(name.substr(sep + 2));
+        ComPtr<IDiaEnumSymbols> udts;
+        if (SUCCEEDED(mod.globalScope->findChildren(SymTagUDT, wCls.c_str(), nsfCaseSensitive, udts.Put())) && udts) {
+            ComPtr<IDiaSymbol> udt;
+            ULONG fetched = 0;
+            while (SUCCEEDED(udts->Next(1, udt.Put(), &fetched)) && fetched == 1) {
+                if (tryScope(udt.Get(), wMem)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void SymbolManager::IndexEnumerators(LoadedModule& mod) {
+    mod.enumeratorsIndexed = true;
+    if (!mod.globalScope) return;
+    ComPtr<IDiaEnumSymbols> enums;
+    if (FAILED(mod.globalScope->findChildren(SymTagEnum, nullptr, nsNone, enums.Put())) || !enums) return;
+    ComPtr<IDiaSymbol> en;
+    ULONG fetched = 0;
+    while (SUCCEEDED(enums->Next(1, en.Put(), &fetched)) && fetched == 1) {
+        DWORD enumId = 0;
+        if (FAILED(en->get_symIndexId(&enumId))) continue;
+        std::string enumName;
+        BSTR bName = nullptr;
+        if (SUCCEEDED(en->get_name(&bName)) && bName) enumName = BstrToUtf8(bName);
+        if (!enumName.empty() && enumName.front() == '<') enumName.clear();  // <unnamed-enum-...>
+        std::string shortName;
+        if (size_t p = enumName.rfind("::"); p != std::string::npos) shortName = enumName.substr(p + 2);
+
+        ComPtr<IDiaEnumSymbols> kids;
+        if (FAILED(en->findChildren(SymTagData, nullptr, nsNone, kids.Put())) || !kids) continue;
+        ComPtr<IDiaSymbol> kid;
+        ULONG kf = 0;
+        while (SUCCEEDED(kids->Next(1, kid.Put(), &kf)) && kf == 1) {
+            BSTR bk = nullptr;
+            if (FAILED(kid->get_name(&bk)) || !bk) continue;
+            std::string kname = BstrToUtf8(bk);
+            VARIANT var{};
+            VariantInit(&var);
+            uint64_t bits = 0;
+            bool ok = SUCCEEDED(kid->get_value(&var)) && VariantToBits(var, bits);
+            VariantClear(&var);
+            if (!ok || kname.empty()) continue;
+            const LoadedModule::EnumeratorEntry e{static_cast<uint32_t>(enumId), bits};
+            mod.enumerators.try_emplace(kname, e);
+            if (!enumName.empty()) mod.enumerators.try_emplace(enumName + "::" + kname, e);
+            if (!shortName.empty()) mod.enumerators.try_emplace(shortName + "::" + kname, e);
+        }
+    }
+}
+
+bool SymbolManager::LookupEnumerator(LoadedModule& mod, const std::string& name, const ReadMemFn& readMem,
+                                     VariableView& out) {
+    if (!mod.diaSession) return false;
+    if (!mod.enumeratorsIndexed) IndexEnumerators(mod);
+    auto it = mod.enumerators.find(name);
+    if (it == mod.enumerators.end()) return false;
+    ComPtr<IDiaSymbol> enumType;
+    if (FAILED(mod.diaSession->symbolById(it->second.enumTypeId, enumType.Put())) || !enumType) return false;
+    out = FormatTypedValue(mod, name, enumType.Get(), 0, false, it->second.bits, true, readMem);
+    out.address = 0;
+    return true;
+}
+
+bool SymbolManager::LookupMacro(const UnwoundFrame& frame, LoadedModule& mod, const std::string& name,
+                                VariableView& out) {
+    const uint64_t va = frame.scopeVA ? frame.scopeVA : frame.rip;
+    const SourceLocation loc = ResolveAddress(frame.pid, va);
+    if (loc.sourceFile.empty()) return false;
+
+    if (!mod.sourceDirsLoaded) {
+        mod.sourceDirsLoaded = true;
+        std::unordered_map<std::string, bool> seen;
+        ComPtr<IDiaEnumSourceFiles> files;
+        if (mod.diaSession && SUCCEEDED(mod.diaSession->findFile(nullptr, nullptr, nsNone, files.Put())) && files) {
+            ComPtr<IDiaSourceFile> sf;
+            ULONG fetched = 0;
+            while (SUCCEEDED(files->Next(1, sf.Put(), &fetched)) && fetched == 1 && mod.sourceDirs.size() < 256) {
+                BSTR b = nullptr;
+                if (FAILED(sf->get_fileName(&b)) || !b) continue;
+                std::string f = BstrToUtf8(b);
+                size_t slash = f.find_last_of("\\/");
+                if (slash == std::string::npos) continue;
+                std::string dir = f.substr(0, slash);
+                if (!seen[NormalizePathLower(dir)]) {
+                    seen[NormalizePathLower(dir)] = true;
+                    mod.sourceDirs.push_back(dir);
+                }
+            }
+        }
+    }
+
+    macro::MacroHit hit;
+    if (!m_macros.Find(loc.sourceFile, name, mod.sourceDirs, hit)) return false;
+
+    std::string where = hit.file;
+    if (size_t slash = where.find_last_of("\\/"); slash != std::string::npos) where = where.substr(slash + 1);
+    where += ":" + std::to_string(hit.line);
+
+    out = VariableView{};
+    out.name = name;
+    out.typeName = "#define";
+    if (hit.numeric) {
+        const bool isSigned = !hit.isUnsigned;
+        const int64_t sv = static_cast<int64_t>(hit.value);
+        const bool fits32 = isSigned ? (sv >= INT32_MIN && sv <= INT32_MAX) : (hit.value <= UINT32_MAX);
+        const unsigned size = fits32 ? 4u : 8u;
+        out.value = valfmt::FormatIntegral(hit.value, size, isSigned, valfmt::HexDisplayFlag());
+        out.hasRaw = true;
+        out.isSigned = isSigned;
+        out.raw = hit.value;
+        out.rawSize = static_cast<uint8_t>(size);
+    } else {
+        out.value = hit.body.empty() ? std::string("<empty>") : hit.body;
+    }
+    out.value += "  (macro, " + where + ")";
     return true;
 }
 
@@ -2066,47 +2308,28 @@ bool SymbolManager::EvaluateExpression(const UnwoundFrame& frame, const std::str
         }
     }
 
-    // Global / file-static / static-member lookup in active module (or any loaded target module)
+    // Global / file-static / static-member / compile-time constant lookup in the active module, then any other
+    // loaded module of the process. Then enumerators (`VALUE`, `Enum::VALUE`), then a best-effort #define scan.
     if (!found) {
-        std::wstring wRoot = Utf8ToWide(tokens[0]);
-        auto tryGlobalInMod = [&](LoadedModule* m) -> bool {
-            if (!m || !m->globalScope) return false;
-            ComPtr<IDiaEnumSymbols> syms;
-            if (FAILED(m->globalScope->findChildren(SymTagData, wRoot.c_str(), nsfCaseSensitive, syms.Put())) || !syms) {
-                return false;
-            }
-            ComPtr<IDiaSymbol> sym;
-            ULONG fetched = 0;
-            while (SUCCEEDED(syms->Next(1, sym.Put(), &fetched)) && fetched == 1) {
-                DWORD locType = 0;
-                sym->get_locationType(&locType);
-                if (locType == LocIsStatic) {
-                    ULONGLONG va = 0;
-                    if (SUCCEEDED(sym->get_virtualAddress(&va)) && va != 0) {
-                        ComPtr<IDiaSymbol> tSym;
-                        sym->get_type(tSym.Put());
-                        cur = FormatTypedValue(*m, tokens[0], tSym.Get(), va, true, 0, false, readMem);
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-
+        const std::string& root = tokens[0];
         const uint64_t scopeVA = frame.scopeVA ? frame.scopeVA : frame.rip;
         LoadedModule* curMod = FindModuleForVA(frame.pid, scopeVA);
-        if (tryGlobalInMod(curMod)) {
-            found = true;
-            tokIdx = 1;
-        } else {
-            for (auto& [k, m] : m_modules) {
-                if (k.pid == frame.pid && m.get() != curMod && tryGlobalInMod(m.get())) {
-                    found = true;
-                    tokIdx = 1;
-                    break;
-                }
+        std::vector<LoadedModule*> order;
+        if (curMod) order.push_back(curMod);
+        for (auto& [k, m] : m_modules) {
+            if (k.pid == frame.pid && m.get() != curMod) order.push_back(m.get());
+        }
+        for (LoadedModule* m : order) {
+            if (LookupGlobalOrConstant(*m, root, readMem, cur)) {
+                found = true;
+                break;
             }
         }
+        for (size_t mi = 0; !found && mi < order.size(); ++mi) {
+            found = LookupEnumerator(*order[mi], root, readMem, cur);
+        }
+        if (!found && curMod) found = LookupMacro(frame, *curMod, root, cur);
+        if (found) tokIdx = 1;
     }
     if (!found) return false;
 

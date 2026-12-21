@@ -695,6 +695,39 @@ private:
 
 } // namespace
 
+// Data-tip / conditional-breakpoint fixtures (test_host --cond-loop): enumerators, compile-time constants and
+// object-like #defines, none of which have an address in the target.
+#define FAKE_MAGIC 0xD3D12u
+#define FAKE_MAGIC_ALIAS FAKE_MAGIC
+enum FakeTopology { FAKE_TOPO_POINT = 1, FAKE_TOPO_TRI = 4 };
+enum class FakeMode : uint8_t { Off, On };
+static constexpr uint32_t kFakeMaxDraws = 4096;
+
+static volatile uint32_t g_condSink = 0;
+
+static __declspec(noinline) uint32_t FakeCondHelper(int i) {
+    uint32_t mixed = static_cast<uint32_t>(i) * 3u + 1u; // COND_HELPER_BP
+    g_condSink = g_condSink + mixed;
+    return mixed;
+}
+
+extern "C" FAKE_D3D12_API uint32_t __cdecl FakeCondLoop(int count) {
+    uint32_t acc = 0;
+    for (int i = 0; i < count; ++i) {
+        FakeTopology topo = (i % 2 == 0) ? FAKE_TOPO_TRI : FAKE_TOPO_POINT;
+        FakeMode mode = (i >= 10) ? FakeMode::On : FakeMode::Off;
+        int32_t negOne = -1;
+        acc += static_cast<uint32_t>(i) + static_cast<uint32_t>(topo) + // COND_LOOP_BP
+               static_cast<uint32_t>(mode) + static_cast<uint32_t>(negOne);
+        uint32_t h = FakeCondHelper(i); // COND_CALL_LINE
+        acc ^= h; // COND_AFTER_CALL
+        if (acc == FAKE_MAGIC_ALIAS || acc >= kFakeMaxDraws * 1000u) {
+            acc = 0;
+        }
+    }
+    return acc;
+}
+
 extern "C" FAKE_D3D12_API int __cdecl FakeD3D12CreateDevice(uint32_t adapterIndex, IFakeD3D12Device** ppDevice) {
     if (!ppDevice) {
         return -1;

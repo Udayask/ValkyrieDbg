@@ -37,6 +37,14 @@ inline std::string Hex32(uint32_t v) {
     return buf;
 }
 
+// DAP ValueFormat (`format: {"hex": true}`) on variables/evaluate requests: VS's Hexadecimal Display toggle.
+inline bool WantsHex(const Json& args) {
+    const Json* fmt = args.Find("format");
+    if (!fmt || !fmt->IsObject()) return false;
+    const Json* hex = fmt->Find("hex");
+    return hex && hex->AsBool(false);
+}
+
 inline std::string QuoteWin32Arg(const std::string& arg) {
     if (arg.empty()) return "\"\"";
     bool needsQuotes = false;
@@ -439,7 +447,9 @@ void DapServerT<Traits>::SendDapMessage(const Json& msg) {
             if (m_diag.IsVerbose() || !ok) {
                 if (const Json* b = msg.Find("body")) d["body"] = *b;
             }
-            m_diag.Write("dap", ok ? "info" : "warn", "response", d);
+            // A failed evaluate is routine (VS's Autos window and data tips probe every identifier on the line,
+            // including type names), so it's info, not an always-flushed warn.
+            m_diag.Write("dap", (ok || cmd == "evaluate") ? "info" : "warn", "response", d);
         } else if (kind == "event") {
             std::string evName = msg.Find("event") ? msg.Find("event")->AsString() : "";
             if (m_diag.IsVerbose() || evName == "stopped" || evName == "terminated" ||
@@ -518,8 +528,13 @@ void DapServerT<Traits>::HandleInitialize(int64_t seq, const Json& /*args*/) {
     caps["supportsFunctionBreakpoints"] = true;
     caps["supportsEvaluateForHovers"] = true;
     caps["supportsTerminateRequest"] = true;
-    caps["supportsConditionalBreakpoints"] = false;
+    // Conditions, hit counts and logpoints are evaluated adapter-side on each hit (ShouldReportUserBreakpoint).
+    caps["supportsConditionalBreakpoints"] = true;
+    caps["supportsHitConditionalBreakpoints"] = true;
+    caps["supportsLogPoints"] = true;
     caps["supportsStepBack"] = false;
+    // VS sends `format: {hex: true}` with variables/evaluate (Hexadecimal Display) only when this is advertised.
+    caps["supportsValueFormattingOptions"] = true;
     SendResponse(seq, "initialize", true, caps);
 }
 
@@ -672,11 +687,14 @@ void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
 
     // Collect old bound (pid, address) pairs for this source file to remove from agent
     std::vector<std::pair<uint32_t, uint64_t>> oldAddrs;
+    // VS resends every BP of the file when any one changes: keep hit counts of BPs whose spec is unchanged.
+    std::vector<std::pair<uint32_t, BpCondition>> oldConds;
     {
         std::lock_guard<std::mutex> lk(m_stateMtx);
         auto it = m_sourceBps.find(key);
         if (it != m_sourceBps.end()) {
             for (const auto& bp : it->second) {
+                if (bp.cond.Any()) oldConds.emplace_back(bp.requestedLine, bp.cond);
                 if (!bp.boundSites.empty()) {
                     for (const auto& s : bp.boundSites) oldAddrs.push_back(s);
                 } else if (bp.boundAddress != 0) {
@@ -704,6 +722,13 @@ void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
             pb.sourcePath = srcPath;
             pb.requestedLine = reqLine;
             pb.actualLine = reqLine;
+            ParseBpCondition(item, pb.cond);
+            for (const auto& [oldLine, oc] : oldConds) {
+                if (oldLine == reqLine && oc.SameSpec(pb.cond)) {
+                    pb.cond.hitCount = oc.hitCount;
+                    break;
+                }
+            }
 
             std::string failReason;
             auto sites = m_symbols.ResolveSourceLineAll(srcPath, reqLine);
@@ -748,7 +773,9 @@ void DapServerT<Traits>::HandleSetBreakpoints(int64_t seq, const Json& args) {
             jbp["id"] = pb.dapId;
             jbp["verified"] = pb.verified;
             jbp["line"] = pb.actualLine;
-            if (!pb.verified) {
+            if (!pb.cond.parseError.empty()) {
+                jbp["message"] = pb.cond.parseError;
+            } else if (!pb.verified) {
                 jbp["message"] = "Pending target DLL load";
             }
             bpArray.PushBack(std::move(jbp));
@@ -792,6 +819,7 @@ void DapServerT<Traits>::HandleSetFunctionBreakpoints(int64_t seq, const Json& a
                 fb.dapId = m_nextDapBpId++;
             }
             fb.name = name;
+            ParseBpCondition(item, fb.cond);
 
             uint32_t targetPid = 0;
             uint64_t va = 0;
@@ -807,7 +835,9 @@ void DapServerT<Traits>::HandleSetFunctionBreakpoints(int64_t seq, const Json& a
             Json jbp = Json::MakeObject();
             jbp["id"] = fb.dapId;
             jbp["verified"] = fb.verified;
-            if (!fb.verified) {
+            if (!fb.cond.parseError.empty()) {
+                jbp["message"] = fb.cond.parseError;
+            } else if (!fb.verified) {
                 jbp["message"] = "Pending target DLL load";
             }
             bpArray.PushBack(std::move(jbp));
@@ -1067,6 +1097,8 @@ void DapServerT<Traits>::HandleScopes(int64_t seq, const Json& args) {
 template <AdapterTraits Traits>
 void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
     uint32_t ref = static_cast<uint32_t>(args.Find("variablesReference") ? args.Find("variablesReference")->AsInt(0) : 0);
+    const bool hex = dap_detail::WantsHex(args);
+    valfmt::ScopedHexDisplay hexScope(hex);
     Json varsArr = Json::MakeArray();
 
     bool isLocals = false;
@@ -1095,13 +1127,14 @@ void DapServerT<Traits>::HandleVariables(int64_t seq, const Json& args) {
 
     if (isLocals) {
         std::vector<VariableView> locals;
-        if (cf.localsComputed) {
+        if (cf.localsComputed && cf.cachedLocalsHex == hex) {
             locals = cf.cachedLocals;
         } else {
             locals = m_symbols.GetFrameLocals(cf.frame, MakeReadMemForPid(cf.pid));
             std::lock_guard<std::mutex> lk(m_stateMtx);
             if (auto it = m_framesById.find(cf.frameId); it != m_framesById.end()) {
                 it->second.localsComputed = true;
+                it->second.cachedLocalsHex = hex;
                 it->second.cachedLocals = locals;
             }
         }
@@ -1144,6 +1177,8 @@ template <AdapterTraits Traits>
 void DapServerT<Traits>::HandleEvaluate(int64_t seq, const Json& args) {
     std::string expr = args.Find("expression") ? args.Find("expression")->AsString() : "";
     uint32_t fid = static_cast<uint32_t>(args.Find("frameId") ? args.Find("frameId")->AsInt(0) : 0);
+    const bool hex = dap_detail::WantsHex(args);
+    valfmt::ScopedHexDisplay hexScope(hex);
 
     CachedFrame cf{};
     bool hasFrame = false;
@@ -1161,13 +1196,15 @@ void DapServerT<Traits>::HandleEvaluate(int64_t seq, const Json& args) {
         return;
     }
 
-    if (!cf.localsComputed) {
+    if (!cf.localsComputed || cf.cachedLocalsHex != hex) {
         auto locals = m_symbols.GetFrameLocals(cf.frame, MakeReadMemForPid(cf.pid));
         cf.localsComputed = true;
+        cf.cachedLocalsHex = hex;
         cf.cachedLocals = locals;
         std::lock_guard<std::mutex> lk(m_stateMtx);
         if (auto it = m_framesById.find(cf.frameId); it != m_framesById.end()) {
             it->second.localsComputed = true;
+            it->second.cachedLocalsHex = hex;
             it->second.cachedLocals = std::move(locals);
         }
     }
@@ -1436,6 +1473,7 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
             jbp["id"] = bp.dapId;
             jbp["verified"] = true;
             jbp["line"] = primaryLine;
+            if (!bp.cond.parseError.empty()) jbp["message"] = bp.cond.parseError;
             evBody["breakpoint"] = std::move(jbp);
             SendEvent("breakpoint", evBody);
         }
@@ -1471,6 +1509,7 @@ void DapServerT<Traits>::RebindAllPendingBreakpoints() {
                 Json jbp = Json::MakeObject();
                 jbp["id"] = fb.dapId;
                 jbp["verified"] = true;
+                if (!fb.cond.parseError.empty()) jbp["message"] = fb.cond.parseError;
                 evBody["breakpoint"] = std::move(jbp);
                 SendEvent("breakpoint", evBody);
             }
@@ -1988,6 +2027,26 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
         return;
     }
 
+    // Conditional breakpoints, hit counts and logpoints: a hit that doesn't satisfy them never reaches VS.
+    std::string condError;
+    if (stop.reason == StopReason::Breakpoint && !ShouldReportUserBreakpoint(stop, condError)) {
+        if (curStep != StepMode::None && tempBp != 0 && stop.address == tempBp && stop.threadId == stepTid) {
+            // Co-located with our own step breakpoint: the step has arrived; let the step logic decide.
+            StoppedInfo asStep = stop;
+            asStep.reason = StopReason::InternalBreakpoint;
+            HandleAgentStopped(asStep);
+            return;
+        }
+        ResumeAfterFilteredHit(stop);
+        return;
+    }
+    if (!condError.empty()) {
+        Json outBody = Json::MakeObject();
+        outBody["category"] = "stderr";
+        outBody["output"] = "[wine-dbg] " + condError + "\n";
+        SendEvent("output", outBody);
+    }
+
     // Any real breakpoint / pause / exception cancels active step mode
     if (tempBp != 0) {
         m_client->RemoveBreakpoint(stepPid, tempBp, /*isInternal=*/true);
@@ -2105,6 +2164,321 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
         body["text"] = text;
     }
     SendEvent("stopped", body);
+}
+
+template <AdapterTraits Traits>
+void DapServerT<Traits>::ParseBpCondition(const Json& item, BpCondition& out) {
+    auto str = [&](const char* k) -> std::string {
+        const Json* j = item.Find(k);
+        return (j && j->IsString()) ? j->AsString() : std::string();
+    };
+    auto blank = [](const std::string& v) {
+        for (char c : v) {
+            if (!std::isspace(static_cast<unsigned char>(c))) return false;
+        }
+        return true;
+    };
+    out = BpCondition{};
+    out.condition = str("condition");
+    out.hitCondition = str("hitCondition");
+    out.logMessage = str("logMessage");
+    if (blank(out.condition)) out.condition.clear();
+    if (blank(out.hitCondition)) out.hitCondition.clear();
+    if (!out.condition.empty()) {
+        std::string err;
+        if (!out.expr.Parse(out.condition, err)) out.parseError = "Condition error: " + err;
+    }
+    if (!out.hitCondition.empty()) {
+        std::string err;
+        if (!out.hit.Parse(out.hitCondition, err) && out.parseError.empty()) out.parseError = "Hit count error: " + err;
+    }
+    if (!out.logMessage.empty()) out.logSegments = cond::ParseLogMessage(out.logMessage);
+}
+
+template <AdapterTraits Traits>
+bool DapServerT<Traits>::ResolveConditionName(const UnwoundFrame& frame, const std::vector<VariableView>& locals,
+                                              const std::string& path, cond::Value& out, std::string& err) {
+    VariableView v{};
+    if (!m_symbols.EvaluateExpression(frame, path, MakeReadMemForPid(frame.pid), v, &locals)) {
+        err = "'" + path + "' not found";
+        return false;
+    }
+    if (!v.hasRaw) {
+        err = "'" + path + "' is not a scalar (" + (v.value.empty() ? v.typeName : v.value) + ")";
+        return false;
+    }
+    if (v.isFloat) {
+        out = cond::Value::Float(v.f);
+    } else {
+        const uint8_t size = v.rawSize ? v.rawSize : 8;
+        out = v.isSigned ? cond::Value::Int(static_cast<int64_t>(v.raw), size) : cond::Value::UInt(v.raw, size);
+    }
+    return true;
+}
+
+template <AdapterTraits Traits>
+bool DapServerT<Traits>::ShouldReportUserBreakpoint(const StoppedInfo& stop, std::string& outError) {
+    struct Match {
+        bool isFunc = false;
+        uint32_t dapId = 0;
+        std::string where;
+        BpCondition cond;  // snapshot (Expression is shared, cheap to copy)
+    };
+    std::vector<Match> matches;
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        for (const auto& [key, list] : m_sourceBps) {
+            for (const auto& bp : list) {
+                bool at = (bp.boundPid == stop.pid && bp.boundAddress == stop.address);
+                for (const auto& site : bp.boundSites) at = at || (site.first == stop.pid && site.second == stop.address);
+                if (!at) continue;
+                Match m;
+                m.dapId = bp.dapId;
+                m.where = std::filesystem::path(bp.sourcePath).filename().string() + ":" + std::to_string(bp.actualLine);
+                m.cond = bp.cond;
+                matches.push_back(std::move(m));
+            }
+        }
+        for (const auto& fb : m_funcBps) {
+            if (fb.boundPid != stop.pid || fb.boundAddress != stop.address) continue;
+            Match m;
+            m.isFunc = true;
+            m.dapId = fb.dapId;
+            m.where = fb.name;
+            m.cond = fb.cond;
+            matches.push_back(std::move(m));
+        }
+    }
+    // Unknown site, or any plain BP at this address: stop (a plain BP always wins).
+    if (matches.empty()) return true;
+    for (const auto& m : matches) {
+        if (!m.cond.Any()) return true;
+    }
+
+    Registers regs{};
+    bool gotRegs = stop.hasRegs ? (regs = stop.regs, true) : GetRegsCached(stop.threadId, regs);
+    UnwoundFrame frame{};
+    bool haveFrame = false;
+    std::vector<VariableView> locals;
+    bool localsReady = false;
+    auto ensureFrame = [&]() -> bool {
+        if (haveFrame) return true;
+        if (!gotRegs) return false;
+        auto frames = m_symbols.UnwindStack(stop.pid, regs, MakeReadMemForPid(stop.pid), 1);
+        if (frames.empty()) return false;
+        frame = frames[0];
+        haveFrame = true;
+        return true;
+    };
+    auto ensureLocals = [&]() -> bool {
+        if (!ensureFrame()) return false;
+        if (!localsReady) {
+            locals = m_symbols.GetFrameLocals(frame, MakeReadMemForPid(stop.pid));
+            localsReady = true;
+        }
+        return true;
+    };
+    cond::ResolveFn resolve = [&](const std::string& path, cond::Value& out, std::string& err) -> bool {
+        if (!ensureLocals()) {
+            err = "no frame";
+            return false;
+        }
+        return ResolveConditionName(frame, locals, path, out, err);
+    };
+
+    bool report = false;
+    for (auto& m : matches) {
+        const auto t0 = std::chrono::steady_clock::now();
+        bool stopThis = false;
+        bool passed = true;  // condition satisfied
+        std::string err = m.cond.parseError;
+        if (err.empty() && m.cond.expr.Valid()) {
+            cond::Value v;
+            if (m.cond.expr.Evaluate(resolve, v, err)) passed = v.Truthy();
+        }
+        uint64_t hits = 0;
+        uint64_t evals = 0;
+        if (err.empty() && passed) {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            auto bump = [&](BpCondition& c) {
+                hits = ++c.hitCount;
+                evals = ++c.evalCount;
+            };
+            if (m.isFunc) {
+                for (auto& fb : m_funcBps) {
+                    if (fb.dapId == m.dapId) bump(fb.cond);
+                }
+            } else {
+                for (auto& [key, list] : m_sourceBps) {
+                    for (auto& bp : list) {
+                        if (bp.dapId == m.dapId) bump(bp.cond);
+                    }
+                }
+            }
+        } else {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            for (auto& [key, list] : m_sourceBps) {
+                for (auto& bp : list) {
+                    if (bp.dapId == m.dapId) evals = ++bp.cond.evalCount;
+                }
+            }
+            for (auto& fb : m_funcBps) {
+                if (fb.dapId == m.dapId) evals = ++fb.cond.evalCount;
+            }
+        }
+
+        if (!err.empty()) {
+            // Like the VS native engine: a broken condition stops, with the reason.
+            stopThis = true;
+            if (!outError.empty()) outError += "\n[wine-dbg] ";
+            outError += "Breakpoint condition error at " + m.where + ": " + err;
+        } else if (passed && m.cond.hit.ShouldStop(hits)) {
+            if (!m.cond.logMessage.empty()) {
+                std::string text;
+                for (const auto& seg : m.cond.logSegments) {
+                    if (!seg.isExpr) {
+                        text += seg.text;
+                        continue;
+                    }
+                    VariableView vv{};
+                    std::string e;
+                    cond::Value cv;
+                    if (ensureLocals() &&
+                        m_symbols.EvaluateExpression(frame, seg.text, MakeReadMemForPid(stop.pid), vv, &locals)) {
+                        text += vv.value;
+                    } else if (cond::EvaluateText(seg.text, resolve, cv, e)) {
+                        text += cv.ToString();
+                    } else {
+                        text += "<error: " + (e.empty() ? seg.text : e) + ">";
+                    }
+                }
+                Json outBody = Json::MakeObject();
+                outBody["category"] = "console";
+                outBody["output"] = text + "\n";
+                SendEvent("output", outBody);
+            } else {
+                stopThis = true;
+            }
+        }
+        report = report || stopThis;
+
+        if (m_diag.IsEnabled() && (evals <= 10 || evals % 1000 == 0 || !err.empty())) {
+            Json d = Json::MakeObject();
+            d["id"] = m.dapId;
+            d["where"] = m.where;
+            d["tid"] = stop.threadId;
+            d["evals"] = static_cast<int64_t>(evals);
+            d["hits"] = static_cast<int64_t>(hits);
+            d["stop"] = stopThis;
+            d["us"] = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                               std::chrono::steady_clock::now() - t0).count());
+            if (!err.empty()) d["error"] = err;
+            m_diag.Write("bp", err.empty() ? "info" : "warn", "condition", d);
+        }
+    }
+    return report;
+}
+
+template <AdapterTraits Traits>
+void DapServerT<Traits>::ResumeAfterFilteredHit(const StoppedInfo& stop) {
+    StepMode curStep = StepMode::None;
+    uint32_t stepPid = 0, stepTid = 0;
+    std::string startFile;
+    uint32_t startLine = 0;
+    uint64_t startRsp = 0, startFuncVA = 0, tempBp = 0;
+    {
+        std::lock_guard<std::mutex> lk(m_stateMtx);
+        curStep = m_stepMode;
+        stepPid = m_stepPid;
+        stepTid = m_stepThreadId;
+        startFile = m_stepStartFile;
+        startLine = m_stepStartLine;
+        startRsp = m_stepStartSp;
+        startFuncVA = m_stepStartFuncVA;
+        tempBp = m_tempStepBpAddr;
+    }
+
+    // Nothing in progress, or the step is carried by our own internal BP (StepOut / callee return), which the
+    // agent leaves armed: just continue past the user BP.
+    if (curStep == StepMode::None || tempBp != 0) {
+        ClearStoppedCaches();
+        m_client->Continue(stop.threadId);
+        return;
+    }
+
+    // An agent-side StepRange was in flight; the agent cancelled it when the BP trapped. Rebuild it.
+    Registers sregs{};
+    bool got = (stop.threadId == stepTid && stop.hasRegs) ? (sregs = stop.regs, true) : m_client->GetRegs(stepTid, sregs);
+    if (!got) {
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_stepMode = StepMode::None;
+        }
+        m_diag.Warn("step", "filtered_bp_step_lost", Json::MakeObject());
+        ClearStoppedCaches();
+        m_client->Continue(stop.threadId);
+        return;
+    }
+
+    const uint64_t ip = Arch::GetIp(sregs);
+    if (curStep == StepMode::StepOver && startFuncVA != 0) {
+        // Inside a callee of the stepping frame (e.g. F10 over a call whose body holds a false-condition BP):
+        // finish the step-over with a return BP in the stepping frame, as for an adapter-detected callee.
+        auto frames = m_symbols.UnwindStack(stepPid, sregs, MakeReadMemForPid(stepPid), 16);
+        const bool inStartFrame = !frames.empty() && frames[0].loc.funcStartVA == startFuncVA &&
+                                  frames[0].rsp >= startRsp;
+        if (!inStartFrame) {
+            for (size_t k = 1; k < frames.size(); ++k) {
+                if (frames[k].rip == 0) break;
+                if (frames[k].loc.funcStartVA == startFuncVA && frames[k].rsp >= startRsp) {
+                    uint32_t bpId = 0;
+                    if (m_client->SetBreakpoint(stepPid, frames[k].rip, /*isInternal=*/true, bpId)) {
+                        {
+                            std::lock_guard<std::mutex> lk(m_stateMtx);
+                            m_tempStepBpAddr = frames[k].rip;
+                        }
+                        if (m_diag.IsEnabled()) {
+                            Json d = Json::MakeObject();
+                            d["tid"] = stepTid;
+                            d["retBp"] = dap_detail::Hex64(frames[k].rip);
+                            d["depth"] = static_cast<int64_t>(k);
+                            m_diag.Info("step", "filtered_bp_step_resume_return", d);
+                        }
+                        ClearStoppedCaches();
+                        m_client->Continue(stop.threadId);
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    SourceLocation loc = m_symbols.ResolveAddress(stepPid, ip);
+    const bool lineChanged = loc.valid && !dap_detail::IsHiddenLine(loc.line) &&
+                             (loc.line != startLine || loc.sourceFile != startFile);
+    if (stop.threadId == stepTid && lineChanged) {
+        // The stepping thread reached a new line: that's where the step would have stopped anyway.
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_stepMode = StepMode::None;
+        }
+        Json body = Json::MakeObject();
+        body["reason"] = "step";
+        body["threadId"] = stop.threadId;
+        body["allThreadsStopped"] = true;
+        SendEvent("stopped", body);
+        return;
+    }
+    if (m_diag.IsEnabled()) {
+        Json d = Json::MakeObject();
+        d["tid"] = stepTid;
+        d["hitTid"] = stop.threadId;
+        d["rip"] = dap_detail::Hex64(ip);
+        m_diag.Info("step", "filtered_bp_step_restart", d);
+    }
+    ClearStoppedCaches();
+    StartLineStep(stepPid, stepTid, ip, /*stepOver=*/curStep == StepMode::StepOver);
 }
 
 } // namespace wdbg

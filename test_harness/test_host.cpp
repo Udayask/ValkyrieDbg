@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     int workerCount = 2;
     bool runOptDll = false;
     bool loadNoExpDll = false;
+    bool condLoop = false;
     int waitMs = 0;
     std::string echoArg;
     std::string pidFile;  // optional: write our Win32 PID here (used when stdout is unreachable, e.g. Winlator)
@@ -92,6 +93,8 @@ int main(int argc, char** argv) {
             runOptDll = true;
         } else if (std::strcmp(argv[i], "--noexp") == 0) {
             loadNoExpDll = true;
+        } else if (std::strcmp(argv[i], "--cond-loop") == 0) {
+            condLoop = true;
         } else if (std::strcmp(argv[i], "--wait-ms") == 0 && i + 1 < argc) {
             waitMs = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--pid-file") == 0 && i + 1 < argc) {
@@ -148,6 +151,18 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[host] failed to LoadLibraryA(fake_d3d12.dll), err=%lu\n",
                      static_cast<unsigned long>(GetLastError()));
         return 1;
+    }
+
+    if (condLoop) {
+        // Conditional-breakpoint / data-tip fixture: FakeCondLoop iterates i = 0..19 (cases 183-186).
+        using PfnCondLoop = uint32_t(__cdecl*)(int);
+        auto fn = reinterpret_cast<PfnCondLoop>(GetProcAddress(dll, "FakeCondLoop"));
+        if (!fn) return 22;
+        uint32_t res = fn(20);
+        std::printf("[host] cond-loop result=%u\n", res);
+        std::fflush(stdout);
+        FreeLibrary(dll);
+        return 0;
     }
 
     auto createDevice = reinterpret_cast<PFN_FakeD3D12CreateDevice>(

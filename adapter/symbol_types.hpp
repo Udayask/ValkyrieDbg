@@ -43,6 +43,13 @@ struct VariableView {
     std::string value;
     uint32_t variablesReference = 0; // non-zero if expandable (struct/pointer/array)
     uint64_t address = 0;
+    // Scalar value for breakpoint conditions (set for bool/char/int/enum/float/pointer values and constants).
+    bool hasRaw = false;
+    bool isFloat = false;
+    bool isSigned = false;
+    uint64_t raw = 0;   // integer value; sign-extended to 64 bits when isSigned
+    double f = 0.0;     // floating value when isFloat
+    uint8_t rawSize = 0;  // byte size of the scalar behind `raw` (0 = unknown; conditions then assume 8)
 };
 
 struct ExpandableVar {

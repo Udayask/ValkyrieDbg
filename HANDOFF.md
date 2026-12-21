@@ -10,10 +10,10 @@
 
 - **Stage 1 (Local Windows) — Complete & verified**
 - **Stage 2 (WSL2 Ubuntu-24.04 + Wine 9.0 over TCP) — Complete & verified**
-- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.10) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
+- **Visual Studio VSIX (`ValkyrieDbg.vsix` v1.0.11) — Complete & verified** (installs into both VS 2022 `17.x` and VS 18 `18.x`, `amd64`, bundles `/O2` native binaries + `msdia140.dll` + Skunkworks emblem logos, always-on rotating JSONL flight recorder + **Export Diagnostics .zip**)
 - **C++20 Traits-Bundle Architecture — Complete & verified** (pure compile-time `ArchConcept`, `AgentTraits`, `AdapterTraits` with stateful member instances, bottom-up acyclic concepts, `static_assert` validation, and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides)
-- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 182 core cases, 1,802 matrix cases, 39 in-memory C++20 unit tests (~1.7 s)**
-  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (182), `wine` (35), `soak` (8), `matrix` (1,802), `full` (1,984), `wine-ec` (3 × wine on the phone).
+- **Automated Regression & Combinatorial Suite (`tools/run_all_tests.py` + `tests/unit_tests.cpp`) — 192 core cases, 1,802 matrix cases, 45 in-memory C++20 unit tests (~1.7 s)**
+  - Tiers: `unit` (`unit_tests.exe`), `smoke` (31), `core` (192), `wine` (40), `soak` (8), `matrix` (1,802), `full` (1,994), `wine-ec` (3 × wine on the phone).
   - Measured Windows ↔ WSL2 Wine 9.0 steady-state 50-step soak latency: `F10 next` **p50 = 2.60 ms**, **p95 = 4.13 ms**, **max = 4.49 ms** (`stackTrace` **~1.15 ms**, `locals` **~4.3–6.8 ms**).
 - **Stage 3 (ARM64EC + Android Wine over `adb forward`) — Core done (protocol v4, §5): native ARM64EC breakpoints, software stepping, ARM64 unwinding, `CV_ARM64` locals; verified on a Winlator phone**
 
@@ -80,6 +80,9 @@ adapter/                    # dbg_adapter.exe — Windows C++ DAP server + DIA S
   diag_log.hpp              # Structured JSONL Flight Recorder (ISO timestamps, t_ms/dt_ms, rotating 10-session pruning)
   json.hpp                  # Self-contained JSON parser/serializer (std::isfinite guard, UTF-16 surrogate pair decoding)
   arm64_unwind.hpp          # ARM64 packed/.xdata virtual unwinder + EC_CONTEXT hop + CV_ARM64 register ids (DIA-free, unit-tested)
+  value_format.hpp          # OS-free value text: decimal ("123 (0x7b)") vs VS Hexadecimal Display ("0x0000007b"); per-thread hex flag (§10)
+  macro_scan.hpp            # OS-free best-effort object-like #define lookup through a source file's includes, for data tips (§10)
+  cond_expr.hpp             # OS-free breakpoint condition parser/evaluator (C precedence + conversions), hit counts, logpoint {expr} (§10)
   tcp_client.hpp/.cpp       # Single-send() RPC client + async event reader thread + Detach RPC + RPC latency telemetry
   dia_symbols.hpp/.cpp      # Loads local msdia140.dll via DllGetClassObject; 2-pass exact/inlinee source BP resolution (+15 snap bound), live-range findChildrenExByVA + XMM/8/16-bit reg decoding, bitfields/wchar_t*/typedefs/base-class/static/ptr[i], UWOP_SET_FPREG unwind fix
   dap_server.hpp/.inl       # DapServerT<AdapterTraits> — multi-site BP binding, recursive/multi-thread StepOut, symbol-less 1-step stop (B27), clean Detach, Win32 arg quoting, 4 KB page cache, deadlock-aware Pause
@@ -100,7 +103,7 @@ test_harness/
   fake_d3d12_opt.cpp        # /O2 /Ob2 optimized target (XMM double/float params, 8-bit GPRs, __forceinline templates)
   fake_dxgi.hpp/.cpp        # Secondary DLL + duplicate filename (d3d12_sub/ & dxgi_sub/shared_util.cpp) + shared_inline.hpp
   fake_noexp.cpp            # Zero-export DLL for PE name fallback verification
-  test_host.cpp             # Dynamic LoadLibrary, --opt, --noexp, --reload-dll, --edge 1..24, --echo-arg, --wait-ms, 2-8 worker threads, --crash, --hang, --infinite
+  test_host.cpp             # Dynamic LoadLibrary, --opt, --noexp, --reload-dll, --edge 1..24, --echo-arg, --wait-ms, 2-8 worker threads, --crash, --hang, --infinite, --cond-loop (FakeCondLoop, §10)
   test_launcher.cpp         # Spawns test_host.exe (--grandchild 3-level tree, --dual concurrent children)
 tools/
   run_all_tests.py          # Tiered parallel test runner (--tier smoke|core|wine|soak|matrix|full --jobs N)
@@ -160,6 +163,7 @@ tools/
 35. **LDXR..STXR successor capacity & expression `scopeVA` (`B44`, `protocol/arm64_decode.hpp`, `adapter/dia_symbols.cpp`):** Increased `arm64::Successors::kMax` from 4 to 8 and reserved a slot in `IsLoadExclusive` so conditional exit branches inside an atomic loop can never evict the mandatory post-`STXR` fallthrough (`ipc + 4`). Also updated `EvaluateExpression` to select the active module from `frame.scopeVA` (matching `B34` caller-frame locals).
 36. **ARM64EC-safe `StepOver` callee unwind fallback (`B45`, `adapter/dap_server.inl`):** When `StepOver` lands inside a callee outside `startFuncVA`, the adapter now unwinds 2 frames via `UnwindStack` to obtain `frames[1].rip` instead of blindly reading x64 `[SP]` (which contains stack garbage on ARM64EC and caused `StepOver` to plant a bogus return BP and hang). Only falls back to `[SP]` for non-ARM64 frames when unwinding yields no caller.
 37. **Hidden lines filtered in `stackTrace` (`B46`, `adapter/dia_symbols.cpp`, `adapter/dap_server.inl`):** When a stack frame lands on an MSVC hidden line (`0xF00F00` / `0xFEEFEE`), `HandleStackTrace` calls `SymbolManager::FindPreviousRealLine` to snap to the nearest preceding non-hidden source line in the same function (or omits `source`/`line` if none exists), matching Visual Studio while keeping raw DIA lines intact for `B38` stepping.
+38. **Filtered breakpoint hits must not kill a step in progress (§10, `ResumeAfterFilteredHit`):** the agent cancels its StepRange (`ClearRangeStep`) whenever *any* user BP traps, on any thread. A hit whose condition is false, whose hit count isn't reached, or that is a logpoint is resumed by the adapter. If an F10/F11 was in flight it must be rebuilt: an internal return BP in the stepping frame when the stepping thread is inside a callee, a "step" stop if it already reached a new line, otherwise `StartLineStep` again. StepOut and adapter-planted callee BPs (`m_tempStepBpAddr != 0`) survive in the agent, so those just `Continue`. A user BP co-located with our own step BP is handed back to the step logic as `InternalBreakpoint`. Regression: case 187 and unit test "false-condition BP inside a stepped-over call keeps the F10 alive".
 
 ---
 
@@ -211,6 +215,8 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 9. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
 10. **Agentic debugging (MCP server):** let Claude Code / Gemini CLI drive a live debug session through tools. Proposed design in §7, waiting for review.
 11. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** hotspots, call trees, PMU metrics, an EC/emulation breakdown and wait analysis on Android Winlator and Windows-on-ARM. Proposed design in §8, waiting for review.
+12. **B47: the DAP session doesn't end when the agent connection is lost** (phone reboot, agent crash or Kill, adb forward removed). Planned, not implemented; plan in §9.
+13. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done; see §10. Not yet tried in VS on the real Adreno `d3d12.dll`, and the Wine variants (188–192) haven't run yet (no Wine on the dev box at the time; the phone needs `wine_target.py deploy` for `--cond-loop`).
 
 ---
 
@@ -647,3 +653,147 @@ These keep the ARM64 layers additive, so the core doesn't have to be rewritten:
 5. **ARM64 side:** review and harden the core; add ARM64EC classification, the simpleperf backend, the WoA ETW port, tid mapping, and the phone `wine-ec` runs.
 
 Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit that the other side verifies before building on it.
+
+---
+
+## 9. Next: B47 — end the DAP session when the agent connection is lost — planned, not implemented
+
+Status: plan only; nothing implemented. It is an adapter-only change: no protocol bump, and agents don't need redeploying.
+
+### 9.1 Context
+**Repro (2026-12-21):** VS was in Break All on `SimpleTri12.exe` (Winlator, ARM64EC agent over `adb forward`) when the phone was rebooted. The debuggee and the agent died, but VS kept showing the session as running until a manual Stop.
+
+**Flight recorder** (`session_20261221_133703_24080.jsonl`):
+- The reboot was at ~13:43.
+- At 13:46:11 an `evaluate` made `ReadMemory` RPCs that **failed in 0 ms with 0 response bytes**, so the adapter already knew the socket was dead.
+- No `terminated` was ever sent. VS sent `disconnect` at 13:48:12.
+
+**Root cause:**
+- adb closed the forwarded socket. `TcpClient::ReaderLoop` (`adapter/tcp_client.cpp`) got `recv() <= 0`, set `m_connected = false` and failed the pending RPCs.
+- **Nothing tells `DapServerT`.** The only `exited`/`terminated` path is the agent's `EvtProcessExit` (`adapter/dap_server.inl`, `case MsgType::EvtProcessExit`), and a dead agent can't send it.
+- Every kind of connection loss therefore leaves VS hanging: phone reboot or power-off, agent crash, Kill or Exit in the agent window, `adb forward --remove`, a network drop.
+
+**Second gap:** a half-open TCP connection is never detected, because the adapter's socket has no keepalive. That happens when the remote box loses power and sends no RST, e.g. a WoA device or a PC on the LAN.
+
+**Goal:** within about 1 s of a clean close (~15 s for a half-open connection), VS prints a clear Debug Output line and the session ends.
+
+### 9.2 Changes
+1. **A connection-lost notification in the agent client.**
+   - `adapter/adapter_traits.hpp`:
+     - Add `using ConnectionLostCallback = std::function<void()>;`.
+     - Add `AgentClientConcept` requirement `{ c.SetConnectionLostCallback(std::move(cb)) } -> std::same_as<void>;`.
+   - `adapter/tcp_client.hpp/.cpp`:
+     - New members `m_onConnectionLost` and `std::atomic<bool> m_closingByUs`.
+     - `Disconnect()` sets `m_closingByUs = true` **before** `shutdown`/`closesocket`; `Connect()` resets it.
+     - At the end of `ReaderLoop()`, after failing the pending calls and releasing `m_pendingMtx`: `if (!m_closingByUs && m_onConnectionLost) m_onConnectionLost();`.
+   - **Keepalive** in `Connect()`: `SO_KEEPALIVE` plus `WSAIoctl(SIO_KEEPALIVE_VALS)` with `{onoff=1, keepalivetime=5000, keepaliveinterval=1000}` (`<mstcpip.h>`).
+     - With Windows' 10 probes, a dead peer is detected in ~15 s.
+     - Ignore failures.
+     - It doesn't affect the single-`send()`-per-frame invariant.
+   - `adapter/win32_adapter_traits.hpp`: `TcpAgentClient::SetConnectionLostCallback` forwards to `m_tcp`.
+
+2. **Ending the session in the DAP server** (`adapter/dap_server.hpp/.inl`).
+   - `QueuedAgentEvent` gains `bool connectionLost = false`.
+   - **Registration:** the constructor, next to `SetRpcTraceCallback`, registers a callback that enqueues `{MsgType{}, {}, true}` on the existing `m_evtQueue` / `m_evtCv`.
+     - Going through the queue keeps the order: a `EvtProcessExit` that is already queued is handled first.
+     - The callback runs on the TCP reader thread, so it must only enqueue and never call `Disconnect()`.
+   - `EventWorkerLoop`: if `ev.connectionLost`, call a new `HandleAgentConnectionLost()`.
+   - **New members:**
+     - `std::atomic<bool> m_terminatedSent{false}`, set by the `EvtProcessExit` path.
+     - `m_agentHost` / `m_agentPort` (under `m_stateMtx`), set in `HandleLaunchOrAttach` where it connects. Today they are only logged in `agent_connected`.
+   - **`HandleAgentConnectionLost()`:**
+     - If `m_terminatedSent` is already set (the agent dropped after a normal process exit), only log.
+     - Otherwise:
+       - Log `m_diag.Warn("session", "agent_connection_lost", {host, port, mode, wasStopped})`. Warn records are always flushed, so this survives Export Diagnostics.
+       - Send an `output` event, category `console`: `[ValkyrieDbg] Lost connection to the agent at <host>:<port> (target rebooted, agent exited/killed, or adb forward removed). Ending the debug session.`
+       - `SendEvent("terminated")`, then set `m_terminatedSent`.
+       - Send no `exited`: the exit code is unknown, and `exited` is optional in DAP.
+   - **The `disconnect` that follows from VS:** `HandleTerminateOrDisconnect` already skips the RPCs when `!IsConnected()`. `Disconnect()` on the dead socket is safe, because the reader has already exited and `join()` returns immediately.
+
+3. **Mock and unit test.**
+   - `tests/mock_adapter_components.hpp` `MockAgentClient`:
+     - `SetConnectionLostCallback(...)`;
+     - `SimulateConnectionLost()`, which sets `m_connected = false` and invokes the callback.
+   - `tests/unit_tests.cpp` `TestAdapter_AgentConnectionLostEndsSessionB47`, modelled on `TestAdapter_ExitCodeSentAsSignedInt32B36`:
+     - `InitializeAndLaunch()` + `configurationDone`, emit `EvtStopped` (pause), then `SimulateConnectionLost()`. Expect an `output` containing "Lost connection" and a `terminated`.
+     - `EvtProcessExit`, then `SimulateConnectionLost()`. Expect exactly one `terminated`: a second `WaitForEvent("terminated")` with a short timeout must fail.
+     - Register it in `cases[]` as "Adapter: agent connection lost ends the DAP session (B47)".
+
+4. **E2E regression:** `tools/tests_extended.py` case **182 "B47 agent killed while stopped ends the session"**.
+   - Locally, launch `test_launcher`/`test_host` with a `fake_d3d12.cpp` breakpoint.
+   - Wait for `stopped`, then kill that session's agent by PID.
+   - Expect `terminated` within 5 s, and the adapter to exit after `disconnect`.
+   - Renumber the proposed (unimplemented) cases: §7.5 MCP 182/183 → 183/184, and §8.6 profiler 184+ → 185+.
+
+5. **Docs:**
+   - HANDOFF §4: new B47 item (connection lost → `terminated`; keepalive; `m_closingByUs` tells our own disconnect apart).
+   - CLAUDE.md: one line under the agent/adapter split.
+   - This section: mark it done.
+
+### 9.3 Verification
+- Build Debug, Release and RelWithDebInfo.
+- `build\bin\Release\unit_tests.exe`: the new B47 test passes, along with the existing tests.
+- `python tools\run_all_tests.py "182." --jobs 1`, then `--tier smoke --jobs 8` and `--tier core`. Check that normal terminate/detach paths send no second `terminated` and log no spurious `agent_connection_lost`.
+- **Manual repro on the phone:**
+  - VS runs the dev adapter (`VALKYRIEDBG_ROOT` or the dev binaries folder).
+  - Launch SimpleTri12 → Break All → `adb reboot`, or Kill in the agent window.
+  - Within ~1 s VS shows the "Lost connection" line and the session ends, and the flight recorder contains `agent_connection_lost`.
+- Optional: `--tier wine-ec --jobs 1` on the phone.
+
+---
+
+## 10. Hexadecimal Display, data tips for compile-time values, conditional breakpoints
+
+All adapter-side; no protocol bump and no agent change.
+
+### 10.1 Hexadecimal Display
+- VS only sends `format: {hex: true}` with `variables`/`evaluate` when `initialize` advertises `supportsValueFormattingOptions`. Before, it wasn't advertised and `format` was ignored, so the toggle did nothing.
+- `HandleVariables`/`HandleEvaluate` read `format.hex` (`dap_detail::WantsHex`) and set the per-thread flag for the request with `valfmt::ScopedHexDisplay`. All value text goes through `adapter/value_format.hpp`: base types, enums, bitfields and `std::vector` size/capacity.
+  - Decimal output is unchanged: `-5`, `123 (0x7b)`, `65 ('A')`, `NAME (4)`.
+  - Hex output matches VS: zero-padded to the type size, signed values in two's complement (`int -1` → `0xffffffff`, `uint8_t 10` → `0x0a`, `NAME (0x00000004)`).
+  - Pointers and the Registers scope are hex in both modes. Floats are unchanged.
+- `CachedFrame::cachedLocalsHex` records the mode the cached locals were formatted in. A mode change recomputes them.
+
+### 10.2 Data tips on names without an address
+Data tips and Autos arrive as `evaluate` requests. `EvaluateExpression` resolves the root name as follows: frame locals, then implicit `this->`, then globals. Three fallbacks were added after the globals (`dia_symbols.cpp`):
+- **Compile-time constants:** `S_CONSTANT` / `LocIsConstant`, i.e. `constexpr`, `static const` and class-scope `Cls::kX` (looked up under the UDT). The VARIANT value is converted to bits (`VariantToBits`) and formatted by the symbol's type. Folded local constants now appear in Locals too.
+- **Enumerators:** a lazy per-module index (`LoadedModule::enumerators`), built on the first miss, keyed by `VALUE`, `Enum::VALUE` and `Outer::Enum::VALUE`. The result is formatted through the enum type, e.g. `FAKE_TOPO_TRI (4)`, type `FakeTopology`.
+- **`#define`s** (best effort; PDBs have no macros): `adapter/macro_scan.hpp` scans the frame's source file, then its includes breadth-first to depth 3. Includes resolve relative to the including file, then against the module's source directories from DIA.
+  - It picks up object-like `#define`s only, follows alias chains (`#define A B`), and caches per file by mtime.
+  - Integer literals show as numbers (hex mode applies). Anything else shows the body text. The value carries a `(macro, file:line)` suffix, and the type is `#define`.
+  - No preprocessing: `#if` isn't honoured, the first textual definition wins, and function-like macros are skipped.
+- Failed `evaluate` responses now log at `info`, not `warn`. Autos and data tips probe every identifier on the line, type names included, so failures are routine.
+
+### 10.3 Conditional breakpoints, hit counts, logpoints
+- Capabilities: `supportsConditionalBreakpoints`, `supportsHitConditionalBreakpoints`, `supportsLogPoints`. `setBreakpoints` and `setFunctionBreakpoints` parse `condition` / `hitCondition` / `logMessage` once (`ParseBpCondition`).
+  - A syntax error is returned as the breakpoint's `message`. The BP stays bound and stops, with a `Breakpoint condition error at file:line: …` stderr line, as the VS native engine does.
+  - Hit counts survive a re-send of the file's BPs when the BP's spec is unchanged.
+- `adapter/cond_expr.hpp` is a precedence-climbing parser over integer, float, char, `true`/`false`/`nullptr` literals and name paths (`this->m.x[2]`, `Ns::kMax`, `FakeMode::On`, macros).
+  - Operators: `! - + ~ * / % + - << >> < <= > >= == != & ^ | && ||`. `&&` and `||` short-circuit.
+  - C++ integral promotion and usual arithmetic conversions apply, with 32-bit `int`. So `negOne == 0xffffffff` is true and `-1 < 1u` is false.
+  - Names resolve through `EvaluateExpression`, whose `VariableView` now carries the raw scalar (`hasRaw`/`raw`/`isSigned`/`isFloat`/`rawSize`).
+  - Not supported: calls, casts, assignment, `?:`, strings.
+- On every `StopReason::Breakpoint`, `ShouldReportUserBreakpoint` finds all user BPs bound at `(pid, address)` (source and function).
+  - A plain BP always stops.
+  - Otherwise: if the condition holds, `++hitCount` and test `hitCondition` (`N`/`==N`, `>=N`, `%N`; hit counts only count hits whose condition held, as in VS). Then either log (`logMessage`: `{expr}` uses the display value, or the evaluator for arithmetic; `{{`/`}}` are literal braces) or stop.
+  - If any BP at the address says stop, the stop is reported. Otherwise `ResumeAfterFilteredHit` resumes (§4 item 38).
+  - Flight recorder: `bp`/`condition` for the first 10 evaluations of each BP, then every 1000th, and always on error.
+- **Cost:** a filtered hit is a full agent round trip (stop event, regs, locals, Continue), about 1–7 ms on the phone. A conditional BP in a hot loop slows the target accordingly. Agent-side pre-filtering of simple `reg/mem <op> const` conditions would remove the round trip, but needs a protocol bump.
+- **Known gaps:**
+  - When a *different* thread's filtered hit cancels an in-flight StepRange and the stepping thread is still on its start line, the adapter re-issues `StartLineStep`, which freezes the hit thread with IP back on the BP. When it's thawed it traps again, so that one hit is evaluated twice (hit count +1, logpoint printed twice).
+  - The symbol engine has no lock of its own. Condition evaluation runs on the event thread, as rebinds already did, while VS can't query the stopped state.
+  - VS's "When changed" condition isn't expressible in DAP.
+
+### 10.4 Tests
+- Unit tests (`tests/unit_tests.cpp`):
+  - value-format vectors;
+  - `MacroScanner` with in-memory includes;
+  - `cond_expr` precedence, conversions, errors, hit conditions and log segments;
+  - DAP-level: `format.hex` reaching the symbol engine and recomputing locals; conditional, `%N`, logpoint and condition-error filtering; a false-condition BP inside a stepped-over call keeping the F10 alive.
+- E2E (`tools/tests_extended.py`, `test_host --cond-loop` → `fake_d3d12!FakeCondLoop`):
+  - 183: hex/decimal display.
+  - 184: data tips for an enumerator, an `enum class` member, `constexpr` and `#define` (plus an alias).
+  - 185: conditions with enumerators.
+  - 186: hit counts, logpoints, syntax error.
+  - 187: F10 over a call whose callee holds a false-condition BP or a logpoint.
+  - 188–192: the same five cases on Wine.

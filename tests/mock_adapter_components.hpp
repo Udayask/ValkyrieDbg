@@ -1,9 +1,11 @@
 #pragma once
 
 #include "adapter_traits.hpp"
+#include "value_format.hpp"
 #include "win32_adapter_traits.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -537,6 +539,8 @@ public:
 
     std::vector<VariableView> GetFrameLocals(const UnwoundFrame& frame, const ReadMemFn& /*readMem*/) {
         std::lock_guard<std::mutex> lk(m_mtx);
+        ++frameLocalsCalls;
+        lastHexDisplay = valfmt::HexDisplayFlag();
         auto it = m_locals.find(frame.rip);
         return (it != m_locals.end()) ? it->second : std::vector<VariableView>{};
     }
@@ -557,12 +561,15 @@ public:
                             const ReadMemFn& /*readMem*/, VariableView& outVar,
                             const std::vector<VariableView>* /*precomputedLocals*/ = nullptr) {
         std::lock_guard<std::mutex> lk(m_mtx);
+        lastHexDisplay = valfmt::HexDisplayFlag();
         auto it = m_evalResults.find(expr);
         if (it == m_evalResults.end()) return false;
         outVar = it->second;
         return true;
     }
 
+    std::atomic<int> frameLocalsCalls{0};
+    std::atomic<bool> lastHexDisplay{false};  // valfmt::HexDisplayFlag() seen by the last locals/eval call
     int moduleLoadCount = 0;
     int moduleUnloadCount = 0;
     std::vector<std::string> symbolPaths;

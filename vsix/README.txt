@@ -1,4 +1,4 @@
-ValkyrieDbg 1.0.10 - DLL debugger for Windows, Wine (WSL2) and Winlator (Android)
+ValkyrieDbg 1.0.11 - DLL debugger for Windows, Wine (WSL2) and Winlator (Android)
 ==============================================================================
 
 INSTALL

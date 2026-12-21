@@ -1,9 +1,11 @@
 #pragma once
 
 #include "adapter_traits.hpp"
+#include "cond_expr.hpp"
 #include "diag_log.hpp"
 #include "json.hpp"
 #include "symbol_types.hpp"
+#include "value_format.hpp"
 #include "wire_protocol.hpp"
 
 #include <atomic>
@@ -66,6 +68,24 @@ private:
         StepOut,
     };
 
+    // Condition / hit count / logpoint attached to a user breakpoint (DAP `condition`, `hitCondition`,
+    // `logMessage`). Parsed once at setBreakpoints time; evaluated by the adapter on every hit.
+    struct BpCondition {
+        std::string condition;
+        std::string hitCondition;
+        std::string logMessage;
+        cond::Expression expr;
+        cond::HitCondition hit;
+        std::vector<cond::LogSegment> logSegments;
+        std::string parseError;  // condition/hitCondition syntax error: the BP stops and reports it
+        uint64_t hitCount = 0;   // hits that passed `condition` (what `hitCondition` is tested against)
+        uint64_t evalCount = 0;  // every evaluation, for diagnostics
+        bool Any() const { return !condition.empty() || !hitCondition.empty() || !logMessage.empty(); }
+        bool SameSpec(const BpCondition& o) const {
+            return condition == o.condition && hitCondition == o.hitCondition && logMessage == o.logMessage;
+        }
+    };
+
     struct PendingSourceBp {
         uint32_t dapId = 0;
         std::string sourcePath;
@@ -75,6 +95,7 @@ private:
         uint64_t boundAddress = 0;
         std::vector<std::pair<uint32_t, uint64_t>> boundSites;
         bool verified = false;
+        BpCondition cond;
     };
 
     struct PendingFuncBp {
@@ -83,6 +104,7 @@ private:
         uint32_t boundPid = 0;
         uint64_t boundAddress = 0;
         bool verified = false;
+        BpCondition cond;
     };
 
     struct CachedFrame {
@@ -93,6 +115,7 @@ private:
         uint32_t localsScopeRef = 0;
         uint32_t regsScopeRef = 0;
         bool localsComputed = false;
+        bool cachedLocalsHex = false;  // display mode cachedLocals were formatted in
         std::vector<VariableView> cachedLocals;
     };
 
@@ -134,6 +157,17 @@ private:
     void EventWorkerLoop();
     void ProcessAgentEvent(const QueuedAgentEvent& ev);
     void HandleAgentStopped(const StoppedInfo& stop);
+
+    // Conditional breakpoints / hit counts / logpoints
+    static void ParseBpCondition(const Json& item, BpCondition& out);
+    // Evaluates the conditions of every user BP bound at (stop.pid, stop.address); emits logpoint output.
+    // Returns true if the stop should be reported to the client. `outError` = condition error text (stops).
+    bool ShouldReportUserBreakpoint(const StoppedInfo& stop, std::string& outError);
+    bool ResolveConditionName(const UnwoundFrame& frame, const std::vector<VariableView>& locals,
+                              const std::string& path, cond::Value& out, std::string& err);
+    // A filtered hit (false condition, hit count not reached, logpoint) resumes the target, keeping any
+    // F10/F11/Shift+F11 in progress alive (the agent cancels its StepRange whenever a user BP is hit).
+    void ResumeAfterFilteredHit(const StoppedInfo& stop);
 
     struct MemPageKey {
         uint32_t pid = 0;

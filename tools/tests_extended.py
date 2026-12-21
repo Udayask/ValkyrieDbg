@@ -2262,6 +2262,226 @@ def tc180_list_processes_rpc_and_cli(wine=False):
                 pass
 
 
+def _cond_loop_prog(wine):
+    return (wine_target.WINE_DBG_WIN + r"\test_host.exe") if wine else TEST_HOST_EXE
+
+
+def _evaluate_raw(dap, fid, expr, context="watch", hex_mode=None):
+    """evaluate that returns the whole response (success or not) instead of raising."""
+    args = {"frameId": fid, "expression": expr, "context": context}
+    if hex_mode is not None:
+        args["format"] = {"hex": hex_mode}
+    seq = dap.send("evaluate", args)
+    while True:
+        m = dap.read_message()
+        if m.get("type") == "event":
+            dap.events.append(m)
+            continue
+        if m.get("type") == "response" and m.get("request_seq") == seq:
+            return m
+
+
+def _variables_map(dap, ref, hex_mode=None):
+    args = {"variablesReference": ref}
+    if hex_mode is not None:
+        args["format"] = {"hex": hex_mode}
+    return {v["name"]: v for v in dap.request("variables", args)["body"]["variables"]}
+
+
+def tc183_hex_decimal_display(wine=False):
+    """VS "Hexadecimal Display": variables/evaluate honour format.hex (capability supportsValueFormattingOptions)."""
+    dap, wp = _start(_port(), _cond_loop_prog(wine), ["--cond-loop"], wine=wine)
+    try:
+        ln = find_line(FAKE_D3D12_CPP, "// COND_LOOP_BP")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": ln}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped", timeout=15.0)
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+        loc_ref = dap.request("scopes", {"frameId": fid})["body"]["scopes"][0]["variablesReference"]
+
+        dec = _variables_map(dap, loc_ref)
+        assert dec["negOne"]["value"] == "-1", dec["negOne"]
+        assert dec["i"]["value"] == "0", dec["i"]
+        assert dec["topo"]["value"] == "FAKE_TOPO_TRI (4)", dec["topo"]
+        assert dec["mode"]["value"] == "Off (0)", dec["mode"]
+
+        hx = _variables_map(dap, loc_ref, hex_mode=True)
+        assert hx["negOne"]["value"] == "0xffffffff", hx["negOne"]
+        assert hx["i"]["value"] == "0x00000000", hx["i"]
+        assert hx["topo"]["value"] == "FAKE_TOPO_TRI (0x00000004)", hx["topo"]
+        assert hx["mode"]["value"] == "Off (0x00)", hx["mode"]
+
+        # Toggling back must not serve the cached hex strings.
+        dec2 = _variables_map(dap, loc_ref, hex_mode=False)
+        assert dec2["negOne"]["value"] == "-1", dec2["negOne"]
+
+        r = _evaluate_raw(dap, fid, "negOne", hex_mode=True)
+        assert r["success"] and r["body"]["result"] == "0xffffffff", r
+        r = _evaluate_raw(dap, fid, "negOne")
+        assert r["success"] and r["body"]["result"] == "-1", r
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc184_hover_enumerators_constants_macros(wine=False):
+    """Data tips on names with no address: enumerators, constexpr constants and object-like #defines."""
+    dap, wp = _start(_port(), _cond_loop_prog(wine), ["--cond-loop"], wine=wine)
+    try:
+        ln = find_line(FAKE_D3D12_CPP, "// COND_LOOP_BP")
+        dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [{"line": ln}]})
+        dap.request("configurationDone")
+        ev = dap.wait_event("stopped", timeout=15.0)
+        fid = _frames(dap, ev["body"]["threadId"])[0]["id"]
+
+        def hover(expr, hex_mode=None):
+            r = _evaluate_raw(dap, fid, expr, context="hover", hex_mode=hex_mode)
+            assert r.get("success"), f"hover {expr!r} failed: {r}"
+            return r["body"]
+
+        b = hover("FAKE_TOPO_TRI")
+        assert b["result"] == "FAKE_TOPO_TRI (4)", b
+        assert "FakeTopology" in b.get("type", ""), b
+        assert hover("FakeMode::On")["result"] == "On (1)"
+        assert hover("FAKE_TOPO_POINT", hex_mode=True)["result"] == "FAKE_TOPO_POINT (0x00000001)"
+
+        assert hover("kFakeMaxDraws")["result"] == "4096 (0x1000)"
+        assert hover("kFakeMaxDraws", hex_mode=True)["result"] == "0x00001000"
+
+        magic_line = find_line(FAKE_D3D12_CPP, "#define FAKE_MAGIC 0xD3D12u")
+        m = hover("FAKE_MAGIC")
+        assert m["result"].startswith("867602 (0xd3d12)"), m
+        assert f"macro, fake_d3d12.cpp:{magic_line}" in m["result"], m
+        assert m.get("type") == "#define", m
+        assert hover("FAKE_MAGIC_ALIAS")["result"].startswith("867602 (0xd3d12)")
+        assert hover("FAKE_MAGIC", hex_mode=True)["result"].startswith("0x000d3d12")
+
+        # Ordinary locals still win, and unknown names (types, typos) still fail cleanly.
+        assert hover("negOne")["result"] == "-1"
+        assert not _evaluate_raw(dap, fid, "FAKE_NO_SUCH_NAME", context="hover").get("success")
+        assert not _evaluate_raw(dap, fid, "uint32_t", context="hover").get("success")
+    finally:
+        _cleanup(dap, wp)
+
+
+def _run_cond_session(wine, breakpoints, on_stop=None, func_breakpoints=None, timeout=40.0):
+    """Runs test_host --cond-loop with the given fake_d3d12.cpp breakpoints until the target exits.
+
+    Returns (stops, outputs, bp_response): `stops` lists the value of `i` at every reported stop, `outputs` the
+    text of every `output` event. `on_stop(dap, ev, fid)` may act on a stop; returning "handled" means it already
+    resumed the target.
+    """
+    dap, wp = _start(_port(), _cond_loop_prog(wine), ["--cond-loop"], wine=wine)
+    stops, outputs = [], []
+    try:
+        bp_resp = dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": breakpoints})
+        if func_breakpoints:
+            dap.request("setFunctionBreakpoints", {"breakpoints": func_breakpoints})
+        dap.request("configurationDone")
+        deadline = time.time() + timeout
+        pending = list(dap.events)
+        dap.events.clear()
+        while True:
+            if pending:
+                msg = pending.pop(0)
+            else:
+                remaining = deadline - time.time()
+                assert remaining > 0, f"timed out; stops so far {stops}"
+                msg = dap.read_message(timeout=remaining)
+            if msg.get("type") != "event":
+                continue
+            name = msg.get("event")
+            if name == "output":
+                outputs.append(msg["body"].get("output", ""))
+            elif name == "stopped":
+                tid = msg["body"]["threadId"]
+                fid = _frames(dap, tid)[0]["id"]
+                r = _evaluate_raw(dap, fid, "i")
+                stops.append(int(r["body"]["result"]) if r.get("success") else None)
+                handled = on_stop(dap, msg, fid) if on_stop else None
+                if handled != "handled":
+                    dap.request("continue", {"threadId": tid})
+                pending.extend(dap.events)
+                dap.events.clear()
+            elif name in ("terminated", "exited"):
+                if name == "terminated":
+                    break
+        return stops, outputs, bp_resp
+    finally:
+        _cleanup(dap, wp)
+
+
+def tc185_conditional_breakpoints(wine=False):
+    """Conditional breakpoints: plain comparisons, && with an enumerator, and an enum-class comparison."""
+    ln = find_line(FAKE_D3D12_CPP, "// COND_LOOP_BP")
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "condition": "i == 7"}])
+    assert stops == [7], stops
+    # topo is FAKE_TOPO_TRI on even iterations
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "condition": "i > 13 && topo == FAKE_TOPO_TRI"}])
+    assert stops == [14, 16, 18], stops
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "condition": "mode == FakeMode::On && (i & 3) == 0 || negOne != -1"}])
+    assert stops == [12, 16], stops
+
+
+def tc186_hit_count_logpoint_and_bad_condition(wine=False):
+    """Hit counts (%N, >=N, N), logpoints with {expr} interpolation, and a condition syntax error."""
+    ln = find_line(FAKE_D3D12_CPP, "// COND_LOOP_BP")
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "hitCondition": "%5"}])
+    assert stops == [4, 9, 14, 19], stops
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "hitCondition": ">=18"}])
+    assert stops == [17, 18, 19], stops
+    # hit count counts only hits whose condition held: the 2nd odd i is 3
+    stops, _, _ = _run_cond_session(wine, [{"line": ln, "condition": "i % 2 == 1", "hitCondition": "2"}])
+    assert stops == [3], stops
+
+    stops, outputs, _ = _run_cond_session(wine, [{"line": ln, "logMessage": "iter i={i} topo={topo} sum={i * 2 + 1} {{x}}"}])
+    assert stops == [], stops
+    lines = [o.strip() for o in outputs if o.startswith("iter ")]
+    assert len(lines) == 20, outputs
+    assert lines[0] == "iter i=0 topo=FAKE_TOPO_TRI (4) sum=1 {x}", lines[0]
+    assert lines[7] == "iter i=7 topo=FAKE_TOPO_POINT (1) sum=15 {x}", lines[7]
+
+    stops, outputs, resp = _run_cond_session(wine, [{"line": ln, "condition": "i =="}])
+    bp = resp["body"]["breakpoints"][0]
+    # (unverified here: the DLL isn't loaded yet; the syntax error replaces the "pending" message)
+    assert "Condition error" in bp.get("message", ""), bp
+    assert stops == list(range(20)), stops
+    assert any("Breakpoint condition error at fake_d3d12.cpp" in o for o in outputs), outputs
+
+
+def tc187_step_over_call_with_false_condition_bp(wine=False):
+    """F10 over a call whose callee holds a breakpoint with a false condition (or a logpoint) completes the step."""
+    call_ln = find_line(FAKE_D3D12_CPP, "// COND_CALL_LINE")
+    after_ln = find_line(FAKE_D3D12_CPP, "// COND_AFTER_CALL")
+    helper_ln = find_line(FAKE_D3D12_CPP, "// COND_HELPER_BP")
+    for helper_bp in ({"line": helper_ln, "condition": "i == 1000"},
+                      {"line": helper_ln, "logMessage": "helper i={i}"}):
+        state = {"stepped": False, "landed": None}
+
+        def on_stop(dap, ev, fid):
+            if state["stepped"]:
+                return None
+            state["stepped"] = True
+            assert ev["body"]["reason"] == "breakpoint", ev
+            tid = ev["body"]["threadId"]
+            # Drop the call-line BP so only the step decides where we stop next.
+            dap.request("setBreakpoints", {"source": {"path": FAKE_D3D12_CPP}, "breakpoints": [helper_bp]})
+            dap.request("next", {"threadId": tid})
+            sev = dap.wait_event("stopped", timeout=15.0)
+            assert sev["body"]["reason"] == "step", sev
+            top = _frames(dap, sev["body"]["threadId"])[0]
+            state["landed"] = (top["name"], top["line"])
+            return None
+
+        stops, outputs, _ = _run_cond_session(wine, [{"line": call_ln, "condition": "i == 2"}, helper_bp],
+                                              on_stop=on_stop)
+        assert state["landed"] is not None and "FakeCondLoop" in state["landed"][0] and \
+            state["landed"][1] == after_ln, (helper_bp, state)
+        assert stops == [2], (helper_bp, stops)
+        if "logMessage" in helper_bp:
+            helper_lines = [o.strip() for o in outputs if o.startswith("helper ")]
+            assert helper_lines == [f"helper i={n}" for n in range(20)], helper_lines
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -2385,4 +2605,20 @@ EXTENDED_TESTS = [
     ("180. [§5.2] ListProcesses RPC via dbg_adapter --list-processes", tc180_list_processes_rpc_and_cli),
     ("181. [Wine 9.0] [§5.2] ListProcesses RPC via dbg_adapter --list-processes",
      lambda: tc180_list_processes_rpc_and_cli(wine=True)),
+    # 182 is reserved for B47 (HANDOFF §9).
+    ("183. [UX] Hexadecimal Display: variables/evaluate honour format.hex", tc183_hex_decimal_display),
+    ("184. [UX] Data tips: enumerators, constexpr constants, #defines", tc184_hover_enumerators_constants_macros),
+    ("185. [UX] Conditional breakpoints (comparisons, enumerators, enum class)", tc185_conditional_breakpoints),
+    ("186. [UX] Hit counts, logpoints, condition syntax error", tc186_hit_count_logpoint_and_bad_condition),
+    ("187. [UX] F10 over a call whose callee has a false-condition BP / logpoint", tc187_step_over_call_with_false_condition_bp),
+    ("188. [Wine 9.0] [UX] Hexadecimal Display: variables/evaluate honour format.hex",
+     lambda: tc183_hex_decimal_display(wine=True)),
+    ("189. [Wine 9.0] [UX] Data tips: enumerators, constexpr constants, #defines",
+     lambda: tc184_hover_enumerators_constants_macros(wine=True)),
+    ("190. [Wine 9.0] [UX] Conditional breakpoints (comparisons, enumerators, enum class)",
+     lambda: tc185_conditional_breakpoints(wine=True)),
+    ("191. [Wine 9.0] [UX] Hit counts, logpoints, condition syntax error",
+     lambda: tc186_hit_count_logpoint_and_bad_condition(wine=True)),
+    ("192. [Wine 9.0] [UX] F10 over a call whose callee has a false-condition BP / logpoint",
+     lambda: tc187_step_over_call_with_false_condition_bp(wine=True)),
 ]

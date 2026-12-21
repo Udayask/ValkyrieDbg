@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arm64_unwind.hpp"
+#include "macro_scan.hpp"
 #include "symbol_types.hpp"
 #include "wire_protocol.hpp"
 
@@ -80,6 +81,17 @@ private:
         std::unordered_map<uint64_t, SourceLocation> addrLocCache;
         bool pdataLoaded = false;
 
+        // Lazy enumerator index for data tips/conditions: "VALUE" and "Enum::VALUE" -> (enum type, value bits).
+        struct EnumeratorEntry {
+            uint32_t enumTypeId = 0;
+            uint64_t bits = 0;
+        };
+        std::unordered_map<std::string, EnumeratorEntry> enumerators;
+        bool enumeratorsIndexed = false;
+        // Unique directories of the module's source files (include search path for the #define scan).
+        std::vector<std::string> sourceDirs;
+        bool sourceDirsLoaded = false;
+
         ~LoadedModule();
     };
 
@@ -109,6 +121,12 @@ private:
                                   uint64_t addr, bool hasAddr, uint64_t regVal, bool isEnregistered,
                                   const ReadMemFn& readMem);
     std::string DescribeType(IDiaSymbol* typeSym);
+    // EvaluateExpression root-name fallbacks (compile-time values; no address).
+    bool LookupGlobalOrConstant(LoadedModule& mod, const std::string& name, const ReadMemFn& readMem,
+                                VariableView& out);
+    bool LookupEnumerator(LoadedModule& mod, const std::string& name, const ReadMemFn& readMem, VariableView& out);
+    bool LookupMacro(const UnwoundFrame& frame, LoadedModule& mod, const std::string& name, VariableView& out);
+    void IndexEnumerators(LoadedModule& mod);
     bool ResolveRegValue(uint32_t cvRegId, const X64Regs& regs, uint64_t& outVal, bool arm64 = false) const;
 
     HMODULE m_msdiaModule = nullptr;
@@ -119,6 +137,7 @@ private:
 
     uint32_t m_nextVarHandle = 1000;
     std::unordered_map<uint32_t, ExpandableVar> m_expandables;
+    macro::MacroScanner m_macros;
 };
 
 } // namespace wdbg

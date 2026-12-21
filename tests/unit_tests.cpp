@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -2967,6 +2968,490 @@ void TestAdapter_Arm64EcIcallStepInShortcut() {
 
 } // namespace
 
+// -----------------------------------------------------------------------------
+// Hex/decimal display, data-tip helpers, conditional breakpoints
+// -----------------------------------------------------------------------------
+void TestValueFormat_HexDecimalVectors() {
+    using namespace wdbg::valfmt;
+    // Decimal mode is the long-standing output
+    CHECK(FormatIntegral(static_cast<uint64_t>(-5), 4, true, false) == "-5");
+    CHECK(FormatIntegral(123, 4, false, false) == "123 (0x7b)");
+    CHECK(FormatIntegral(0xFFFFFFFFull, 4, true, false) == "-1");
+    CHECK(FormatIntegral(0x80, 1, true, false) == "-128");
+    CHECK(FormatIntegral(0xFFFFFFFFFFFFFFFFull, 8, false, false) == "18446744073709551615 (0xffffffffffffffff)");
+    // Hex mode: zero-padded to the type size, two's complement for signed
+    CHECK(FormatIntegral(static_cast<uint64_t>(-1), 4, true, true) == "0xffffffff");
+    CHECK(FormatIntegral(static_cast<uint64_t>(-1), 2, true, true) == "0xffff");
+    CHECK(FormatIntegral(10, 1, false, true) == "0x0a");
+    CHECK(FormatIntegral(0x1000, 8, false, true) == "0x0000000000001000");
+    CHECK(FormatChar('A', false) == "65 ('A')");
+    CHECK(FormatChar('A', true) == "0x41 ('A')");
+    CHECK(FormatChar(0x07, false) == "7 ('.')");
+    CHECK(FormatEnum("FAKE_TOPO_TRI", 4, 4, true, false) == "FAKE_TOPO_TRI (4)");
+    CHECK(FormatEnum("FAKE_TOPO_TRI", 4, 4, true, true) == "FAKE_TOPO_TRI (0x00000004)");
+    CHECK(FormatEnum("", static_cast<uint64_t>(-2), 4, true, false) == "-2");
+    CHECK(FormatCount(4, false) == "4");
+    CHECK(FormatCount(4, true) == "0x0000000000000004");
+    {
+        ScopedHexDisplay outer(true);
+        CHECK(HexDisplayFlag());
+        {
+            ScopedHexDisplay inner(false);
+            CHECK(!HexDisplayFlag());
+        }
+        CHECK(HexDisplayFlag());
+    }
+    CHECK(!HexDisplayFlag());
+}
+
+void TestMacroScan_InMemoryIncludesAndLiterals() {
+    using namespace wdbg::macro;
+    std::unordered_map<std::string, std::string> files = {
+        {"C:\\src\\main.cpp",
+         "#include \"cfg.h\"\n#include <sys.h>\n#define LOCAL_ONE 1 // trailing comment\n"
+         "#define FN_LIKE(x) ((x) + 1)\n/* #define IN_COMMENT 5 */\nint main() { return 0; }\n"},
+        {"C:\\src\\cfg.h", "#pragma once\n#  define CFG_MAGIC (0xD3D12u)\n#define CFG_ALIAS CFG_MAGIC\n"
+                           "#define CFG_MULTI 10 + \\\n   20\n#define CFG_NEG -7\n#define CFG_STR \"hello\"\n"},
+        {"C:\\inc\\sys.h", "#define SYS_LIMIT 4096ULL\n"},
+    };
+    int reads = 0;
+    MacroScanner scanner(
+        [&](const std::string& path, std::string& text, int64_t& stamp) {
+            auto it = files.find(path);
+            if (it == files.end()) return false;
+            ++reads;
+            text = it->second;
+            stamp = 1;
+            return true;
+        },
+        [&](const std::string& path, int64_t& stamp) {
+            stamp = 1;
+            return files.count(path) != 0;
+        });
+    const std::vector<std::string> dirs = {"C:\\inc"};
+    MacroHit h;
+    CHECK(scanner.Find("C:\\src\\main.cpp", "LOCAL_ONE", dirs, h));
+    CHECK(h.numeric && h.value == 1 && !h.isUnsigned && h.line == 3 && h.file == "C:\\src\\main.cpp");
+    CHECK(scanner.Find("C:\\src\\main.cpp", "CFG_MAGIC", dirs, h));
+    CHECK(h.numeric && h.value == 0xD3D12 && h.isUnsigned && h.line == 2 && h.file == "C:\\src\\cfg.h");
+    CHECK(scanner.Find("C:\\src\\main.cpp", "CFG_ALIAS", dirs, h));
+    CHECK(h.numeric && h.value == 0xD3D12 && h.line == 3);  // alias followed, reported at its own definition
+    CHECK(scanner.Find("C:\\src\\main.cpp", "CFG_MULTI", dirs, h));
+    CHECK(!h.numeric && h.body == "10 +     20");
+    CHECK(scanner.Find("C:\\src\\main.cpp", "CFG_NEG", dirs, h));
+    CHECK(h.numeric && static_cast<int64_t>(h.value) == -7);
+    CHECK(scanner.Find("C:\\src\\main.cpp", "CFG_STR", dirs, h) && !h.numeric && h.body == "\"hello\"");
+    CHECK(scanner.Find("C:\\src\\main.cpp", "SYS_LIMIT", dirs, h) && h.numeric && h.value == 4096);
+    CHECK(!scanner.Find("C:\\src\\main.cpp", "FN_LIKE", dirs, h));
+    CHECK(!scanner.Find("C:\\src\\main.cpp", "IN_COMMENT", dirs, h));
+    CHECK(!scanner.Find("C:\\src\\main.cpp", "NOPE", dirs, h));
+    CHECK(reads == 3);  // each file scanned once, then served from the stamp-keyed cache
+
+    uint64_t v = 0;
+    bool u = false;
+    CHECK(ParseIntegerLiteral("0b101", v, u) && v == 5);
+    CHECK(ParseIntegerLiteral("0755", v, u) && v == 0755);
+    CHECK(ParseIntegerLiteral("1'000", v, u) && v == 1000);
+    CHECK(ParseIntegerLiteral("100i64", v, u) && v == 100);
+    CHECK(!ParseIntegerLiteral("1.5f", v, u));
+    CHECK(!ParseIntegerLiteral("1e5", v, u));
+    CHECK(!ParseIntegerLiteral("FOO", v, u));
+}
+
+void TestCondExpr_PrecedenceConversionsAndErrors() {
+    using namespace wdbg::cond;
+    std::unordered_map<std::string, Value> vars = {
+        {"i", Value::Int(7)},
+        {"negOne", Value::Int(-1)},
+        {"u32", Value::UInt(0xFFFFFFFFu)},
+        {"u8", Value::UInt(200, 1)},
+        {"p", Value::UInt(0, 8)},
+        {"f", Value::Float(1.5)},
+        {"this->m_count", Value::Int(3)},
+        {"FakeMode::On", Value::UInt(1, 1)},
+    };
+    ResolveFn resolve = [&](const std::string& path, Value& out, std::string& err) {
+        auto it = vars.find(path);
+        if (it == vars.end()) {
+            err = "'" + path + "' not found";
+            return false;
+        }
+        out = it->second;
+        return true;
+    };
+    auto truthy = [&](const char* text) {
+        Value v;
+        std::string err;
+        if (!EvaluateText(text, resolve, v, err)) throw TestFailure(std::string("eval failed: ") + text + ": " + err);
+        return v.Truthy();
+    };
+    auto value = [&](const char* text) {
+        Value v;
+        std::string err;
+        if (!EvaluateText(text, resolve, v, err)) throw TestFailure(std::string("eval failed: ") + text + ": " + err);
+        return v;
+    };
+    auto fails = [&](const char* text, const char* needle) {
+        Value v;
+        std::string err;
+        bool ok = EvaluateText(text, resolve, v, err);
+        return !ok && err.find(needle) != std::string::npos;
+    };
+    CHECK(truthy("i == 7"));
+    CHECK(!truthy("i != 7"));
+    CHECK(value("1 + 2 * 3").AsI64() == 7);
+    CHECK(value("(1 + 2) * 3").AsI64() == 9);
+    CHECK(value("10 - 4 - 3").AsI64() == 3);  // left-associative
+    CHECK(value("1 << 4 | 1").AsI64() == 17);
+    CHECK(truthy("i > 3 && i < 10 || 0"));
+    CHECK(truthy("i & 1"));
+    CHECK(value("-7 / 2").AsI64() == -3 && value("-7 % 2").AsI64() == -1);
+    CHECK(value("~0").AsI64() == -1);
+    CHECK(truthy("!p"));
+    CHECK(truthy("p == nullptr"));
+    CHECK(truthy("this->m_count >= 3"));
+    CHECK(truthy("FakeMode::On == 1"));
+    CHECK(truthy("f > 1 && f < 2.0"));
+    CHECK(truthy("'A' == 65"));
+    CHECK(truthy("true && !false"));
+    // Usual arithmetic conversions: int -1 vs unsigned int 0xffffffff compare equal; -1 < 1u is false
+    CHECK(truthy("negOne == u32"));
+    CHECK(truthy("negOne == 0xffffffff"));
+    CHECK(!truthy("-1 < 1u"));
+    CHECK(truthy("-1 < 1"));
+    CHECK(truthy("u8 + 100 == 300"));  // unsigned char promotes to int
+    CHECK(value("0x7fffffff + 1").AsI64() == static_cast<int32_t>(0x80000000));  // int wraps in 32 bits
+    CHECK(value("2147483648").size == 8);  // decimal literal too big for int is long long
+    // Short-circuit: the unknown name is never resolved
+    CHECK(!truthy("i == 0 && missing == 1"));
+    CHECK(truthy("i == 7 || missing == 1"));
+    // Errors
+    CHECK(fails("i ==", "incomplete expression"));
+    CHECK(fails("i = 3", "assignment"));
+    CHECK(fails("missing > 0", "'missing' not found"));
+    CHECK(fails("foo(1)", "function calls"));
+    CHECK(fails("(i == 7", "missing ')'"));
+    CHECK(fails("i / 0", "division by zero"));
+    CHECK(fails("i == \"x\"", "string literals"));
+    CHECK(fails("08", "bad integer literal"));
+    CHECK(fails("i 7", "unexpected"));
+
+    HitCondition hc;
+    std::string err;
+    CHECK(hc.Parse("5", err) && hc.ShouldStop(5) && !hc.ShouldStop(4) && !hc.ShouldStop(6));
+    CHECK(hc.Parse(">= 3", err) && !hc.ShouldStop(2) && hc.ShouldStop(3) && hc.ShouldStop(9));
+    CHECK(hc.Parse("%4", err) && !hc.ShouldStop(3) && hc.ShouldStop(4) && hc.ShouldStop(8));
+    CHECK(hc.Parse("==2", err) && hc.ShouldStop(2));
+    CHECK(hc.Parse("", err) && hc.ShouldStop(1));
+    CHECK(!hc.Parse("%0", err));
+    CHECK(!hc.Parse("abc", err));
+
+    auto segs = ParseLogMessage("i={i} {{lit}} sum={i + 1}");
+    CHECK(segs.size() == 4);
+    CHECK(!segs[0].isExpr && segs[0].text == "i=");
+    CHECK(segs[1].isExpr && segs[1].text == "i");
+    CHECK(!segs[2].isExpr && segs[2].text == " {lit} sum=");
+    CHECK(segs[3].isExpr && segs[3].text == "i + 1");
+}
+
+namespace {
+wdbg::Json MakeSourceBpArgs(const std::string& path, std::vector<wdbg::Json> bps) {
+    wdbg::Json args = wdbg::Json::MakeObject();
+    wdbg::Json src = wdbg::Json::MakeObject();
+    src["path"] = path;
+    args["source"] = std::move(src);
+    wdbg::Json arr = wdbg::Json::MakeArray();
+    for (auto& b : bps) arr.PushBack(std::move(b));
+    args["breakpoints"] = std::move(arr);
+    return args;
+}
+
+wdbg::Json MakeBp(int line, const char* condition = nullptr, const char* hitCondition = nullptr,
+                  const char* logMessage = nullptr) {
+    wdbg::Json b = wdbg::Json::MakeObject();
+    b["line"] = line;
+    if (condition) b["condition"] = condition;
+    if (hitCondition) b["hitCondition"] = hitCondition;
+    if (logMessage) b["logMessage"] = logMessage;
+    return b;
+}
+
+wdbg::VariableView MakeIntView(const char* name, int64_t v) {
+    wdbg::VariableView view{name, "int", std::to_string(v), 0, 0};
+    view.hasRaw = true;
+    view.isSigned = true;
+    view.raw = static_cast<uint64_t>(v);
+    view.rawSize = 4;
+    return view;
+}
+} // namespace
+
+void TestAdapter_HexFormatReachesSymbolsAndRecomputesLocals() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+
+    auto rInit = f.Request("initialize");
+    CHECK(rInit["body"]["supportsValueFormattingOptions"].AsBool());
+    CHECK(rInit["body"]["supportsConditionalBreakpoints"].AsBool());
+    CHECK(rInit["body"]["supportsHitConditionalBreakpoints"].AsBool());
+    CHECK(rInit["body"]["supportsLogPoints"].AsBool());
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    wdbg::X64Regs regs{};
+    regs.rip = 0x7FF800001234ULL;
+    regs.rsp = 0x5000001000ULL;
+    sym.SetFrameLocals(regs.rip, {MakeIntView("negOne", -1)});
+    sym.SetEvalResult("negOne", MakeIntView("negOne", -1));
+
+    wdbg::StoppedInfo stop{};
+    stop.reason = wdbg::StopReason::Breakpoint;
+    stop.pid = 100;
+    stop.threadId = 1000;
+    stop.address = regs.rip;
+    stop.hasRegs = 1;
+    stop.regs = regs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(stop));
+    wdbg::Json stopEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt));
+
+    wdbg::Json stArgs = wdbg::Json::MakeObject();
+    stArgs["threadId"] = 1000;
+    int64_t frameId = f.Request("stackTrace", stArgs)["body"]["stackFrames"].AsArray()[0].Find("id")->AsInt();
+    wdbg::Json scArgs = wdbg::Json::MakeObject();
+    scArgs["frameId"] = frameId;
+    int64_t localsRef = f.Request("scopes", scArgs)["body"]["scopes"].AsArray()[0].Find("variablesReference")->AsInt();
+
+    auto vars = [&](int hexMode) {  // -1: no format, 0/1: format.hex
+        wdbg::Json a = wdbg::Json::MakeObject();
+        a["variablesReference"] = localsRef;
+        if (hexMode >= 0) {
+            wdbg::Json fmt = wdbg::Json::MakeObject();
+            fmt["hex"] = hexMode == 1;
+            a["format"] = std::move(fmt);
+        }
+        CHECK(f.Request("variables", a)["success"].AsBool());
+    };
+    const int base = sym.frameLocalsCalls.load();
+    vars(-1);
+    CHECK(sym.frameLocalsCalls.load() == base + 1 && !sym.lastHexDisplay.load());
+    vars(-1);
+    CHECK(sym.frameLocalsCalls.load() == base + 1);  // cached
+    vars(1);
+    CHECK(sym.frameLocalsCalls.load() == base + 2 && sym.lastHexDisplay.load());  // mode changed: recomputed in hex
+    vars(1);
+    CHECK(sym.frameLocalsCalls.load() == base + 2);
+    vars(0);
+    CHECK(sym.frameLocalsCalls.load() == base + 3 && !sym.lastHexDisplay.load());
+
+    wdbg::Json ev = wdbg::Json::MakeObject();
+    ev["frameId"] = frameId;
+    ev["expression"] = "negOne";
+    wdbg::Json fmt = wdbg::Json::MakeObject();
+    fmt["hex"] = true;
+    ev["format"] = std::move(fmt);
+    CHECK(f.Request("evaluate", ev)["success"].AsBool());
+    CHECK(sym.lastHexDisplay.load());
+    CHECK(!wdbg::valfmt::HexDisplayFlag());  // the flag is scoped to the request
+}
+
+void TestAdapter_ConditionalBpHitCountAndLogpointFilterHits() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const char* file = "C:\\src\\fake_d3d12.cpp";
+    const uint64_t va = 0x7FF800001500ULL;
+    sym.AddSourceLine(file, 50, 100, va, 50);
+    auto rBp = f.Request("setBreakpoints", MakeSourceBpArgs(file, {MakeBp(50, "i == 3")}));
+    CHECK(rBp["body"]["breakpoints"].AsArray()[0].Find("verified")->AsBool());
+
+    wdbg::X64Regs regs{};
+    regs.rip = va;
+    regs.rsp = 0x5000001000ULL;
+    wdbg::StoppedInfo stop{};
+    stop.reason = wdbg::StopReason::Breakpoint;
+    stop.pid = 100;
+    stop.threadId = 1000;
+    stop.address = va;
+    stop.hasRegs = 1;
+    stop.regs = regs;
+    auto hit = [&](int64_t iVal) {
+        sym.SetEvalResult("i", MakeIntView("i", iVal));
+        client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(stop));
+    };
+
+    // False condition: resumed silently
+    hit(2);
+    CHECK(client.WaitForContinueCount(1));
+    CHECK(f.server.GetTransport().CountEvents("stopped") == 0);
+    // True condition: reported
+    hit(3);
+    wdbg::Json stopEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt));
+    CHECK(stopEvt["body"]["reason"].AsString() == "breakpoint");
+    CHECK(f.Request("continue")["success"].AsBool());
+    CHECK(client.WaitForContinueCount(2));
+
+    // Hit count %2: hits 1 and 3 resume, 2 stops
+    f.Request("setBreakpoints", MakeSourceBpArgs(file, {MakeBp(50, nullptr, "%2")}));
+    hit(0);
+    CHECK(client.WaitForContinueCount(3));
+    hit(0);
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt, 1));
+    CHECK(f.Request("continue")["success"].AsBool());
+    CHECK(client.WaitForContinueCount(4));
+    hit(0);
+    CHECK(client.WaitForContinueCount(5));
+    CHECK(f.server.GetTransport().CountEvents("stopped") == 2);
+
+    // Logpoint: output, never a stop
+    f.Request("setBreakpoints", MakeSourceBpArgs(file, {MakeBp(50, nullptr, nullptr, "i={i} twice={i * 2}")}));
+    hit(21);
+    CHECK(client.WaitForContinueCount(6));
+    bool sawLog = false;
+    for (size_t k = 0; k < 16 && !sawLog; ++k) {
+        wdbg::Json out;
+        if (!f.server.GetTransport().WaitForEvent("output", out, k, 200)) break;
+        sawLog = out["body"]["output"].AsString() == "i=21 twice=42\n";
+    }
+    CHECK(sawLog);
+    CHECK(f.server.GetTransport().CountEvents("stopped") == 2);
+
+    // Syntax error: reported on the BP, and a hit stops with the error text
+    auto rBad = f.Request("setBreakpoints", MakeSourceBpArgs(file, {MakeBp(50, "i ==")}));
+    CHECK(rBad["body"]["breakpoints"].AsArray()[0].Find("message")->AsString().find("Condition error") == 0);
+    hit(0);
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt, 2));
+    bool sawErr = false;
+    for (size_t k = 0; k < 32 && !sawErr; ++k) {
+        wdbg::Json out;
+        if (!f.server.GetTransport().WaitForEvent("output", out, k, 200)) break;
+        sawErr = out["body"]["output"].AsString().find("Breakpoint condition error at fake_d3d12.cpp:50") !=
+                 std::string::npos;
+    }
+    CHECK(sawErr);
+}
+
+void TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    auto& sym = f.server.GetSymbols();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    const char* file = "C:\\src\\fake_d3d12.cpp";
+    const uint64_t funcStart = 0x7FF800001000ULL;
+    const uint64_t callLineVA = 0x7FF800001040ULL;  // line 60: h = Helper(i);
+    const uint64_t retVA = 0x7FF800001049ULL;       // return address, still line 60
+    const uint64_t nextLineVA = 0x7FF800001050ULL;  // line 61
+    const uint64_t helperVA = 0x7FF800002010ULL;    // BP inside Helper (line 20), condition false
+    const uint64_t startRsp = 0x5000001000ULL;
+
+    auto mkLoc = [&](uint64_t ip, uint32_t line, uint64_t fs, const char* fn) {
+        wdbg::SourceLocation loc{};
+        loc.valid = true;
+        loc.moduleName = "fake_d3d12.dll";
+        loc.functionName = fn;
+        loc.sourceFile = file;
+        loc.line = line;
+        loc.address = ip;
+        loc.funcStartVA = fs;
+        loc.funcLength = 0x100;
+        sym.SetAddressLocation(100, ip, loc);
+        return loc;
+    };
+    auto callLoc = mkLoc(callLineVA, 60, funcStart, "FakeCondLoop");
+    mkLoc(retVA, 60, funcStart, "FakeCondLoop");
+    mkLoc(nextLineVA, 61, funcStart, "FakeCondLoop");
+    auto helperLoc = mkLoc(helperVA, 20, 0x7FF800002000ULL, "FakeCondHelper");
+    sym.SetLineRange(100, callLineVA, {callLineVA, nextLineVA, file, 60});
+
+    wdbg::UnwoundFrame inner{};
+    inner.pid = 100;
+    inner.rip = helperVA;
+    inner.rsp = startRsp - 0x30;
+    inner.loc = helperLoc;
+    wdbg::UnwoundFrame outer{};
+    outer.pid = 100;
+    outer.rip = retVA;
+    outer.rsp = startRsp;
+    outer.loc = callLoc;
+    outer.loc.address = retVA;
+    sym.SetUnwindStack(100, helperVA, {inner, outer});
+
+    sym.AddSourceLine(file, 20, 100, helperVA, 20);
+    f.Request("setBreakpoints", MakeSourceBpArgs(file, {MakeBp(20, "i == 1000")}));
+    sym.SetEvalResult("i", MakeIntView("i", 2));
+    CHECK(client.WaitForSetBpCount(1));
+
+    // Stopped on the call line (e.g. after an earlier step), then F10.
+    wdbg::X64Regs regs{};
+    regs.rip = callLineVA;
+    regs.rsp = startRsp;
+    wdbg::StoppedInfo stop{};
+    stop.reason = wdbg::StopReason::Pause;
+    stop.pid = 100;
+    stop.threadId = 1000;
+    stop.address = callLineVA;
+    stop.hasRegs = 1;
+    stop.regs = regs;
+    client.SetThreads({});
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(stop));
+    wdbg::Json stopEvt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt));
+    client.SetRegs(1000, regs);
+
+    wdbg::Json nArgs = wdbg::Json::MakeObject();
+    nArgs["threadId"] = 1000;
+    CHECK(f.Request("next", nArgs)["success"].AsBool());
+    CHECK(client.WaitForStepRangeCount(1));
+
+    // The callee's false-condition BP traps; the agent dropped its StepRange. The adapter must resume the step
+    // with an internal return BP in the stepping frame instead of reporting a stop or letting the thread run.
+    wdbg::X64Regs hregs{};
+    hregs.rip = helperVA;
+    hregs.rsp = startRsp - 0x30;
+    wdbg::StoppedInfo bpStop = stop;
+    bpStop.reason = wdbg::StopReason::Breakpoint;
+    bpStop.address = helperVA;
+    bpStop.regs = hregs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(bpStop));
+    CHECK(client.WaitForSetBpCount(2));
+    CHECK(client.setBpCalls[1].addr == retVA && client.setBpCalls[1].isInternal);
+    CHECK(client.WaitForContinueCount(1));
+    CHECK(f.server.GetTransport().CountEvents("stopped") == 1);
+
+    // Return BP hit: still on line 60 -> the line step continues (StepRange from the return address).
+    wdbg::X64Regs rregs{};
+    rregs.rip = retVA;
+    rregs.rsp = startRsp;
+    wdbg::StoppedInfo retStop = stop;
+    retStop.reason = wdbg::StopReason::InternalBreakpoint;
+    retStop.address = retVA;
+    retStop.regs = rregs;
+    sym.SetLineRange(100, retVA, {callLineVA, nextLineVA, file, 60});
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(retStop));
+    CHECK(client.WaitForStepRangeCount(2));
+    CHECK(client.stepRangeCalls[1].stepOver);
+
+    // StepRange completes on line 61 -> one "step" stop.
+    wdbg::X64Regs nregs{};
+    nregs.rip = nextLineVA;
+    nregs.rsp = startRsp;
+    wdbg::StoppedInfo done = stop;
+    done.reason = wdbg::StopReason::SingleStep;
+    done.address = nextLineVA;
+    done.regs = nregs;
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(done));
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", stopEvt, 1));
+    CHECK(stopEvt["body"]["reason"].AsString() == "step");
+}
+
+
 int main() {
     struct TestCase {
         const char* name;
@@ -3013,6 +3498,12 @@ int main() {
         {"Adapter: ARM64EC StepOver callee fallback unwinds return addr instead of [SP] (B45)", TestAdapter_Arm64StepOverCalleeUsesUnwindNotSpB45},
         {"Adapter: stackTrace hides MSVC 0xF00F00/0xFEEFEE lines & snaps to prior line (B46)", TestAdapter_StackTraceHidesMsvcHiddenLinesB46},
         {"Adapter: ARM64EC StepIn skips __os_arm64x_check_icall directly to X11 target (§5.2)", TestAdapter_Arm64EcIcallStepInShortcut},
+        {"ValueFormat: hex/decimal vectors (signed, unsigned, char, enum, counts)", TestValueFormat_HexDecimalVectors},
+        {"MacroScan: #define lookup through includes, aliases, literals, cache", TestMacroScan_InMemoryIncludesAndLiterals},
+        {"CondExpr: precedence, C conversions, short-circuit, hit counts, log segments", TestCondExpr_PrecedenceConversionsAndErrors},
+        {"Adapter: format.hex reaches the symbol engine; mode change recomputes locals", TestAdapter_HexFormatReachesSymbolsAndRecomputesLocals},
+        {"Adapter: conditional BP, hit count %N, logpoint and condition error", TestAdapter_ConditionalBpHitCountAndLogpointFilterHits},
+        {"Adapter: false-condition BP inside a stepped-over call keeps the F10 alive", TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep},
     };
 
     int passed = 0;
