@@ -115,19 +115,29 @@ namespace ValkyrieDbg
 
             ThreadHelper.JoinableTaskFactory.RunAsync(async () =>
             {
-                bool alive = await LaunchConfig.PingAgentAsync(host, port).ConfigureAwait(false);
+                var ping = await LaunchConfig.PingAgentAsync(host, port).ConfigureAwait(false);
                 await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
                 if (AutoStartCheck.IsChecked == true)
                     return;
-                if (alive)
+                if (ping.State == LaunchConfig.AgentPingState.Online)
                 {
                     StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0x00, 0xE6, 0x76));
                     StatusText.Text = $"AGENT ONLINE ({port})";
+                    StatusText.ToolTip = $"The agent at {host}:{port} answered the handshake (protocol v{ping.ProtocolVersion}).";
+                }
+                else if (ping.State == LaunchConfig.AgentPingState.Busy)
+                {
+                    StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0xC1, 0x07));
+                    StatusText.Text = $"AGENT BUSY ({port})";
+                    StatusText.ToolTip = $"{host}:{port} accepted the connection but didn't answer the handshake. " +
+                                         "The agent serves one debugger at a time; another session may be connected.";
                 }
                 else
                 {
                     StatusDot.Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0x91, 0x00));
                     StatusText.Text = $"OFFLINE ({port})";
+                    StatusText.ToolTip = $"No agent answered at {host}:{port}. With adb forward, the port can accept " +
+                                         "connections even when the agent on the device isn't running (Winlator closed or phone rebooted).";
                 }
             }).FileAndForget("ValkyrieDbg/PingAgent");
         }

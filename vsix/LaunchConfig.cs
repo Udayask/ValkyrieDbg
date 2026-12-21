@@ -206,21 +206,99 @@ namespace ValkyrieDbg
             return p;
         }
 
-        public static async Task<bool> PingAgentAsync(string host, int port, int timeoutMs = 600)
+        public enum AgentPingState
         {
+            Offline,  // refused, connect timeout, or the connection closed before a reply (adb forward with no agent)
+            Busy,     // connected but no Hello reply: the agent is serving another debugger session
+            Online,   // the agent answered Hello
+        }
+
+        public struct AgentPingResult
+        {
+            public AgentPingState State;
+            public uint ProtocolVersion;
+        }
+
+        private const uint kWireMagic = 0x57444247u; // "WDBG" (protocol/wire_protocol.hpp)
+        private const ushort kMsgHello = 1;
+        private const int kFrameHeaderSize = 16;     // magic u32, type u16, flags u16, seq u32, payloadSize u32
+
+        // A bare TCP connect is not proof of life: `adb forward` makes the local adb server accept the connection
+        // even when nothing listens on the device (Winlator killed, phone rebooted) and then closes it. So send a
+        // real Hello frame and require a WDBG response. The agent serves one client at a time, so a busy agent
+        // accepts (backlog) but doesn't answer; that's reported as Busy rather than Offline. Hello is side-effect free.
+        public static async Task<AgentPingResult> PingAgentAsync(string host, int port, int connectTimeoutMs = 600, int replyTimeoutMs = 1500)
+        {
+            var result = new AgentPingResult { State = AgentPingState.Offline };
             try
             {
                 using (var client = new TcpClient())
                 {
+                    client.NoDelay = true;
                     var connectTask = client.ConnectAsync(host, port);
-                    var completed = await Task.WhenAny(connectTask, Task.Delay(timeoutMs)).ConfigureAwait(false);
-                    return completed == connectTask && client.Connected;
+                    var completed = await Task.WhenAny(connectTask, Task.Delay(connectTimeoutMs)).ConfigureAwait(false);
+                    if (completed != connectTask || connectTask.IsFaulted || !client.Connected)
+                    {
+                        _ = connectTask.ContinueWith(t => { _ = t.Exception; }, TaskScheduler.Default);
+                        return result;
+                    }
+
+                    var stream = client.GetStream();
+                    var hdr = new byte[kFrameHeaderSize];
+                    WriteU32(hdr, 0, kWireMagic);
+                    hdr[4] = (byte)(kMsgHello & 0xFF);
+                    hdr[5] = (byte)(kMsgHello >> 8);
+                    // flags = 0 (request), seq = 1, payloadSize = 0
+                    WriteU32(hdr, 8, 1u);
+                    await stream.WriteAsync(hdr, 0, hdr.Length).ConfigureAwait(false);
+
+                    var readTask = ReadExactAsync(stream, kFrameHeaderSize + 4);
+                    completed = await Task.WhenAny(readTask, Task.Delay(replyTimeoutMs)).ConfigureAwait(false);
+                    if (completed != readTask)
+                    {
+                        // Still connected, no reply: something is listening but not answering. Closing the socket
+                        // (using) also faults the pending read; observe it so it isn't an unobserved exception.
+                        _ = readTask.ContinueWith(t => { _ = t.Exception; }, TaskScheduler.Default);
+                        result.State = AgentPingState.Busy;
+                        return result;
+                    }
+                    byte[] reply = null;
+                    try { reply = await readTask.ConfigureAwait(false); } catch { }
+                    if (reply == null || ReadU32(reply, 0) != kWireMagic)
+                        return result; // EOF / reset / garbage: nothing real behind the port
+                    result.State = AgentPingState.Online;
+                    result.ProtocolVersion = ReadU32(reply, kFrameHeaderSize);
+                    return result;
                 }
             }
             catch
             {
-                return false;
+                return result;
             }
+        }
+
+        private static async Task<byte[]> ReadExactAsync(NetworkStream stream, int len)
+        {
+            var buf = new byte[len];
+            int got = 0;
+            while (got < len)
+            {
+                int n = await stream.ReadAsync(buf, got, len - got).ConfigureAwait(false);
+                if (n <= 0)
+                    return null;
+                got += n;
+            }
+            return buf;
+        }
+
+        private static void WriteU32(byte[] b, int off, uint v)
+        {
+            b[off] = (byte)v; b[off + 1] = (byte)(v >> 8); b[off + 2] = (byte)(v >> 16); b[off + 3] = (byte)(v >> 24);
+        }
+
+        private static uint ReadU32(byte[] b, int off)
+        {
+            return (uint)(b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24));
         }
 
         public static Task<(bool ok, string message)> RunAdbForwardAsync(int port)
