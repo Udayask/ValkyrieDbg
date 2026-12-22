@@ -2,6 +2,7 @@
 build/
 build-arm64ec/
 out/
+dist/
 CMakeUserPresets.json
 
 # Visual Studio & VSIX build outputs
