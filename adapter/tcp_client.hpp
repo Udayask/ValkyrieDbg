@@ -45,8 +45,10 @@ public:
     bool RemoveBreakpoint(uint32_t pid, uint64_t address, bool isInternal = false);
     bool ReadMemory(uint32_t pid, uint64_t address, uint32_t size, std::vector<uint8_t>& outData);
     bool WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data);
-    bool GetRegs(uint32_t threadId, X64Regs& outRegs);
-    bool ListThreads(std::vector<ThreadInfo>& outThreads);
+    // timeoutMs < 0 waits for the reply forever (the default for every RPC). B49: with a timeout the call gives up,
+    // returns false and the agent's late reply is dropped (best-effort callers such as the pause thread focus).
+    bool GetRegs(uint32_t threadId, X64Regs& outRegs, int timeoutMs = -1);
+    bool ListThreads(std::vector<ThreadInfo>& outThreads, int timeoutMs = -1);
     bool ListModules(std::vector<ModuleInfo>& outModules);
     bool ListProcesses(std::vector<ProcessInfo>& outProcs);
 
@@ -59,7 +61,8 @@ private:
         std::vector<uint8_t> response;
     };
 
-    bool SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, std::vector<uint8_t>& outRespPayload);
+    bool SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, std::vector<uint8_t>& outRespPayload,
+                 int timeoutMs = -1);
     bool SendAll(const void* data, size_t len);
     bool RecvExact(void* buf, size_t len);
     void ReaderLoop();

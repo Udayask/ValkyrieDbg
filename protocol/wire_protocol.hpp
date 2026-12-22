@@ -11,7 +11,7 @@ namespace wdbg {
 
 constexpr uint32_t kWireMagic = 0x57444247u; // "WDBG"
 constexpr uint32_t kProtocolVersion = 4;  // v4: X64Regs x87/MM block (ARM64EC lr,x6..x17), ModuleInfo code map
-constexpr const char* kValkyrieVersion = "1.0.13";
+constexpr const char* kValkyrieVersion = "1.0.14";
 
 enum class DiagLevel : uint8_t {
     Info = 0,

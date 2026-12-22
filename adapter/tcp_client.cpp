@@ -165,7 +165,8 @@ void TcpClient::ReaderLoop() {
     }
 }
 
-bool TcpClient::SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, std::vector<uint8_t>& outRespPayload) {
+bool TcpClient::SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, std::vector<uint8_t>& outRespPayload,
+                        int timeoutMs) {
     auto t0 = std::chrono::steady_clock::now();
     auto trace = [&](bool ok, uint32_t respBytes) {
         if (m_onRpcTrace) {
@@ -214,7 +215,25 @@ bool TcpClient::SendRpc(MsgType type, const std::vector<uint8_t>& reqPayload, st
     }
 
     std::unique_lock<std::mutex> clk(call.mtx);
-    call.cv.wait(clk, [&] { return call.done; });
+    if (timeoutMs < 0) {
+        call.cv.wait(clk, [&] { return call.done; });
+    } else if (!call.cv.wait_for(clk, std::chrono::milliseconds(timeoutMs), [&] { return call.done; })) {
+        // B49: give up. If the entry is still pending, removing it (under m_pendingMtx, which the reader holds while
+        // it claims a call) guarantees nobody touches `call` after we return; the late reply is then dropped.
+        clk.unlock();
+        bool claimedByReader = false;
+        {
+            std::lock_guard<std::mutex> lk(m_pendingMtx);
+            claimedByReader = (m_pending.erase(seq) == 0);
+        }
+        clk.lock();
+        if (!claimedByReader) {
+            trace(false, 0);
+            return false;
+        }
+        // The reply arrived at the same moment: the reader is completing it right now.
+        call.cv.wait(clk, [&] { return call.done; });
+    }
     if (call.failed) {
         trace(false, 0);
         return false;
@@ -386,21 +405,21 @@ bool TcpClient::WriteMemory(uint32_t pid, uint64_t address, const std::vector<ui
     return r.ReadU32(status) && status == 0;
 }
 
-bool TcpClient::GetRegs(uint32_t threadId, X64Regs& outRegs) {
+bool TcpClient::GetRegs(uint32_t threadId, X64Regs& outRegs, int timeoutMs) {
     ByteWriter w;
     w.WriteU32(threadId);
     std::vector<uint8_t> resp;
-    if (!SendRpc(MsgType::GetRegs, w.Data(), resp)) return false;
+    if (!SendRpc(MsgType::GetRegs, w.Data(), resp, timeoutMs)) return false;
     ByteReader r(resp);
     uint32_t status = 1;
     uint32_t archRaw = 0;
     return r.ReadU32(status) && status == 0 && r.ReadU32(archRaw) && r.ReadBytes(&outRegs, sizeof(outRegs));
 }
 
-bool TcpClient::ListThreads(std::vector<ThreadInfo>& outThreads) {
+bool TcpClient::ListThreads(std::vector<ThreadInfo>& outThreads, int timeoutMs) {
     outThreads.clear();
     std::vector<uint8_t> resp;
-    if (!SendRpc(MsgType::ListThreads, {}, resp)) return false;
+    if (!SendRpc(MsgType::ListThreads, {}, resp, timeoutMs)) return false;
     ByteReader r(resp);
     uint32_t count = 0;
     if (!r.ReadU32(count)) return false;

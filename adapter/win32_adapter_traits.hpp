@@ -143,10 +143,12 @@ public:
     bool WriteMemory(uint32_t pid, uint64_t address, const std::vector<uint8_t>& data) {
         return m_tcp.WriteMemory(pid, address, data);
     }
-    bool GetRegs(uint32_t threadId, Registers& outRegs) {
-        return m_tcp.GetRegs(threadId, outRegs);
+    bool GetRegs(uint32_t threadId, Registers& outRegs, int timeoutMs = -1) {
+        return m_tcp.GetRegs(threadId, outRegs, timeoutMs);
     }
-    bool ListThreads(std::vector<ThreadInfo>& outThreads) { return m_tcp.ListThreads(outThreads); }
+    bool ListThreads(std::vector<ThreadInfo>& outThreads, int timeoutMs = -1) {
+        return m_tcp.ListThreads(outThreads, timeoutMs);
+    }
     bool ListModules(std::vector<ModuleInfo>& outModules) { return m_tcp.ListModules(outModules); }
 
 private:

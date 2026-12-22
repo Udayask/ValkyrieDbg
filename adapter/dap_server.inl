@@ -433,7 +433,7 @@ int DapServerT<Traits>::Run() {
                 d["cmd"] = cmd;
                 d["seq"] = reqSeq;
                 if (m_diag.IsVerbose() || cmd == "launch" || cmd == "attach" ||
-                    cmd == "setBreakpoints" || cmd == "setFunctionBreakpoints") {
+                    cmd == "setBreakpoints" || cmd == "setFunctionBreakpoints" || cmd == "readMemory") {
                     if (const Json* a = msg.Find("arguments")) d["args"] = *a;
                 }
                 m_diag.Info("dap", "request", d);
@@ -1090,21 +1090,45 @@ void DapServerT<Traits>::HandleModules(int64_t seq, const Json& args) {
 
 template <AdapterTraits Traits>
 void DapServerT<Traits>::HandleReadMemory(int64_t seq, const Json& args) {
-    std::string refStr = args.Find("memoryReference") ? args.Find("memoryReference")->AsString() : "";
-    int64_t offset = args.Find("offset") ? args.Find("offset")->AsInt(0) : 0;
-    int64_t countRaw = args.Find("count") ? args.Find("count")->AsInt(0) : 0;
-    if (refStr.empty() || countRaw <= 0) {
-        SendResponse(seq, "readMemory", false, Json::MakeObject(), "Invalid memoryReference or count");
+    // B50: VS (DebugAdapterHost) sends readMemory shapes the 1.0.13 handler rejected with "Invalid memoryReference
+    // or count". Accept a numeric memoryReference and surrounding whitespace, and answer count 0 with an empty read
+    // (valid per DAP) instead of an error.
+    const Json* refJ = args.Find("memoryReference");
+    std::string refStr;
+    uint64_t baseAddr = 0;
+    bool refOk = false;
+    if (refJ && refJ->IsNumber()) {
+        baseAddr = static_cast<uint64_t>(refJ->IsInt() ? refJ->AsInt(0) : static_cast<int64_t>(refJ->AsDouble(0)));
+        refStr = dap_detail::Hex64(baseAddr);
+        refOk = true;
+    } else if (refJ && refJ->IsString()) {
+        refStr = refJ->AsString();
+        const size_t b = refStr.find_first_not_of(" \t");
+        const size_t e = refStr.find_last_not_of(" \t");
+        const std::string trimmed = (b == std::string::npos) ? std::string() : refStr.substr(b, e - b + 1);
+        if (!trimmed.empty()) {
+            char* endp = nullptr;
+            baseAddr = std::strtoull(trimmed.c_str(), &endp, 0);
+            refOk = endp && *endp == '\0';
+        }
+    }
+    if (!refOk) {
+        SendResponse(seq, "readMemory", false, Json::MakeObject(),
+                     "Could not parse memoryReference: '" + (refJ ? (refJ->IsString() ? refStr : refJ->Dump()) : std::string("<missing>")) + "'");
+        return;
+    }
+    const int64_t offset = args.Find("offset") ? args.Find("offset")->AsInt(0) : 0;
+    const int64_t countRaw = args.Find("count") ? args.Find("count")->AsInt(0) : 0;
+    const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(baseAddr) + offset);
+    if (countRaw <= 0) {
+        Json body = Json::MakeObject();
+        body["address"] = dap_detail::Hex64(addr);
+        body["unreadableBytes"] = static_cast<int64_t>(0);
+        body["data"] = std::string();
+        SendResponse(seq, "readMemory", true, body);
         return;
     }
     const uint32_t count = static_cast<uint32_t>(std::min<int64_t>(countRaw, 65536));
-    char* endp = nullptr;
-    uint64_t baseAddr = std::strtoull(refStr.c_str(), &endp, 0);
-    if (!endp || *endp != '\0') {
-        SendResponse(seq, "readMemory", false, Json::MakeObject(), "Could not parse memoryReference: " + refStr);
-        return;
-    }
-    const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(baseAddr) + offset);
     uint32_t pid = 0;
     if (const Json* p = args.Find("pid"); p && p->IsNumber()) {
         pid = static_cast<uint32_t>(p->AsInt(0));
@@ -1546,6 +1570,24 @@ void DapServerT<Traits>::HandleTerminateOrDisconnect(int64_t seq, const std::str
 
 template <AdapterTraits Traits>
 void DapServerT<Traits>::EnqueueAgentEvent(MsgType type, const std::vector<uint8_t>& payload) {
+    // B49: write agent diag records from the reader thread, so they reach the flight recorder even while the event
+    // worker is blocked (e.g. in an RPC the agent never answers); the worker only does their DAP side effects.
+    if (type == MsgType::EvtDiagLog && m_diag.IsEnabled()) {
+        ByteReader r(payload);
+        uint8_t lvlRaw = 0;
+        std::string comp, msg, details;
+        if (r.ReadU8(lvlRaw) && r.ReadString(comp) && r.ReadString(msg) && r.ReadString(details)) {
+            const char* lvlStr = (lvlRaw == 2) ? "err" : (lvlRaw == 1 ? "warn" : "info");
+            Json parsed;
+            if (!details.empty()) {
+                if (!Json::Parse(details, parsed)) {
+                    parsed = Json::MakeObject();
+                    parsed["raw"] = details;
+                }
+            }
+            m_diag.Write(comp.empty() ? "agent" : comp.c_str(), lvlStr, msg, parsed);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(m_evtMtx);
         m_evtQueue.push(QueuedAgentEvent{type, payload});
@@ -1884,17 +1926,7 @@ void DapServerT<Traits>::ProcessAgentEvent(const QueuedAgentEvent& ev) {
         uint8_t lvlRaw = 0;
         std::string comp, msg, details;
         if (r.ReadU8(lvlRaw) && r.ReadString(comp) && r.ReadString(msg) && r.ReadString(details)) {
-            if (m_diag.IsEnabled()) {
-                const char* lvlStr = (lvlRaw == 2) ? "err" : (lvlRaw == 1 ? "warn" : "info");
-                Json parsed;
-                if (!details.empty()) {
-                    if (!Json::Parse(details, parsed)) {
-                        parsed = Json::MakeObject();
-                        parsed["raw"] = details;
-                    }
-                }
-                m_diag.Write(comp.empty() ? "agent" : comp.c_str(), lvlStr, msg, parsed);
-            }
+            // The flight-recorder record was already written by EnqueueAgentEvent (B49).
             if (msg == "debugger_only_exception" && (comp.empty() || comp == "agent")) {
                 Json info;
                 if (!details.empty() && Json::Parse(details, info) && info.IsObject()) {
@@ -2273,47 +2305,119 @@ void DapServerT<Traits>::HandleAgentStopped(const StoppedInfo& stop) {
         // 1) Prefer a thread whose top RIP is directly inside a target DLL/EXE.
         // 2) Fallback: pick a thread whose call stack unwinds through a target DLL/EXE (e.g., deadlocked in WaitForSingleObject).
         std::vector<ThreadInfo> threads;
-        if (m_client->ListThreads(threads)) {
-            uint32_t stackMatchTid = 0;
+        // B49: choosing the focus thread is best-effort, so it must never keep `stopped` from VS. An agent call that
+        // doesn't answer (seen once on the phone: Break All never stopped) is cut off after kFocusCallMs, and the
+        // whole selection after kFocusBudgetMs; VS then shows the best thread found so far.
+        constexpr int kFocusCallMs = 1500;
+        constexpr int64_t kFocusBudgetMs = 2500;
+        const auto focusT0 = std::chrono::steady_clock::now();
+        auto focusElapsedMs = [&] {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - focusT0)
+                .count();
+        };
+        auto callListThreads = [&](std::vector<ThreadInfo>& out) {
+            if constexpr (requires { m_client->ListThreads(out, kFocusCallMs); }) {
+                return m_client->ListThreads(out, kFocusCallMs);
+            } else {
+                return m_client->ListThreads(out);
+            }
+        };
+        auto callGetRegs = [&](uint32_t tid, Registers& regs) {
+            if constexpr (requires { m_client->GetRegs(tid, regs, kFocusCallMs); }) {
+                return m_client->GetRegs(tid, regs, kFocusCallMs);
+            } else {
+                return m_client->GetRegs(tid, regs);
+            }
+        };
+        // Breadcrumbs ("step" records are always flushed): the last pause_focus record names the thread and stage.
+        auto focusCrumb = [&](uint32_t tid, const char* stage) {
+            if (!m_diag.IsEnabled()) return;
+            Json d = Json::MakeObject();
+            d["tid"] = tid;
+            d["stage"] = stage;
+            m_diag.Info("step", "pause_focus", d);
+        };
+        uint32_t slowTid = 0;
+        const char* slowStage = nullptr;
+        auto timedCall = [&](uint32_t tid, const char* stage, auto&& fn) {
+            const int64_t before = focusElapsedMs();
+            const bool ok = fn();
+            if (!ok && focusElapsedMs() - before >= kFocusCallMs) {
+                slowTid = tid;
+                slowStage = stage;
+            }
+            return ok;
+        };
+        focusCrumb(stop.threadId, "list_threads");
+        const bool listed = timedCall(stop.threadId, "list_threads", [&] { return callListThreads(threads); });
+        uint32_t stackMatchTid = 0;
+        if (listed) {
             for (const auto& t : threads) {
                 if (t.pid != stop.pid || t.threadId == stop.threadId) continue;
+                if (focusElapsedMs() >= kFocusBudgetMs) {
+                    slowTid = t.threadId;
+                    slowStage = "budget";
+                    break;
+                }
                 Registers regs{};
-                if (m_client->GetRegs(t.threadId, regs)) {
-                    SourceLocation loc = Symbols()->ResolveAddress(t.pid, Arch::GetIp(regs));
-                    if (loc.valid) {
-                        reportThreadId = t.threadId;
-                        std::lock_guard<std::mutex> lk(m_stateMtx);
-                        m_lastStoppedThreadId = reportThreadId;
-                        m_threadToPid[reportThreadId] = t.pid;
-                        m_cachedRegsByTid[reportThreadId] = regs;
-                        break;
-                    }
-                    if (stackMatchTid == 0) {
-                        auto frames = Symbols()->UnwindStack(t.pid, regs, MakeReadMemForPid(t.pid), 8);
-                        for (const auto& fr : frames) {
-                            if (fr.loc.valid) {
-                                stackMatchTid = t.threadId;
-                                std::lock_guard<std::mutex> lk(m_stateMtx);
-                                m_cachedRegsByTid[t.threadId] = regs;
-                                break;
-                            }
+                focusCrumb(t.threadId, "get_regs");
+                if (!timedCall(t.threadId, "get_regs", [&] { return callGetRegs(t.threadId, regs); })) {
+                    if (slowStage) break;  // the agent is stuck on this thread; later calls would queue behind it
+                    continue;
+                }
+                focusCrumb(t.threadId, "resolve");
+                SourceLocation loc = Symbols()->ResolveAddress(t.pid, Arch::GetIp(regs));
+                if (loc.valid) {
+                    reportThreadId = t.threadId;
+                    std::lock_guard<std::mutex> lk(m_stateMtx);
+                    m_lastStoppedThreadId = reportThreadId;
+                    m_threadToPid[reportThreadId] = t.pid;
+                    m_cachedRegsByTid[reportThreadId] = regs;
+                    break;
+                }
+                if (stackMatchTid == 0) {
+                    focusCrumb(t.threadId, "unwind");
+                    auto frames = Symbols()->UnwindStack(t.pid, regs, MakeReadMemForPid(t.pid), 8);
+                    for (const auto& fr : frames) {
+                        if (fr.loc.valid) {
+                            stackMatchTid = t.threadId;
+                            std::lock_guard<std::mutex> lk(m_stateMtx);
+                            m_cachedRegsByTid[t.threadId] = regs;
+                            break;
                         }
                     }
                 }
             }
-            if (reportThreadId == stop.threadId && stackMatchTid != 0) {
-                reportThreadId = stackMatchTid;
-                std::lock_guard<std::mutex> lk(m_stateMtx);
-                m_lastStoppedThreadId = reportThreadId;
-                m_threadToPid[reportThreadId] = stop.pid;
-            }
+        }
+        if (reportThreadId == stop.threadId && stackMatchTid != 0) {
+            reportThreadId = stackMatchTid;
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_lastStoppedThreadId = reportThreadId;
+            m_threadToPid[reportThreadId] = stop.pid;
+        }
+        if (slowStage) {
+            const int64_t elapsed = focusElapsedMs();
             if (m_diag.IsEnabled()) {
                 Json d = Json::MakeObject();
-                d["breakTid"] = stop.threadId;
+                d["tid"] = slowTid;
+                d["stage"] = slowStage;
+                d["elapsed_ms"] = elapsed;
                 d["focusedTid"] = reportThreadId;
-                d["threadCount"] = static_cast<int64_t>(threads.size());
-                m_diag.Info("step", "pause_thread_focus", d);
+                m_diag.Warn("step", "pause_focus_timeout", d);
             }
+            Json outBody = Json::MakeObject();
+            outBody["category"] = "console";
+            outBody["output"] = "[wine-dbg] Break All: the agent didn't answer for thread " + std::to_string(slowTid) +
+                                " (" + slowStage + ", " + std::to_string(elapsed) + " ms); showing thread " +
+                                std::to_string(reportThreadId) + ". Stack/locals of other threads may be slow.\n";
+            SendEvent("output", outBody);
+        }
+        if (m_diag.IsEnabled()) {
+            Json d = Json::MakeObject();
+            d["breakTid"] = stop.threadId;
+            d["focusedTid"] = reportThreadId;
+            d["threadCount"] = static_cast<int64_t>(threads.size());
+            m_diag.Info("step", "pause_thread_focus", d);
         }
         break;
     }

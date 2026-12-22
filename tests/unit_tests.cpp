@@ -2052,6 +2052,47 @@ void TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause() {
     CHECK(pauseEvt["body"]["threadId"].AsInt() == 1000); // focused deadlocked worker, NOT synthetic break thread 9999!
 }
 
+// B49: on the phone, Break All once never stopped: the adapter waited forever on an agent call while choosing the
+// focus thread, so VS never got `stopped`. A GetRegs that doesn't answer must be cut off and `stopped` still sent.
+void TestAdapter_PauseFocusAgentTimeoutB49() {
+    AdapterFixture f;
+    auto& client = f.server.GetClient();
+    f.InitializeAndLaunch();
+    CHECK(f.Request("configurationDone")["success"].AsBool());
+
+    client.SetThreads({wdbg::ThreadInfo{100, 9999, 0}, wdbg::ThreadInfo{100, 2000, 0}, wdbg::ThreadInfo{100, 1000, 0}});
+    wdbg::X64Regs r{};
+    r.rip = 0x7FF999990000ULL;
+    r.rsp = 0x5000003000ULL;
+    client.SetRegs(2000, r);
+    client.SetRegs(1000, r);
+    client.SetGetRegsDelay(2000, 10000);  // the agent never answers for thread 2000
+
+    wdbg::StoppedInfo pauseStop{};
+    pauseStop.reason = wdbg::StopReason::Pause;
+    pauseStop.pid = 100;
+    pauseStop.threadId = 9999;
+    pauseStop.address = 0x7FF999991111ULL;
+    const auto t0 = std::chrono::steady_clock::now();
+    client.EmitAgentEvent(wdbg::MsgType::EvtStopped, MakeStoppedPayload(pauseStop));
+
+    wdbg::Json evt;
+    CHECK(f.server.GetTransport().WaitForEvent("stopped", evt, 0, 6000));
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ms < 3000);
+    CHECK(evt["body"]["reason"].AsString() == "pause");
+    CHECK(evt["body"]["threadId"].AsInt() == 9999);
+
+    bool sawLine = false;
+    for (size_t i = 0; i < 30 && !sawLine; ++i) {
+        wdbg::Json o;
+        if (!f.server.GetTransport().WaitForEvent("output", o, i, 200)) break;
+        sawLine = o["body"]["output"].AsString().find("Break All: the agent didn't answer for thread 2000") !=
+                  std::string::npos;
+    }
+    CHECK(sawLine);
+}
+
 void TestAdapter_SymbolLessNextStopsAfterOneStepB27() {
     AdapterFixture f;
     auto& client = f.server.GetClient();
@@ -3642,6 +3683,42 @@ void TestAdapter_ReadMemoryAndModulesRequests() {
     CHECK(rmResp["body"]["data"].AsString() == "SGkh");
     CHECK(rmResp["body"]["unreadableBytes"].AsInt() == 0);
 
+    // B50: shapes VS sent that 1.0.13 rejected with "Invalid memoryReference or count".
+    {
+        wdbg::Json a = wdbg::Json::MakeObject();  // count 0: an empty successful read, not an error
+        a["memoryReference"] = "0x10000";
+        a["count"] = 0;
+        wdbg::Json r = f.Request("readMemory", a);
+        CHECK(r["success"].AsBool());
+        CHECK(r["body"]["data"].AsString().empty());
+        CHECK(r["body"]["address"].AsString() == "0x0000000000010000");
+    }
+    {
+        wdbg::Json a = wdbg::Json::MakeObject();  // numeric memoryReference + offset
+        a["memoryReference"] = static_cast<int64_t>(0x0FFFF);
+        a["offset"] = 1;
+        a["count"] = 2;
+        wdbg::Json r = f.Request("readMemory", a);
+        CHECK(r["success"].AsBool());
+        CHECK(r["body"]["data"].AsString() == "SGk=");
+    }
+    {
+        wdbg::Json a = wdbg::Json::MakeObject();  // surrounding whitespace
+        a["memoryReference"] = " 0x10001 ";
+        a["count"] = 2;
+        wdbg::Json r = f.Request("readMemory", a);
+        CHECK(r["success"].AsBool());
+        CHECK(r["body"]["data"].AsString() == "aSE=");
+    }
+    {
+        wdbg::Json a = wdbg::Json::MakeObject();  // an empty reference still fails, and says what it got
+        a["memoryReference"] = "";
+        a["count"] = 4;
+        wdbg::Json r = f.Request("readMemory", a);
+        CHECK(!r["success"].AsBool());
+        CHECK(r["message"].AsString().find("Could not parse memoryReference") != std::string::npos);
+    }
+
     // Module unload removes it from `modules`
     {
         wdbg::ByteWriter w;
@@ -4190,6 +4267,7 @@ int main() {
         {"Adapter: Stack, Arch::ForEachDisplayRegister, 4KB cache, PID routing & Detach", TestAdapter_StackScopesRegistersMemCacheAndDetach},
         {"Adapter: Recursive/multi-thread StepOut (B7/B19) & deadlock-aware Pause", TestAdapter_RecursiveMultiThreadStepOutB7B19AndDeadlockPause},
         {"Adapter: Symbol-less next stops after 1 step without spinning (B27)", TestAdapter_SymbolLessNextStopsAfterOneStepB27},
+        {"Adapter: Break All still stops when the agent doesn't answer GetRegs for a thread (B49)", TestAdapter_PauseFocusAgentTimeoutB49},
         {"Agent+Adapter: ARM64EC ArmSingleStep failure thaws siblings & stops cleanly (B40)", TestAgentAndAdapter_Arm64SoftStepArmFailureDoesNotHangB40},
         {"Agent: ARM64EC sibling hitting transient soft-step BRK is suspended, not livelocked (B41)", TestAgent_Arm64SoftStepSiblingSuspendedNotLivelockedB41},
         {"Agent: ARM64EC soft-step onto user BP reports Breakpoint & re-arms prior BP (B42)", TestAgent_Arm64SoftStepPreservesCoLocatedUserBpB42},
@@ -4205,7 +4283,7 @@ int main() {
         {"Adapter: conditional BP, hit count %N, logpoint and condition error", TestAdapter_ConditionalBpHitCountAndLogpointFilterHits},
         {"Adapter: false-condition BP inside a stepped-over call keeps the F10 alive", TestAdapter_FalseConditionInsideSteppedOverCallKeepsStep},
         {"Adapter: agent connection lost ends the DAP session (B47)", TestAdapter_AgentConnectionLostEndsSessionB47},
-        {"Adapter: DAP readMemory (base64) & modules (PDB state) requests (§7)", TestAdapter_ReadMemoryAndModulesRequests},
+        {"Adapter: DAP readMemory (base64; B50 count 0 / numeric / padded ref) & modules (PDB state) requests (§7)", TestAdapter_ReadMemoryAndModulesRequests},
         {"Adapter: symbol engine calls serialized across DAP and event threads (B48)", TestAdapter_SymbolEngineCallsAreSerializedB48},
         {"Profiler: ClassifierTable x64 base & ARM64EC/FEX/GPU/Wine plug-in buckets (§8)", TestProfiler_ClassifierAndPlugInBuckets},
         {"Profiler: AggregateProfile hotspots, recursion guard, line heat, waits & PMU (§8)", TestProfiler_AggregateHotspotsRecursionAndMetrics},

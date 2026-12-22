@@ -2326,7 +2326,7 @@ def _run_stdlib_mcp_stdio(sess: ValkyrieMcpSession) -> None:
                 "result": {
                     "protocolVersion": params.get("protocolVersion", "2024-11-05"),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "valkyrie-dbg", "version": "1.0.13"},
+                    "serverInfo": {"name": "valkyrie-dbg", "version": "1.0.14"},
                 },
             })
         elif method == "ping":

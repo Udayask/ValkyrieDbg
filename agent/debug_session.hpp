@@ -165,13 +165,17 @@ private:
         std::mutex doneMtx;
         std::condition_variable doneCv;
         bool done = false;
+        const char* what = "cmd";
+        uint32_t arg = 0;
+        std::atomic<bool> started{false};
     };
 
     static bool HasHandle(ProcessHandle h) noexcept { return h != ProcessHandle{}; }
     static bool HasThreadHandle(ThreadHandle h) noexcept { return h != ThreadHandle{}; }
     static bool HasFileHandle(FileHandle h) noexcept { return h != FileHandle{}; }
 
-    void RunOnDebugThread(std::function<void()> fn);
+    // B49: `what`/`arg` name the request in the "debug_thread_slow" watchdog diag (sent from the waiting thread).
+    void RunOnDebugThread(std::function<void()> fn, const char* what = "cmd", uint32_t arg = 0);
     void DebugLoopMain();
     void DrainCommands();
     void WaitWhilePaused();
@@ -226,6 +230,8 @@ private:
     bool m_followChildren = true;
     bool m_terminating = false;
     std::atomic<bool> m_attached{false};
+    // B49: what the debug thread is doing (wait_event / handle_event / paused / ...), for the watchdog diag.
+    std::atomic<const char*> m_dbgPhase{"idle"};
     bool m_isPaused = false;
     bool m_pausedForUser = false;
     bool m_pendingBreakOnResume = false;

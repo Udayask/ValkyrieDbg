@@ -78,20 +78,52 @@ void DebugSessionT<Traits>::Stop() {
 }
 
 template <AgentTraits Traits>
-void DebugSessionT<Traits>::RunOnDebugThread(std::function<void()> fn) {
+void DebugSessionT<Traits>::RunOnDebugThread(std::function<void()> fn, const char* what, uint32_t arg) {
     if (m_shutdown) {
         return;
     }
     PendingCommand cmd;
     cmd.fn = std::move(fn);
+    cmd.what = what ? what : "cmd";
+    cmd.arg = arg;
     {
         std::lock_guard<std::mutex> lk(m_cmdMtx);
         m_cmdQueue.push(&cmd);
     }
     m_cmdCv.notify_one();
 
+    // B49 watchdog: an RPC whose command doesn't finish (debug thread blocked in an OS call, or busy with an event)
+    // otherwise hangs the adapter silently. Report it from this (waiting) thread at 2, 4, 8, ... s; EvtDiagLog is
+    // always flushed by the adapter, so the last record names the stuck request and the debug thread's phase.
+    const auto t0 = std::chrono::steady_clock::now();
+    auto nextReport = std::chrono::seconds(2);
+    bool reported = false;
     std::unique_lock<std::mutex> doneLk(cmd.doneMtx);
-    cmd.doneCv.wait(doneLk, [&] { return cmd.done || m_shutdown.load(); });
+    while (!cmd.doneCv.wait_until(doneLk, t0 + nextReport, [&] { return cmd.done || m_shutdown.load(); })) {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0).count();
+        const char* phase = m_dbgPhase.load();
+        const bool started = cmd.started.load();
+        doneLk.unlock();
+        char diagBuf[256];
+        std::snprintf(diagBuf, sizeof(diagBuf),
+                      "{\"what\":\"%s\",\"arg\":%u,\"started\":%s,\"phase\":\"%s\",\"waitMs\":%lld}",
+                      cmd.what, cmd.arg, started ? "true" : "false", phase ? phase : "?",
+                      static_cast<long long>(waitedMs));
+        EmitDiag(DiagLevel::Warn, "agent", "debug_thread_slow", diagBuf);
+        reported = true;
+        nextReport *= 2;
+        doneLk.lock();
+    }
+    if (reported) {
+        const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - t0).count();
+        doneLk.unlock();
+        char diagBuf[160];
+        std::snprintf(diagBuf, sizeof(diagBuf), "{\"what\":\"%s\",\"arg\":%u,\"waitMs\":%lld}",
+                      cmd.what, cmd.arg, static_cast<long long>(waitedMs));
+        EmitDiag(DiagLevel::Warn, "agent", "debug_thread_slow_done", diagBuf);
+    }
 }
 
 template <AgentTraits Traits>
@@ -107,6 +139,7 @@ void DebugSessionT<Traits>::DrainCommands() {
             m_cmdQueue.pop();
         }
         if (cmd && cmd->fn) {
+            cmd->started = true;
             cmd->fn();
         }
         if (cmd) {
@@ -121,6 +154,7 @@ template <AgentTraits Traits>
 void DebugSessionT<Traits>::WaitWhilePaused() {
     m_isPaused = true;
     m_resumeRequested = false;
+    m_dbgPhase = "paused";
 
     while (!m_shutdown && m_attached && !m_resumeRequested) {
         DrainCommands();
@@ -133,6 +167,7 @@ void DebugSessionT<Traits>::WaitWhilePaused() {
     }
 
     m_isPaused = false;
+    m_dbgPhase = "resuming";
 }
 
 template <AgentTraits Traits>
@@ -148,12 +183,14 @@ void DebugSessionT<Traits>::DebugLoopMain() {
         }
 
         DebugEvent ev{};
+        m_dbgPhase = "wait_event";
         if (!m_backend.WaitForEvent(ev, 15)) {
             continue;
         }
 
         ContinueDisposition continueStatus = ContinueDisposition::Handled;
         bool shouldPause = false;
+        m_dbgPhase = "handle_event";
         HandleDebugEvent(ev, continueStatus, shouldPause);
 
         if (ev.kind == OsDebugEventKind::ProcessExited) {
@@ -1558,7 +1595,7 @@ bool DebugSessionT<Traits>::HandleHello(uint32_t& outPid, bool& outPaused, Targe
         outPid = m_isPaused ? m_pausedPid : m_rootPid;
         outPaused = m_isPaused;
         outArch = Arch::kTargetArch;
-    });
+    }, "HandleHello");
     return true;
 }
 
@@ -1568,7 +1605,7 @@ bool DebugSessionT<Traits>::Launch(const std::string& exePath, const std::string
     bool ok = false;
     RunOnDebugThread([&] {
         ok = DoLaunch(exePath, args, cwd, targetDllsCsv, followChildren, outErr);
-    });
+    }, "Launch");
     return ok;
 }
 
@@ -1577,7 +1614,7 @@ bool DebugSessionT<Traits>::Attach(uint32_t pid, const std::string& targetDllsCs
     bool ok = false;
     RunOnDebugThread([&] {
         ok = DoAttach(pid, targetDllsCsv, outErr);
-    });
+    }, "Attach");
     return ok;
 }
 
@@ -1624,7 +1661,7 @@ bool DebugSessionT<Traits>::Continue(uint32_t /*threadId*/) {
         }
         m_resumeRequested = true;
         ok = true;
-    });
+    }, "Continue");
     return ok;
 }
 
@@ -1696,7 +1733,7 @@ bool DebugSessionT<Traits>::SingleStep(uint32_t threadId, bool freezeOthers) {
         }
         m_resumeRequested = true;
         ok = true;
-    });
+    }, "SingleStep");
     return ok;
 }
 
@@ -1780,7 +1817,7 @@ bool DebugSessionT<Traits>::StepRange(uint32_t threadId, uint64_t rangeStart, ui
         }
         m_resumeRequested = true;
         ok = true;
-    });
+    }, "StepRange");
     return ok;
 }
 
@@ -1813,7 +1850,7 @@ bool DebugSessionT<Traits>::Pause() {
         }
         target->pauseRequested = true;
         ok = m_backend.BreakProcess(target->hProcess);
-    });
+    }, "Pause");
     return ok;
 }
 
@@ -1833,7 +1870,7 @@ bool DebugSessionT<Traits>::Terminate() {
             m_resumeRequested = true;
         }
         ok = true;
-    });
+    }, "Terminate");
     if (wasAttached) {
         std::unique_lock<std::mutex> lk(m_idleMtx);
         bool drained = m_idleCv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return !m_attached.load(); });
@@ -1847,7 +1884,7 @@ bool DebugSessionT<Traits>::Terminate() {
                     m_backend.DetachProcess(pid);
                 }
                 ResetAllState();
-            });
+            }, "Terminate");
         }
     }
     return ok;
@@ -1868,7 +1905,7 @@ bool DebugSessionT<Traits>::TerminateOne(uint32_t pid) {
         char diagBuf[96];
         std::snprintf(diagBuf, sizeof(diagBuf), "{\"pid\":%u,\"ok\":%s}", pid, ok ? "true" : "false");
         EmitDiag(DiagLevel::Info, "agent", "terminate_one", diagBuf);
-    });
+    }, "TerminateOne");
     return ok;
 }
 
@@ -1922,7 +1959,7 @@ bool DebugSessionT<Traits>::Detach() {
             ResetAllState();
         }
         ok = true;
-    });
+    }, "Detach");
 
     if (waitDetach) {
         std::unique_lock<std::mutex> lk(m_idleMtx);
@@ -1978,7 +2015,7 @@ bool DebugSessionT<Traits>::SetBreakpoint(uint32_t pid, uint64_t address, bool i
         proc->recentlyRemovedBreakpoints.erase(address);
         outBpId = rec.id;
         ok = true;
-    });
+    }, "SetBreakpoint");
     return ok;
 }
 
@@ -2015,7 +2052,7 @@ bool DebugSessionT<Traits>::RemoveBreakpoint(uint32_t pid, uint64_t address, boo
         proc->recentlyRemovedBreakpoints.insert(address);
         proc->breakpoints.erase(it);
         ok = true;
-    });
+    }, "RemoveBreakpoint");
     return ok;
 }
 
@@ -2050,7 +2087,7 @@ bool DebugSessionT<Traits>::ReadMemory(uint32_t pid, uint64_t address, uint32_t 
             }
         }
         ok = true;
-    });
+    }, "ReadMemory");
     return ok;
 }
 
@@ -2065,7 +2102,7 @@ bool DebugSessionT<Traits>::WriteMemory(uint32_t pid, uint64_t address, const st
         size_t written = 0;
         std::span<const std::byte> inSpan(reinterpret_cast<const std::byte*>(data.data()), data.size());
         ok = m_backend.WriteMemory(proc->hProcess, address, inSpan, written);
-    });
+    }, "WriteMemory");
     return ok;
 }
 
@@ -2082,7 +2119,7 @@ bool DebugSessionT<Traits>::GetRegs(uint32_t threadId, Registers& outRegs) {
             return;
         }
         ok = m_backend.GetThreadRegs(it->second.handle, outRegs, true);
-    });
+    }, "GetRegs", threadId);
     return ok;
 }
 
@@ -2095,7 +2132,7 @@ std::vector<ThreadInfo> DebugSessionT<Traits>::ListThreads() {
                 result.push_back(ThreadInfo{pid, tid, tr.startAddress});
             }
         }
-    });
+    }, "ListThreads");
     return result;
 }
 
@@ -2108,7 +2145,7 @@ std::vector<ModuleInfo> DebugSessionT<Traits>::ListModules() {
                 result.push_back(mod);
             }
         }
-    });
+    }, "ListModules");
     return result;
 }
 

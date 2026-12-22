@@ -1,0 +1,32 @@
+ValkyrieDbg 1.0.14 - release notes
+===================================
+
+Fixes
+-----
+B49  Break All could leave VS "running" forever. While choosing which thread to
+     show, the adapter waited with no timeout on an agent call that never came
+     back (seen once on the phone with the ARM64EC agent). Now each of those
+     calls times out after 1.5 s and the whole selection after 2.5 s. VS always
+     gets the stop, and Debug Output says which thread didn't answer. If you
+     see that line, keep the session up and report it: the flight recorder
+     names the stuck call, and the agent now reports any request that takes
+     more than 2 s.
+
+B50  "Invalid memoryReference or count" errors in VS after every stop. VS sends
+     readMemory with count 0 for the current instruction; this is now an empty
+     successful read. A numeric or padded memoryReference is also accepted.
+
+Breakpoints
+-----------
+- When the source path you set a breakpoint in (e.g. a git worktree) differs
+  from the path in the PDB, the breakpoint binds by the longest matching path
+  suffix before falling back to the file name. Debug Output shows "bound via
+  path suffix: <pdb path>".
+
+Also in this release
+--------------------
+- MCP server for agent-driven debugging (tools/valkyrie_mcp.py) and the Claude
+  Code plugin (plugin/valkyrie-debug): run_to_line, readMemory/modules, fewer
+  false automatic issue reports, plugin install fixes.
+- ValkyrieProf (valk_prof.exe, not in the VSIX): Firefox Profiler export loads
+  in profiler.firefox.com; classifier picks Wine/FEX buckets by host machine.

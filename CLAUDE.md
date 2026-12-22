@@ -41,7 +41,7 @@ msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /p:Platform=
 The Python suite uses `dbg_adapter.exe` / `dbg_agent.exe` / `unit_tests.exe` from `build\bin\Release` and `test_host.exe` / `test_launcher.exe` / fake DLLs from `build\bin\Debug` (and `/O2` targets from `build\bin\RelWithDebInfo`). **Build all three configs before running it.**
 
 ```bat
-build\bin\Release\unit_tests.exe                         :: 54 in-memory C++20 unit tests (~3 s), no CLI args
+build\bin\Release\unit_tests.exe                         :: 55 in-memory C++20 unit tests (~3 s), no CLI args
 python tools\run_all_tests.py --tier smoke --jobs 8      :: tiers: unit | smoke | core (default) | wine | wine-ec | soak | matrix | full
 python tools\run_all_tests.py "113." --jobs 1            :: single case: positional case-insensitive substring filter on the case name
 python tools\run_all_tests.py "DLL reload" --fail-fast

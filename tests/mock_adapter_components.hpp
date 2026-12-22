@@ -71,6 +71,12 @@ public:
         }
     }
 
+    // B49: GetRegs for `tid` takes `ms` (an agent that doesn't answer); with a shorter RPC timeout it fails.
+    void SetGetRegsDelay(uint32_t tid, int ms) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_getRegsDelayMs[tid] = ms;
+    }
+
     void SetRegs(uint32_t tid, const Registers& regs) {
         std::lock_guard<std::mutex> lk(m_mtx);
         m_regs[tid] = regs;
@@ -282,7 +288,18 @@ public:
         return true;
     }
 
-    bool GetRegs(uint32_t threadId, Registers& outRegs) {
+    bool GetRegs(uint32_t threadId, Registers& outRegs, int timeoutMs = -1) {
+        int delayMs = 0;
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            auto d = m_getRegsDelayMs.find(threadId);
+            if (d != m_getRegsDelayMs.end()) delayMs = d->second;
+        }
+        if (delayMs > 0) {
+            const bool timesOut = timeoutMs >= 0 && delayMs > timeoutMs;
+            std::this_thread::sleep_for(std::chrono::milliseconds(timesOut ? timeoutMs : delayMs));
+            if (timesOut) return false;
+        }
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = m_regs.find(threadId);
         if (it == m_regs.end()) return false;
@@ -329,6 +346,7 @@ private:
     uint32_t m_nextBpId = 1;
     std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint8_t>> m_mem;
     std::unordered_map<uint32_t, Registers> m_regs;
+    std::unordered_map<uint32_t, int> m_getRegsDelayMs;
     std::vector<ThreadInfo> m_threads;
     std::vector<ModuleInfo> m_modules;
 };

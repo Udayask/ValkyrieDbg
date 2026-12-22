@@ -90,6 +90,11 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
+    <!-- Release notes: inside the VSIX, in the agents zip and next to ValkyrieDbg.vsix (CopyToOutputDirectory) -->
+    <Content Include="releaseNotes.txt">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
   </ItemGroup>
 
   <!-- Bundle native Release debugger engine binaries directly inside the VSIX -->
@@ -137,6 +142,7 @@
     <MakeDir Directories="$(AgentsStageDir)" />
     <Copy SourceFiles="..\build\bin\Release\dbg_agent.exe" DestinationFolder="$(AgentsStageDir)" Condition="Exists('..\build\bin\Release\dbg_agent.exe')" />
     <Copy SourceFiles="README.txt" DestinationFolder="$(AgentsStageDir)" Condition="Exists('README.txt')" />
+    <Copy SourceFiles="releaseNotes.txt" DestinationFolder="$(AgentsStageDir)" Condition="Exists('releaseNotes.txt')" />
     <Copy SourceFiles="..\build-arm64ec\bin\Release\dbg_agent.exe" DestinationFolder="$(AgentsStageDir)ARM64EC\" Condition="Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')" />
     <ZipDirectory SourceDirectory="$(AgentsStageDir)" DestinationFile="$(AgentsZipPath)" Overwrite="true" />
     <Message Importance="High" Text="Packaged agents zip -> $(AgentsZipPath)" />
