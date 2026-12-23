@@ -5,6 +5,7 @@
 #include "profiler_session.hpp"
 #include "export_summary.hpp"
 #include "export_valkprof.hpp"
+#include "perf_import.hpp"
 #include "mock_adapter_components.hpp"
 #include "mock_process_backend.hpp"
 
@@ -4358,6 +4359,288 @@ void TestProfiler_SessionSamplingSuspendBalanceAndBatching() {
     CHECK(seenStatuses.back().state == ProfStatusState::Stopped);
 }
 
+// Helper: builds a minimal valid 64-bit little-endian ELF64 shared object with a PT_LOAD PF_X segment
+// and .dynsym / .dynstr containing the given (vaddr, size, name) function symbols.
+static std::vector<uint8_t> BuildSyntheticElf64(
+    const std::vector<std::tuple<uint64_t, uint64_t, std::string>>& funcs) {
+    auto pushU16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        uint8_t b[2]; std::memcpy(b, &x, 2); v.insert(v.end(), b, b + 2);
+    };
+    auto pushU32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        uint8_t b[4]; std::memcpy(b, &x, 4); v.insert(v.end(), b, b + 4);
+    };
+    auto pushU64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        uint8_t b[8]; std::memcpy(b, &x, 8); v.insert(v.end(), b, b + 8);
+    };
+
+    // Build .dynstr
+    std::vector<uint8_t> dynstr = {0};
+    std::vector<uint32_t> nameOffs;
+    for (const auto& [addr, sz, name] : funcs) {
+        nameOffs.push_back(static_cast<uint32_t>(dynstr.size()));
+        dynstr.insert(dynstr.end(), name.begin(), name.end());
+        dynstr.push_back(0);
+    }
+
+    // Build .dynsym (entry 0 = null symbol, 24 bytes each)
+    std::vector<uint8_t> dynsym(24, 0);
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        pushU32(dynsym, nameOffs[i]);
+        dynsym.push_back(0x12); // STB_GLOBAL | STT_FUNC
+        dynsym.push_back(0);
+        pushU16(dynsym, 1);     // st_shndx != 0
+        pushU64(dynsym, std::get<0>(funcs[i]));
+        pushU64(dynsym, std::get<1>(funcs[i]));
+    }
+
+    // Layout: [0..63] Ehdr, [64..119] Phdr (1 PT_LOAD PF_X), [120..] dynsym, dynstr, Shdr[3] (null, dynsym, dynstr)
+    std::vector<uint8_t> elf(64 + 56, 0);
+    elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    uint16_t eType = 3; // ET_DYN
+    uint16_t eMachine = 183; // EM_AARCH64
+    uint32_t eVersion = 1;
+    uint64_t ePhoff = 64;
+    uint16_t eEhsize = 64, ePhentsize = 56, ePhnum = 1, eShentsize = 64, eShnum = 3;
+    std::memcpy(elf.data() + 16, &eType, 2);
+    std::memcpy(elf.data() + 18, &eMachine, 2);
+    std::memcpy(elf.data() + 20, &eVersion, 4);
+    std::memcpy(elf.data() + 32, &ePhoff, 8);
+    std::memcpy(elf.data() + 52, &eEhsize, 2);
+    std::memcpy(elf.data() + 54, &ePhentsize, 2);
+    std::memcpy(elf.data() + 56, &ePhnum, 2);
+    std::memcpy(elf.data() + 58, &eShentsize, 2);
+    std::memcpy(elf.data() + 60, &eShnum, 2);
+
+    // PT_LOAD PF_X: p_offset=0x1000, p_vaddr=0x1000 (load bias = 0)
+    uint32_t pType = 1, pFlags = 5;
+    uint64_t pOff = 0x1000, pVaddr = 0x1000, pSz = 0x10000;
+    std::memcpy(elf.data() + 64 + 0, &pType, 4);
+    std::memcpy(elf.data() + 64 + 4, &pFlags, 4);
+    std::memcpy(elf.data() + 64 + 8, &pOff, 8);
+    std::memcpy(elf.data() + 64 + 16, &pVaddr, 8);
+    std::memcpy(elf.data() + 64 + 32, &pSz, 8);
+    std::memcpy(elf.data() + 64 + 40, &pSz, 8);
+
+    const uint64_t dynsymOff = elf.size();
+    elf.insert(elf.end(), dynsym.begin(), dynsym.end());
+    const uint64_t dynstrOff = elf.size();
+    elf.insert(elf.end(), dynstr.begin(), dynstr.end());
+    while (elf.size() % 8 != 0) elf.push_back(0);
+    const uint64_t shoff = elf.size();
+    std::memcpy(elf.data() + 40, &shoff, 8);
+
+    auto appendShdr = [&](uint32_t shType, uint64_t off, uint64_t sz, uint32_t link, uint64_t entSz) {
+        const size_t b = elf.size();
+        elf.resize(b + 64, 0);
+        std::memcpy(elf.data() + b + 4, &shType, 4);
+        std::memcpy(elf.data() + b + 24, &off, 8);
+        std::memcpy(elf.data() + b + 32, &sz, 8);
+        std::memcpy(elf.data() + b + 40, &link, 4);
+        std::memcpy(elf.data() + b + 56, &entSz, 8);
+    };
+    appendShdr(0, 0, 0, 0, 0);                        // [0] SHT_NULL
+    appendShdr(11, dynsymOff, dynsym.size(), 2, 24);  // [1] SHT_DYNSYM -> link 2
+    appendShdr(3, dynstrOff, dynstr.size(), 0, 0);    // [2] SHT_STRTAB
+    return elf;
+}
+
+void TestProfiler_PerfDataReaderPmuGroupsCallchainsAndClusters() {
+    using namespace wdbg::prof;
+    using namespace wdbg::prof::perf_uapi;
+
+    const uint64_t st = kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu |
+                        kSamplePeriod | kSampleRead | kSampleCallchain;
+    const uint64_t rf = kFormatGroup | kFormatId | kFormatTotalTimeEnabled | kFormatTotalTimeRunning;
+
+    PerfDataBuilder b;
+    b.AddAttr(kTypeRaw, 0x11, 1000000, st, rf, "raw-cpu-cycles", {10});
+    b.AddAttr(kTypeRaw, 0x08, 0, st, rf, "raw-inst-retired", {11});
+    b.AddAttr(kTypeRaw, 0x03, 0, st, rf, "raw-l1d-cache-refill", {12});
+    b.AddAttr(kTypeRaw, 0x17, 0, st, rf, "raw-l2d-cache-refill", {13});
+    b.AddAttr(kTypeRaw, 0x10, 0, st, rf, "raw-br-mis-pred", {14});
+    b.AddAttr(kTypeRaw, 0x23, 0, st, rf, "raw-stall-frontend", {15});
+    b.AddAttr(kTypeRaw, 0x24, 0, st, rf, "raw-stall-backend", {16});
+    b.AddAttr(kTypeRaw, 0x02, 0, st, rf, "raw-l1i-tlb-refill", {17});
+    b.AddAttr(kTypeRaw, 0x05, 0, st, rf, "raw-l1d-tlb-refill", {18});
+    b.AddAttr(kTypeTracepoint, 99, 1, kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu | kSampleCallchain,
+              0, "sched:sched_switch", {20});
+
+    b.AddMmap2(500, 500, 0x7F10000000ULL, 0x20000, 0, "/vendor/lib64/hw/vulkan.adreno.so");
+    b.AddMmap2(500, 500, 0x7F20000000ULL, 0x40000, 0, "/data/wine/libarm64ecfex.dll");
+    b.AddComm(500, 501, "MainRenderThrea");
+    b.AddComm(500, 502, "SyncWaiter");
+
+    // Sample 1 on big core cpu=7: cumulative counters
+    b.AddSample(st, rf, 10, 0x7F10001204ULL, 500, 501, 1000000ULL, 7, 1000,
+                {{10, 2000}, {11, 5000}, {12, 10}, {13, 2}, {14, 5}, {15, 200}, {16, 400}, {17, 1}, {18, 3}},
+                {0xFFFFFFFFFFFFFF80ULL /* PERF_CONTEXT_USER */, 0x7F10001204ULL, 0x7FF800001900ULL});
+    // Sample 2 on big core cpu=7: cumulative incremented by (+2000 cyc, +5000 inst, +10 l1d, ...)
+    b.AddSample(st, rf, 10, 0x7F10001208ULL, 500, 501, 2000000ULL, 7, 1000,
+                {{10, 4000}, {11, 10000}, {12, 20}, {13, 4}, {14, 10}, {15, 400}, {16, 800}, {17, 2}, {18, 6}},
+                {0xFFFFFFFFFFFFFF80ULL, 0x7F10001208ULL, 0x7FF800001900ULL});
+    // Sample 3 on little core cpu=0 (new thread 502)
+    b.AddSample(st, rf, 10, 0x7F20005000ULL, 500, 502, 3000000ULL, 0, 1000,
+                {{10, 2000}, {11, 1600}, {12, 40}, {13, 8}, {14, 12}, {15, 300}, {16, 900}, {17, 4}, {18, 5}},
+                {0x7F20005000ULL});
+    // Sample 4: off-CPU sched:sched_switch with kernel + user frames
+    b.AddSample(kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu | kSampleCallchain,
+                0, 20, 0xFFFF800010001008ULL, 500, 502, 4000000ULL, 0, 1, {},
+                {0xFFFFFFFFFFFFFF00ULL /* PERF_CONTEXT_KERNEL */, 0xFFFF800010001008ULL, 0xFFFF800010002010ULL,
+                 0xFFFFFFFFFFFFFF80ULL, 0x7F10002204ULL});
+
+    auto blob = b.Build();
+    PerfDataFile parsed{};
+    std::string err;
+    CHECK(PerfDataReader::ParseBuffer(blob.data(), blob.size(), parsed, err));
+    CHECK(parsed.attrs.size() == 10);
+    CHECK(parsed.mmaps.size() == 2);
+    CHECK(parsed.comms.size() == 2);
+    CHECK(parsed.samples.size() == 4);
+
+    // Verify PERF_SAMPLE_READ delta computation on sample 2 (must be 2000, NOT cumulative 4000!)
+    const auto& s2 = parsed.samples[1];
+    CHECK(s2.cpu == 7 && !s2.isOffCpu);
+    CHECK(s2.callchain.size() == 2); // PERF_CONTEXT_USER stripped!
+    bool checkedCycles = false, checkedTlb = false;
+    for (const auto& c : s2.counters) {
+        if (c.counterId == static_cast<uint16_t>(CounterKind::CpuCycles)) {
+            CHECK(c.value == 2000);
+            checkedCycles = true;
+        }
+        if (c.counterId == static_cast<uint16_t>(CounterKind::L1dTlbRefill)) {
+            CHECK(c.value == 3);
+            checkedTlb = true;
+        }
+    }
+    CHECK(checkedCycles && checkedTlb);
+    CHECK(parsed.samples[3].isOffCpu);
+    CHECK(parsed.samples[3].callchain.size() == 3); // both PERF_CONTEXT_* markers stripped
+}
+
+void TestProfiler_Elf64SymtabKallsymsAndAndroidPipeline() {
+    using namespace wdbg;
+    using namespace wdbg::prof;
+    using namespace wdbg::prof::perf_uapi;
+
+    // 1. Parse synthetic ELF64 (.dynsym + PT_LOAD)
+    auto elfBytes = BuildSyntheticElf64({
+        {0x1200ULL, 0x200ULL, "vkQueueSubmit"},
+        {0x2200ULL, 0x100ULL, "vkWaitForFences"},
+    });
+    ElfSymbolTable elfTbl;
+    CHECK(elfTbl.ParseFromMemory(elfBytes.data(), elfBytes.size()));
+    CHECK(elfTbl.SymbolCount() == 2);
+    CHECK(elfTbl.ResolveFileOffset(0x1204ULL) == "vkQueueSubmit");
+    CHECK(elfTbl.ResolveFileOffset(0x2210ULL) == "vkWaitForFences");
+
+    // 2. Parse synthetic /proc/kallsyms
+    KallsymsTable ks;
+    CHECK(ks.ParseText(
+        "0000000000000000 T redacted_sym\n"
+        "ffff800010001000 T __schedule\n"
+        "ffff800010002000 t kgsl_ioctl_wait [msm_kgsl]\n"));
+    CHECK(ks.SymbolCount() == 2);
+    std::string kName, kMod;
+    CHECK(ks.Resolve(0xFFFF800010002010ULL, kName, kMod));
+    CHECK(kName == "kgsl_ioctl_wait" && kMod == "msm_kgsl");
+
+    // 3. Full Android pipeline: perf.data + agent PE module (anonymous in maps, §8.7 #2) + ELF64 + kallsyms + clusters
+    const uint64_t st = kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu |
+                        kSamplePeriod | kSampleRead | kSampleCallchain;
+    const uint64_t rf = kFormatGroup | kFormatId;
+    PerfDataBuilder b;
+    b.AddAttr(kTypeRaw, 0x11, 1000, st, rf, "raw-cpu-cycles", {1});
+    b.AddAttr(kTypeRaw, 0x08, 0, st, rf, "raw-inst-retired", {2});
+    b.AddAttr(kTypeRaw, 0x03, 0, st, rf, "raw-l1d-cache-refill", {3});
+    b.AddAttr(kTypeTracepoint, 99, 1, kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu | kSampleCallchain,
+              0, "sched:sched_switch", {4});
+
+    b.AddMmap2(500, 500, 0x7F10000000ULL, 0x20000, 0, "/vendor/lib64/hw/vulkan.adreno.so");
+    b.AddMmap2(500, 500, 0x7F20000000ULL, 0x40000, 0, "/data/wine/libarm64ecfex.dll");
+    b.AddComm(500, 501, "MainRenderThrea");
+
+    // GPU driver sample on big core (cluster 2): IPC = 5000/2000 = 2.50
+    b.AddSample(st, rf, 1, 0x7F10001204ULL, 500, 501, 1000000ULL, 7, 1000,
+                {{1, 2000}, {2, 5000}, {3, 15}}, {0x7F10001204ULL, 0x7FF800001900ULL});
+    // FEX emulator runtime sample (libarm64ecfex.dll -> EmulatorRuntime, §8.7 #1) on little core (cluster 0): IPC = 0.80
+    b.AddSample(st, rf, 1, 0x7F20005000ULL, 500, 501, 2000000ULL, 0, 1000,
+                {{1, 4000}, {2, 6600}, {3, 55}}, {0x7F20005000ULL});
+    // Anonymous executable address outside all modules -> FexJit
+    b.AddSample(st, rf, 1, 0x000060001234ULL, 500, 501, 3000000ULL, 7, 1000,
+                {{1, 6000}, {2, 9600}, {3, 60}}, {0x000060001234ULL});
+    // Off-CPU sample: __schedule -> kgsl_ioctl_wait -> vkWaitForFences => waitReason == "gpu"
+    b.AddSample(kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu | kSampleCallchain,
+                0, 4, 0xFFFF800010001008ULL, 500, 501, 4000000ULL, 0, 1, {},
+                {0xFFFF800010001008ULL, 0xFFFF800010002010ULL, 0x7F10002208ULL});
+
+    auto blob = b.Build();
+    PerfDataFile perf{};
+    std::string err;
+    CHECK(PerfDataReader::ParseBuffer(blob.data(), blob.size(), perf, err));
+
+    ModuleInfo d3d{};
+    d3d.pid = 500;
+    d3d.baseAddress = 0x7FF800000000ULL;
+    d3d.imageSize = 0x40000;
+    d3d.dllName = "d3d12.dll";
+    d3d.codeRanges = {{0x1000, 0x20000, CodeKind::Arm64EC}};
+
+    PerfImportOptions opts{};
+    opts.targetName = "SimpleTri12.exe";
+    opts.cpuToCluster = {{0, 0}, {7, 2}};
+
+    auto resolveElf = [&](const std::string& path, uint64_t off) -> std::string {
+        if (path.find("vulkan.adreno.so") != std::string::npos) return elfTbl.ResolveFileOffset(off);
+        return {};
+    };
+    auto resolvePe = [&](uint32_t pid, uint64_t va, ResolvedFrame& rfOut) -> bool {
+        if (va == 0x7FF800001900ULL) {
+            rfOut.pid = pid;
+            rfOut.va = va;
+            rfOut.moduleName = "d3d12.dll";
+            rfOut.functionName = "MyD3D12CmdQueue::ExecuteCommandLists";
+            rfOut.codeKind = CodeKind::Arm64EC;
+            return true;
+        }
+        return false;
+    };
+
+    ProfileSessionData sess{};
+    ImportPerfDataToSession(perf, opts, &ks, resolveElf, resolvePe, {d3d}, {}, sess);
+    CHECK(sess.samples.size() == 4);
+
+    auto cls = SelectClassifier(sess);
+    auto rep = AggregateProfile(sess, &cls);
+    CHECK(rep.onCpuSamples == 3 && rep.offCpuSamples == 1);
+
+    // Verify per-cluster global PMU IPC (cluster 2 big vs cluster 0 little)
+    CHECK(rep.globalPmuByCluster.count(0) == 1 && rep.globalPmuByCluster.count(2) == 1);
+    CHECK(rep.globalPmuByCluster.at(0).Ipc() > 0.79 && rep.globalPmuByCluster.at(0).Ipc() < 0.81); // 1600/2000 = 0.80
+
+    // Verify buckets include GpuDriver, EmulatorRuntime (libarm64ecfex.dll), and FexJit
+    bool sawGpu = false, sawEmu = false, sawFexJit = false;
+    for (const auto& bk : rep.buckets) {
+        if (bk.bucket == EcBucket::GpuDriver) sawGpu = true;
+        if (bk.bucket == EcBucket::EmulatorRuntime) sawEmu = true;
+        if (bk.bucket == EcBucket::FexJit) sawFexJit = true;
+    }
+    CHECK(sawGpu && sawEmu && sawFexJit);
+
+    // Verify off-CPU wait reason below __schedule classified as "gpu"
+    CHECK(!rep.topWaits.empty() && rep.topWaits[0].reason == "gpu");
+
+    // Verify exported valkprof-v1 JSON parses cleanly and contains vkQueueSubmit & globalPmu
+    auto exported = ExportValkProfJson(sess, &cls);
+    CHECK(exported.Find("schema")->AsString() == "valkprof-v1");
+    CHECK(exported.Find("globalPmu") != nullptr);
+    std::string dump = exported.Dump();
+    CHECK(dump.find("vkQueueSubmit") != std::string::npos);
+    CHECK(dump.find("MyD3D12CmdQueue::ExecuteCommandLists") != std::string::npos);
+}
+
 
 int main() {
     struct TestCase {
@@ -4424,6 +4707,10 @@ int main() {
          TestProfiler_ClassifierSelectionSoNamesAndWaitReasons},
         {"Profiler: Protocol v5 wire round-trip, ProfilerSessionT sampling, suspend balance & off-CPU (§8)",
          TestProfiler_SessionSamplingSuspendBalanceAndBatching},
+        {"Profiler: perf.data PERFILE2 reader, ARMv8 PMU group deltas, callchain sentinels & off-CPU (§8 Phase 2)",
+         TestProfiler_PerfDataReaderPmuGroupsCallchainsAndClusters},
+        {"Profiler: ELF64 .dynsym, /proc/kallsyms, libarm64ecfex & Android simpleperf pipeline (§8 Phase 2)",
+         TestProfiler_Elf64SymtabKallsymsAndAndroidPipeline},
     };
 
     int passed = 0;

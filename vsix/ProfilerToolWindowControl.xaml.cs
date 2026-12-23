@@ -294,6 +294,12 @@ namespace ValkyrieDbg
                 args.Append($" --symbol-path \"{rcfg.SymbolPaths}\"");
             if (rcfg.ForceArm64Ec)
                 args.Append(" --arm64ec");
+            if (rcfg.AndroidPmu)
+            {
+                args.Append(" --android");
+                if (!string.IsNullOrWhiteSpace(rcfg.AdbSerial))
+                    args.Append($" --adb-serial \"{rcfg.AdbSerial}\"");
+            }
             args.Append($" --stop-file \"{stopFile}\"");
             args.Append($" --out \"{outPath}\"");
 

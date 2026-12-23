@@ -96,11 +96,12 @@ public:
             }
             return false;
         });
-        // 2. Emulator runtime DLLs / shared libraries
+        // 2. Emulator runtime DLLs / shared libraries (including Winlator Proton 9's libarm64ecfex.dll, §8.7 #1)
         tbl.AddRule([](const ClassifyContext& ctx, EcBucket& out) {
             if (!ctx.hasModule || !ctx.module) return false;
             std::string n = detail::ModuleBaseNameLower(ctx.module->dllName);
-            if (detail::Contains(n, "libfexcore") || detail::Contains(n, "xtajit64") || detail::Contains(n, "xtajit")) {
+            if (detail::Contains(n, "libfexcore") || detail::Contains(n, "libarm64ecfex") ||
+                detail::Contains(n, "xtajit64") || detail::Contains(n, "xtajit")) {
                 out = EcBucket::EmulatorRuntime;
                 return true;
             }

@@ -1,4 +1,5 @@
 #include "aggregate.hpp"
+#include "android_simpleperf.hpp"
 #include "capture_agent.hpp"
 #include "classify.hpp"
 #include "dia_symbols.hpp"
@@ -169,14 +170,43 @@ void PrintUsage() {
         "    --duration <ms>                             Max capture duration in ms (0 = until exit for --program)\n"
         "    --stack-bytes <n>                           Stack bytes per sample for unwinding (default 4096)\n"
         "    --symbol-path <dir>                         PDB search directory (repeatable or ';'-separated)\n"
+        "    --android                                   Also collect root Android simpleperf PMU + off-CPU over adb\n"
+        "    --adb-serial <id>                           Optional adb device serial for --android\n"
+        "    --pmu-events <csv>                          Custom simpleperf --group event list (default: 9 ARMv8 PMU counters)\n"
+        "    --no-pmu                                    Disable simpleperf PMU capture under --android\n"
+        "    --no-offcpu                                 Disable simpleperf --trace-offcpu under --android\n"
+        "    --stop-file <path>                          Stop cleanly and write output if this file appears\n"
         "    --out <file.valkprof.json>                  Write native valkprof-v1 JSON for VS ValkyrieProf\n"
         "    --summary-json <file.json>                  Also write compact summary JSON\n"
         "    --json                                      Print summary JSON to stdout\n"
         "    --quiet                                     Suppress stderr progress output\n"
+        "  import-perf [options]                         Offline Android simpleperf / Linux perf.data -> valkprof-v1\n"
+        "    --perf-data <file>                          Input perf.data file (PERFILE2)\n"
+        "    --kallsyms <file>                           Optional /proc/kallsyms dump for kernel symbolization\n"
+        "    --so-dir <dir>                              Optional ELF .so search directory (repeatable or ';'-separated)\n"
+        "    --cluster-map <cpu:cluster,...>             Optional big.LITTLE cluster map (e.g. 0:0,1:0,2:0,6:2,7:2)\n"
+        "    --out <file.valkprof.json>                  Write native valkprof-v1 JSON\n"
+        "    --summary-json <file.json>                  Also write summary JSON\n"
         "  report --synthetic [--json]                   Print synthetic demo hotspot & EC summary\n"
         "  export --synthetic --out <file.valkprof.json> Export synthetic demo valkprof-v1 JSON\n"
         "Options:\n"
         "  --arm64ec   Force ARM64 host classifier rules (EC thunks, FEX JIT, Wine unix, GPU driver)\n");
+}
+
+void ParseClusterMap(const std::string& raw, std::unordered_map<uint32_t, uint8_t>& out) {
+    size_t start = 0;
+    while (start < raw.size()) {
+        size_t sep = raw.find(',', start);
+        if (sep == std::string::npos) sep = raw.size();
+        std::string item = raw.substr(start, sep - start);
+        size_t colon = item.find(':');
+        if (colon != std::string::npos) {
+            uint32_t cpu = static_cast<uint32_t>(std::strtoul(item.substr(0, colon).c_str(), nullptr, 10));
+            uint8_t cluster = static_cast<uint8_t>(std::strtoul(item.substr(colon + 1).c_str(), nullptr, 10));
+            out[cpu] = cluster;
+        }
+        start = sep + 1;
+    }
 }
 
 void AppendSplitPaths(const std::string& raw, std::vector<std::string>& out) {
@@ -223,6 +253,9 @@ int main(int argc, char** argv) {
     std::string outPath;
     std::string summaryJsonPath;
     wdbg::prof::AgentCaptureConfig cap{};
+    bool androidMode = false;
+    wdbg::prof::AndroidSimpleperfConfig androidCfg{};
+    wdbg::prof::PerfFileImportConfig perfFileCfg{};
 
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--synthetic") == 0) synthetic = true;
@@ -231,6 +264,9 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--auto-start-agent") == 0) cap.autoStartAgent = true;
         else if (std::strcmp(argv[i], "--quiet") == 0) cap.quiet = true;
         else if (std::strcmp(argv[i], "--no-kill") == 0) cap.killOnStop = false;
+        else if (std::strcmp(argv[i], "--android") == 0) androidMode = true;
+        else if (std::strcmp(argv[i], "--no-pmu") == 0) androidCfg.enablePmu = false;
+        else if (std::strcmp(argv[i], "--no-offcpu") == 0) androidCfg.traceOffCpu = false;
         else if ((std::strcmp(argv[i], "--out") == 0 || std::strcmp(argv[i], "--valkprof") == 0) && i + 1 < argc) {
             outPath = argv[++i];
         } else if (std::strcmp(argv[i], "--summary-json") == 0 && i + 1 < argc) {
@@ -243,6 +279,7 @@ int main(int argc, char** argv) {
             cap.cwd = argv[++i];
         } else if (std::strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
             cap.pid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+            perfFileCfg.filterPid = cap.pid;
         } else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             cap.host = argv[++i];
         } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
@@ -251,14 +288,30 @@ int main(int argc, char** argv) {
             cap.agentPath = argv[++i];
         } else if (std::strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
             cap.sampleRateHz = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+            perfFileCfg.sampleRateHz = cap.sampleRateHz;
         } else if (std::strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
             cap.maxDurationMs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (std::strcmp(argv[i], "--stack-bytes") == 0 && i + 1 < argc) {
             cap.stackBytesPerSample = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
         } else if (std::strcmp(argv[i], "--symbol-path") == 0 && i + 1 < argc) {
             AppendSplitPaths(argv[++i], cap.symbolPaths);
+            AppendSplitPaths(argv[i], perfFileCfg.symbolPaths);
         } else if (std::strcmp(argv[i], "--stop-file") == 0 && i + 1 < argc) {
             cap.stopFile = argv[++i];
+        } else if (std::strcmp(argv[i], "--adb-serial") == 0 && i + 1 < argc) {
+            androidCfg.adbSerial = argv[++i];
+        } else if (std::strcmp(argv[i], "--pmu-events") == 0 && i + 1 < argc) {
+            androidCfg.pmuEvents = argv[++i];
+        } else if (std::strcmp(argv[i], "--perf-data") == 0 && i + 1 < argc) {
+            perfFileCfg.perfDataPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--kallsyms") == 0 && i + 1 < argc) {
+            perfFileCfg.kallsymsPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--so-dir") == 0 && i + 1 < argc) {
+            AppendSplitPaths(argv[++i], perfFileCfg.soSearchDirs);
+        } else if (std::strcmp(argv[i], "--cluster-map") == 0 && i + 1 < argc) {
+            ParseClusterMap(argv[++i], perfFileCfg.cpuToCluster);
+        } else if (std::strcmp(argv[i], "--target") == 0 && i + 1 < argc) {
+            perfFileCfg.targetName = argv[++i];
         }
     }
 
@@ -294,15 +347,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "record") {
-        wdbg::prof::ProfileSessionData sess{};
-        std::string err;
-        wdbg::prof::AgentCaptureImporter importer(cap);
-        if (!importer.Import(sess, err)) {
-            std::fprintf(stderr, "valk_prof record failed: %s\n", err.c_str());
-            return 1;
-        }
-
+    auto emitSessionOutputs = [&](const wdbg::prof::ProfileSessionData& sess) -> int {
         auto cls = makeClassifier(sess);
         auto rep = wdbg::prof::AggregateProfile(sess, &cls);
 
@@ -338,6 +383,36 @@ int main(int argc, char** argv) {
             std::fwrite(s.data(), 1, s.size(), stdout);
         }
         return 0;
+    };
+
+    if (cmd == "record") {
+        wdbg::prof::ProfileSessionData sess{};
+        std::string err;
+        bool ok = false;
+        if (androidMode) {
+            androidCfg.agentCfg = cap;
+            wdbg::prof::AndroidSimpleperfImporter importer(androidCfg);
+            ok = importer.Import(sess, err);
+        } else {
+            wdbg::prof::AgentCaptureImporter importer(cap);
+            ok = importer.Import(sess, err);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "valk_prof record failed: %s\n", err.c_str());
+            return 1;
+        }
+        return emitSessionOutputs(sess);
+    }
+
+    if (cmd == "import-perf" && !perfFileCfg.perfDataPath.empty()) {
+        wdbg::prof::ProfileSessionData sess{};
+        std::string err;
+        wdbg::prof::PerfFileImporter importer(perfFileCfg);
+        if (!importer.Import(sess, err)) {
+            std::fprintf(stderr, "valk_prof import-perf failed: %s\n", err.c_str());
+            return 1;
+        }
+        return emitSessionOutputs(sess);
     }
 
     PrintUsage();

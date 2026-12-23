@@ -24,6 +24,8 @@ namespace ValkyrieDbg
         [DataMember] public int SampleRateHz { get; set; } = 1000;
         [DataMember] public int DurationMs { get; set; } = 0;
         [DataMember] public bool ForceArm64Ec { get; set; } = false;
+        [DataMember] public bool AndroidPmu { get; set; } = false;
+        [DataMember] public string AdbSerial { get; set; } = string.Empty;
 
         public static string ConfigFilePath => Path.Combine(LaunchConfig.SettingsDir, "last_profile.json");
 
@@ -100,6 +102,8 @@ namespace ValkyrieDbg
             TxtRateHz.Text = (cfg.SampleRateHz > 0 ? cfg.SampleRateHz : 1000).ToString();
             TxtDurationMs.Text = Math.Max(0, cfg.DurationMs).ToString();
             ChkArm64Ec.IsChecked = cfg.ForceArm64Ec;
+            ChkAndroidPmu.IsChecked = cfg.AndroidPmu;
+            TxtAdbSerial.Text = cfg.AdbSerial ?? string.Empty;
             UpdateModePanels();
         }
 
@@ -258,6 +262,8 @@ namespace ValkyrieDbg
                 SampleRateHz = rate,
                 DurationMs = dur,
                 ForceArm64Ec = (ChkArm64Ec.IsChecked == true),
+                AndroidPmu = (ChkAndroidPmu.IsChecked == true),
+                AdbSerial = (TxtAdbSerial.Text ?? string.Empty).Trim(),
             };
             cfg.Save();
             ResultConfig = cfg;

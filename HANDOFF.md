@@ -705,9 +705,9 @@ The bundle stays on the machine. It contains target paths, source excerpts and m
 
 ---
 
-## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Protocol v5 & Live Capture done
+## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Phase 1 & Phase 2 (Android simpleperf PMU) done
 
-Status: **Protocol v5 frozen (`kProtocolVersion = 5`), Monitor Mode (Spike 7), `ProfilerSessionT`, `valk_prof record`, and Native VS VSIX Live Recording UI implemented and verified** (`valk_symbols` static library; `agent/profiler_session.{hpp,inl}` with RAII suspend/resume balance, high-resolution 1 kHz waitable timer, `QueryThreadCycleTime` off-CPU detection, and PC-miss + periodic `EnumProcessModulesEx` module discovery; `profiler/symbolize.hpp` with 4 KB remote page cache & PE export fallback; `profiler/capture_agent.hpp` & `valk_prof.exe record`; native WPF `ProfilerToolWindow` + `ProfileTargetDialog` + `--stop-file` clean stop + `FlameGraphControl` + `ThreadTimelineControl` + `ProfileHeatMargin`; unit test 56 & E2E cases 196–197 on Windows x64 + WSL2 Wine in `--tier prof`). Next remaining platform phases: Android `simpleperf` PMU backend (Phase 2) and WoA ETW collector (Phase 3).
+Status: **Protocol v5 frozen (`kProtocolVersion = 5`), Phase 1 (Monitor Mode + `ProfilerSessionT` + `valk_prof record` + Native VS VSIX UI), AND Phase 2 (Android `simpleperf` PMU + Off-CPU + ELF64 `.symtab`/`.dynsym` + `/proc/kallsyms` + big.LITTLE cluster split) implemented and verified** (`valk_symbols` static library; `agent/profiler_session.{hpp,inl}`; `profiler/perf_data_reader.hpp` `PERFILE2` reader with ARMv8 grouped PMU counter deltas; `profiler/elf_symbols.hpp` ELF64 + kallsyms; `profiler/perf_import.hpp`; `profiler/adb_runner.hpp` with `%LocalAppData%\ValkyrieDbg\prof-cache`; `profiler/android_simpleperf.hpp` hybrid `valk_prof record --android` + offline `valk_prof import-perf`; `libarm64ecfex` classified as `EmulatorRuntime`; native WPF `ProfilerToolWindow` + `ProfileTargetDialog` Android PMU toggle; unit tests 56–58 & E2E cases 196–198 in `--tier prof`). Next remaining platform phase: Windows / WoA ETW PMC collector (Phase 3) and phone `wine-ec` validation of `--android`.
 
 ### 8.1 Context
 There is no VTune-class profiler for ARM64EC code:

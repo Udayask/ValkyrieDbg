@@ -209,6 +209,16 @@
               <TextBox x:Name="TxtDurationMs" Grid.Column="3" Margin="0,0,12,0"/>
               <CheckBox x:Name="ChkArm64Ec" Grid.Column="4" Content="Force ARM64EC Rules"/>
             </Grid>
+            <Grid Margin="0,8,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="90"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <CheckBox x:Name="ChkAndroidPmu" Grid.Column="0" Content="Android PMU (simpleperf over adb)" Margin="0,0,14,0"/>
+              <TextBlock Grid.Column="1" Text="ADB Serial:"/>
+              <TextBox x:Name="TxtAdbSerial" Grid.Column="2" ToolTip="Optional: leave blank when one Android device is attached"/>
+            </Grid>
           </StackPanel>
         </Border>
       </StackPanel>
