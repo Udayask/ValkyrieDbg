@@ -32,6 +32,8 @@ namespace ValkyrieDbg
         private readonly List<LayoutRect> _rects = new List<LayoutRect>();
         private LayoutRect _hovered;
         private ValkProfFlameNode _selected;
+        private ValkProfFlameNode _lastClickNode;
+        private bool _lastClickZoomed;
         private string _searchFilter = string.Empty;
         private bool _bottomUpFlame = false;
 
@@ -314,25 +316,38 @@ namespace ValkyrieDbg
         {
             base.OnMouseLeftButtonDown(e);
             var hit = HitTestRect(e.GetPosition(this));
-            if (hit == null)
+
+            // Click #1 may have zoomed and moved the clicked bar out from under the cursor before Click #2 arrives;
+            // honor the double-click against the node that Click #1 actually targeted!
+            if (e.ClickCount >= 2)
             {
-                if (e.ClickCount >= 2) ResetZoom();
+                var target = _lastClickNode ?? hit?.Node;
+                if (target != null && !string.IsNullOrEmpty(target.SourceFile))
+                {
+                    if (_lastClickZoomed && CanZoomOut)
+                    {
+                        ZoomOutOne();
+                    }
+                    _lastClickZoomed = false;
+                    NavigateRequested?.Invoke(this, target);
+                    return;
+                }
+                if (hit == null) ResetZoom();
                 return;
             }
+
+            _lastClickNode = hit?.Node;
+            _lastClickZoomed = false;
+            if (hit == null) return;
 
             _selected = hit.Node;
             FrameSelected?.Invoke(this, hit.Node);
-
-            if (e.ClickCount >= 2 && !string.IsNullOrEmpty(hit.Node.SourceFile))
-            {
-                NavigateRequested?.Invoke(this, hit.Node);
-                return;
-            }
 
             if (!ReferenceEquals(hit.Node, _zoomRoot))
             {
                 _zoomStack.Push(_zoomRoot);
                 _zoomRoot = hit.Node;
+                _lastClickZoomed = true;
                 InvalidateMeasure();
                 InvalidateVisual();
                 ZoomChanged?.Invoke(this, _zoomRoot);

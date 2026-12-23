@@ -16,6 +16,7 @@ namespace ValkyrieDbg
     public partial class ProfilerToolWindowControl : UserControl
     {
         private ValkProfDocument _doc;
+        private ValkProfFlameNode _selectedFlameNode;
 
         public ProfilerToolWindowControl()
         {
@@ -261,10 +262,21 @@ namespace ValkyrieDbg
 
         private void FlameGraph_FrameSelected(object sender, ValkProfFlameNode node)
         {
+            _selectedFlameNode = node;
+            BtnOpenSelectedSource.IsEnabled = (node != null && !string.IsNullOrEmpty(node.SourceFile));
             if (node == null) return;
             string loc = string.IsNullOrEmpty(node.SourceFile) ? "" : $"  |  {node.SourceFile}{(node.Line > 0 ? ":" + node.Line : "")}";
             TxtSelectedFrame.Text =
                 $"{(string.IsNullOrEmpty(node.Module) ? "" : node.Module + "!")}{node.Name}  —  Total {node.Pct:0.00}% ({node.Samples}), Self {node.SelfPct:0.00}% ({node.SelfSamples})  [{node.BucketId}]{loc}";
+        }
+
+        private void BtnOpenSelectedSource_Click(object sender, RoutedEventArgs e)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (_selectedFlameNode != null && !string.IsNullOrEmpty(_selectedFlameNode.SourceFile))
+            {
+                NavigateToSourceInVs(_selectedFlameNode.SourceFile, _selectedFlameNode.Line);
+            }
         }
 
         private void FlameGraph_NavigateRequested(object sender, ValkProfFlameNode node)
@@ -304,20 +316,23 @@ namespace ValkyrieDbg
             ThreadHelper.ThrowIfNotOnUIThread();
             try
             {
-                string resolved = ResolveSourcePath(sourceFile);
+                var dte = Package.GetGlobalService(typeof(DTE)) as DTE2;
+                string resolved = ResolveSourcePath(dte, sourceFile);
                 if (string.IsNullOrEmpty(resolved) || !File.Exists(resolved))
                 {
-                    TxtStatus.Text = $"Source file not found on disk: {sourceFile}";
+                    TxtStatus.Text = $"Source file not found on disk: {sourceFile} (open the solution or set VALKYRIEDBG_ROOT)";
                     return;
                 }
-                if (Package.GetGlobalService(typeof(DTE)) is DTE2 dte)
+                if (dte != null)
                 {
-                    dte.ItemOperations.OpenFile(resolved);
-                    if (line > 0 && dte.ActiveDocument?.Selection is TextSelection sel)
+                    var win = dte.ItemOperations.OpenFile(resolved, EnvDTE.Constants.vsViewKindTextView);
+                    win?.Activate();
+                    var doc = win?.Document ?? dte.ActiveDocument;
+                    if (line > 0 && doc?.Selection is TextSelection sel)
                     {
                         sel.GotoLine(line, true);
                     }
-                    TxtStatus.Text = $"Opened {Path.GetFileName(resolved)}:{line}";
+                    TxtStatus.Text = $"Opened {resolved}{(line > 0 ? ":" + line : "")}";
                 }
             }
             catch (Exception ex)
@@ -326,16 +341,122 @@ namespace ValkyrieDbg
             }
         }
 
-        private static string ResolveSourcePath(string sourceFile)
+        private static string ResolveSourcePath(DTE2 dte, string sourceFile)
         {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            if (string.IsNullOrWhiteSpace(sourceFile)) return null;
             if (File.Exists(sourceFile)) return sourceFile;
-            string devRoot = LaunchConfig.DevRoot;
-            if (!string.IsNullOrEmpty(devRoot))
+
+            string wantFile = Path.GetFileName(sourceFile);
+            string[] wantParts = sourceFile.Replace('/', '\\').ToLowerInvariant()
+                .Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+
+            // 1. Check already-open Visual Studio documents (longest path suffix match)
+            if (dte?.Documents != null)
             {
-                string cand = Path.Combine(devRoot, "test_harness", Path.GetFileName(sourceFile));
-                if (File.Exists(cand)) return cand;
+                string bestOpen = null;
+                int bestScore = 0;
+                foreach (Document doc in dte.Documents)
+                {
+                    string fp = doc?.FullName;
+                    if (string.IsNullOrEmpty(fp) || !File.Exists(fp)) continue;
+                    int score = CountSuffixMatch(wantParts, fp);
+                    if (score > bestScore) { bestScore = score; bestOpen = fp; }
+                }
+                if (!string.IsNullOrEmpty(bestOpen)) return bestOpen;
             }
-            return sourceFile;
+
+            // 2. Gather candidate search roots: open VS solution, VALKYRIEDBG_ROOT, LaunchConfig dirs
+            var roots = new List<string>();
+            void AddRoot(string dir)
+            {
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir) &&
+                    !roots.Any(r => string.Equals(r, dir, StringComparison.OrdinalIgnoreCase)))
+                {
+                    roots.Add(dir);
+                }
+            }
+
+            try
+            {
+                string slnPath = dte?.Solution?.FullName;
+                if (!string.IsNullOrEmpty(slnPath)) AddRoot(Path.GetDirectoryName(slnPath));
+            }
+            catch { }
+
+            AddRoot(LaunchConfig.DevRoot);
+            try
+            {
+                var cfg = LaunchConfig.Load();
+                foreach (string raw in new[] { cfg.WorkingDirectory, cfg.DevBinariesDir, cfg.ExecutablePath })
+                {
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    string cur = File.Exists(raw) ? Path.GetDirectoryName(raw) : raw;
+                    for (int up = 0; up < 4 && !string.IsNullOrEmpty(cur); ++up)
+                    {
+                        if (Directory.Exists(Path.Combine(cur, ".git")) || Directory.Exists(Path.Combine(cur, "test_harness")))
+                        {
+                            AddRoot(cur);
+                            break;
+                        }
+                        cur = Path.GetDirectoryName(cur);
+                    }
+                }
+            }
+            catch { }
+
+            // 3. Bounded search under roots (skipping build/obj/bin/.git) for best suffix match
+            string bestFound = null;
+            int bestFoundScore = 0;
+            foreach (string root in roots)
+            {
+                SearchForSourceFile(root, wantFile, wantParts, 0, ref bestFound, ref bestFoundScore);
+                if (bestFoundScore >= wantParts.Length && bestFound != null) return bestFound;
+            }
+            return bestFound ?? sourceFile;
+        }
+
+        private static void SearchForSourceFile(string dir, string wantFile, string[] wantParts, int depth,
+                                                ref string bestPath, ref int bestScore)
+        {
+            if (depth > 4) return;
+            try
+            {
+                string direct = Path.Combine(dir, wantFile);
+                if (File.Exists(direct))
+                {
+                    int score = CountSuffixMatch(wantParts, direct);
+                    if (score > bestScore) { bestScore = score; bestPath = direct; }
+                }
+                foreach (string sub in Directory.EnumerateDirectories(dir))
+                {
+                    string name = Path.GetFileName(sub);
+                    if (string.IsNullOrEmpty(name)) continue;
+                    if (name[0] == '.' || name.Equals("build", StringComparison.OrdinalIgnoreCase) ||
+                        name.StartsWith("build-", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("obj", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("dist", StringComparison.OrdinalIgnoreCase) ||
+                        name.Equals("node_modules", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    SearchForSourceFile(sub, wantFile, wantParts, depth + 1, ref bestPath, ref bestScore);
+                }
+            }
+            catch { }
+        }
+
+        private static int CountSuffixMatch(string[] wantParts, string candidatePath)
+        {
+            string[] candParts = candidatePath.Replace('/', '\\').ToLowerInvariant()
+                .Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+            int iw = wantParts.Length - 1, ic = candParts.Length - 1, n = 0;
+            while (iw >= 0 && ic >= 0 && string.Equals(wantParts[iw], candParts[ic], StringComparison.Ordinal))
+            {
+                n++; iw--; ic--;
+            }
+            return n;
         }
     }
 }

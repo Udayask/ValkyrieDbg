@@ -203,8 +203,12 @@
             <local:FlameGraphControl x:Name="FlameGraph"/>
           </ScrollViewer>
           <Border Grid.Row="2" Background="#111824" BorderBrush="#233044" BorderThickness="0,1,0,0" Padding="8,4">
-            <TextBlock x:Name="TxtSelectedFrame" Text="Click any frame to zoom; double-click a frame with source info to jump into editor."
-                       Foreground="#8B98AD" FontFamily="Consolas" FontSize="11"/>
+            <DockPanel LastChildFill="True">
+              <Button x:Name="BtnOpenSelectedSource" DockPanel.Dock="Right" Content="Open Source"
+                      Style="{StaticResource AccentBtn}" IsEnabled="False" Click="BtnOpenSelectedSource_Click"/>
+              <TextBlock x:Name="TxtSelectedFrame" Text="Click any frame to zoom; double-click a frame with source info to jump into editor."
+                         Foreground="#8B98AD" FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </DockPanel>
           </Border>
         </Grid>
       </TabItem>

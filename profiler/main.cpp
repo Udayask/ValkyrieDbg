@@ -7,10 +7,20 @@
 
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
 namespace {
+
+std::string ResolveDemoSourceFile(const char* filename) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path repoRoot = fs::path(__FILE__).parent_path().parent_path();
+    fs::path cand = repoRoot / "test_harness" / filename;
+    if (fs::exists(cand, ec)) return cand.lexically_normal().string();
+    return filename;
+}
 
 wdbg::prof::ProfileSessionData MakeSyntheticDemoSession() {
     using namespace wdbg::prof;
@@ -42,11 +52,14 @@ wdbg::prof::ProfileSessionData MakeSyntheticDemoSession() {
     s.threads.push_back(ProfThreadInfo{100, 1000, 0, 0, 0, "MainRenderThread"});
     s.threads.push_back(ProfThreadInfo{100, 1001, 0, 0, 0, "SyncWaiterThread"});
 
-    ResolvedFrame mainFr{0x140001000ULL, 100, "test_host.exe", "main", "test_host.cpp", 42, EcBucket::X64Pe, wdbg::CodeKind::X64};
-    ResolvedFrame thunkFr{0x7FF800001800ULL, 100, "fake_d3d12.dll", "$ientry_thunk$DrawInstanced", "fake_d3d12.cpp", 230, EcBucket::EcThunk, wdbg::CodeKind::Arm64EC};
-    ResolvedFrame drawFr{0x7FF800001900ULL, 100, "fake_d3d12.dll", "DrawInstanced", "fake_d3d12.cpp", 234, EcBucket::NativeArm64EC, wdbg::CodeKind::Arm64EC};
-    ResolvedFrame hotA{0x7FF800002000ULL, 100, "fake_d3d12.dll", "ProfHotA", "fake_d3d12.cpp", 710, EcBucket::NativeArm64EC, wdbg::CodeKind::Arm64EC};
-    ResolvedFrame hotB{0x7FF800003000ULL, 100, "fake_d3d12.dll", "ProfHotB", "fake_d3d12.cpp", 720, EcBucket::NativeArm64EC, wdbg::CodeKind::Arm64EC};
+    const std::string hostSrc = ResolveDemoSourceFile("test_host.cpp");
+    const std::string d3dSrc = ResolveDemoSourceFile("fake_d3d12.cpp");
+
+    ResolvedFrame mainFr{0x140001000ULL, 100, "test_host.exe", "main", hostSrc, 42, EcBucket::X64Pe, wdbg::CodeKind::X64};
+    ResolvedFrame thunkFr{0x7FF800001800ULL, 100, "fake_d3d12.dll", "$ientry_thunk$DrawInstanced", d3dSrc, 230, EcBucket::EcThunk, wdbg::CodeKind::Arm64EC};
+    ResolvedFrame drawFr{0x7FF800001900ULL, 100, "fake_d3d12.dll", "DrawInstanced", d3dSrc, 234, EcBucket::NativeArm64EC, wdbg::CodeKind::Arm64EC};
+    ResolvedFrame hotA{0x7FF800002000ULL, 100, "fake_d3d12.dll", "ProfHotA", d3dSrc, 710, EcBucket::NativeArm64EC, wdbg::CodeKind::Arm64EC};
+    ResolvedFrame hotB{0x7FF800003000ULL, 100, "fake_d3d12.dll", "ProfHotB", d3dSrc, 720, EcBucket::NativeArm64EC, wdbg::CodeKind::Arm64EC};
     ResolvedFrame gpuFr{0x7F1000001200ULL, 100, "vulkan.adreno.so", "vkQueueSubmit", "", 0, EcBucket::GpuDriver, wdbg::CodeKind::Arm64};
 
     // MainRenderThread: 30 ms ProfHotA (big cluster 2), 10 ms ProfHotB (little cluster 0),
