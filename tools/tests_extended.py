@@ -30,7 +30,7 @@ DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
 REL_DIR = os.path.join(ROOT, "build", "bin", "Release")
 OPT_DIR = os.path.join(ROOT, "build", "bin", "RelWithDebInfo")
 ADAPTER_EXE = os.path.join(REL_DIR, "dbg_adapter.exe")
-AGENT_EXE = os.path.join(REL_DIR, "dbg_agent.exe")
+AGENT_EXE = os.path.join(REL_DIR, "ValkAgent.exe")
 
 TEST_HOST_EXE = os.path.join(DBG_DIR, "test_host.exe")
 TEST_LAUNCHER_EXE = os.path.join(DBG_DIR, "test_launcher.exe")
@@ -1902,8 +1902,8 @@ def _win_pid_alive(pid):
 
 
 def _agent_pids_on_port(port):
-    """PIDs of local dbg_agent.exe processes started with `--port <port>`."""
-    ps = (f"Get-CimInstance Win32_Process -Filter \"Name='dbg_agent.exe'\" | "
+    """PIDs of local ValkAgent.exe processes started with `--port <port>`."""
+    ps = (f"Get-CimInstance Win32_Process -Filter \"Name='ValkAgent.exe'\" | "
           f"Where-Object {{ $_.CommandLine -match '--port {port}$' }} | ForEach-Object {{ $_.ProcessId }}")
     out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=30).stdout
     return [int(x) for x in out.split() if x.strip().isdigit()]
@@ -1943,7 +1943,7 @@ def tc161_b29_autostarted_agent_dies_with_killed_adapter():
         while time.time() < deadline and any(_win_pid_alive(a) for a in agents):
             time.sleep(0.1)
         leaked = [a for a in agents if _win_pid_alive(a)]
-        assert not leaked, f"B29: dbg_agent.exe {leaked} outlived its killed adapter"
+        assert not leaked, f"B29: ValkAgent.exe {leaked} outlived its killed adapter"
 
         # Phase 2: detach, adapter exits normally (closes the job) -> the detached debuggee keeps running.
         port = _port()
@@ -2059,7 +2059,7 @@ def tc174_b35_close_invalid_handle_under_debugger(wine=False):
 
 
 # ==============================================================================
-# dbg_agent window (GUI by default, --console for scripts)
+# ValkAgent window (GUI by default, --console for scripts)
 # ==============================================================================
 
 _AGENT_WND_CLASS = "ValkyrieDbgAgentWnd"
@@ -2122,7 +2122,7 @@ def _wait_agent_window(hwnd, pred, what, timeout=10.0):
 
 
 def tc176_gui_agent_window_serves_a_session():
-    """dbg_agent.exe without --console opens its window and is a full agent: status, log and process events
+    """ValkAgent.exe without --console opens its window and is a full agent: status, log and process events
     follow a DAP session, and WM_CLOSE with nothing being debugged exits cleanly."""
     import ctypes
     bp_line = find_line(FAKE_D3D12_CPP, "rec.vertexCount = vertexCountPerInstance;")
@@ -2164,7 +2164,7 @@ def tc176_gui_agent_window_serves_a_session():
 def tc177_console_agent_help_and_bad_port():
     """--console keeps the console agent for scripts: --help prints usage on stdout, a bad --port fails fast."""
     r = subprocess.run([AGENT_EXE, "--console", "--help"], capture_output=True, text=True, timeout=15)
-    assert r.returncode == 0 and r.stdout.startswith("Usage: dbg_agent.exe"), (r.returncode, r.stdout, r.stderr)
+    assert r.returncode == 0 and r.stdout.startswith("Usage: ValkAgent.exe"), (r.returncode, r.stdout, r.stderr)
     r = subprocess.run([AGENT_EXE, "--console", "--port", "99999"], capture_output=True, text=True, timeout=15)
     assert r.returncode == 2 and "invalid --port" in r.stderr, (r.returncode, r.stdout, r.stderr)
 
@@ -2250,7 +2250,7 @@ def tc180_list_processes_rpc_and_cli(wine=False):
         items = json.loads(r.stdout)
         assert isinstance(items, list) and len(items) > 0, items
         names = [it["name"].lower() for it in items]
-        assert any("dbg_agent" in n for n in names), names[:20]
+        assert any("valkagent" in n for n in names), names[:20]
         assert all(isinstance(it["pid"], int) and it["pid"] > 0 for it in items), items[:5]
     finally:
         if proc is not None:
@@ -3021,7 +3021,7 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay(fastmcp=False):
         assert any(f.startswith("session_") and f.endswith(".jsonl") for f in flight_logs), flight_logs
         client.call_tool("debug_stop", {"mode": "terminate"})
 
-        # 4. Kill local dbg_agent.exe mid-session -> B47 auto-report (terminated without exited)
+        # 4. Kill local ValkAgent.exe mid-session -> B47 auto-report (terminated without exited)
         port3 = _port()
         agent_proc = subprocess.Popen(
             [AGENT_EXE, "--console", "--port", str(port3)],
@@ -3141,7 +3141,7 @@ EXTENDED_TESTS = [
     ("131. Clean Detach while paused at active BP", tc131_clean_detach_while_paused_at_active_bp),
     ("132. Clean Detach while target running", tc132_clean_detach_while_running),
     ("133. Disconnect while paused kills target cleanly", tc133_disconnect_while_paused_kills_target_cleanly),
-    ("134. Persistent dbg_agent reuse across 3 sessions", tc134_persistent_agent_reuse_3_sessions),
+    ("134. Persistent ValkAgent reuse across 3 sessions", tc134_persistent_agent_reuse_3_sessions),
     ("135. Abrupt adapter kill does not wedge agent", tc135_abrupt_adapter_kill_does_not_wedge_persistent_agent),
     ("136. 3-level tree (Launcher->Child->Grandchild)", tc136_three_level_process_tree_launcher_child_grandchild),
     ("137. 2 concurrent children + cross-PID expand", tc137_two_concurrent_child_processes_and_cross_pid_expand),
@@ -3187,8 +3187,8 @@ EXTENDED_TESTS = [
     ("174. [B35] CloseHandle(invalid) under the debugger continues (0xC0000008)", tc174_b35_close_invalid_handle_under_debugger),
     ("175. [Wine 9.0] [B35] CloseHandle(invalid) under the debugger continues (0xC0000008)",
      lambda: tc174_b35_close_invalid_handle_under_debugger(wine=True)),
-    ("176. [GUI] dbg_agent window serves a session and closes cleanly", tc176_gui_agent_window_serves_a_session),
-    ("177. dbg_agent --console: --help and invalid --port", tc177_console_agent_help_and_bad_port),
+    ("176. [GUI] ValkAgent window serves a session and closes cleanly", tc176_gui_agent_window_serves_a_session),
+    ("177. ValkAgent --console: --help and invalid --port", tc177_console_agent_help_and_bad_port),
     ("178. [§5.2] MSVC STL pretty-printers (string, wstring, vector, atomic)", tc178_stl_pretty_printers),
     ("179. [Wine 9.0] [§5.2] MSVC STL pretty-printers (string, wstring, vector, atomic)",
      lambda: tc178_stl_pretty_printers(wine=True)),

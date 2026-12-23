@@ -44,7 +44,7 @@ namespace ValkyrieDbg
         /// </summary>
         [DataMember] public int StepTimeoutSeconds { get; set; } = 10;
         /// <summary>
-        /// Optional explicit folder containing freshly built dbg_adapter.exe / dbg_agent.exe.
+        /// Optional explicit folder containing freshly built dbg_adapter.exe / ValkAgent.exe.
         /// Checked before VALKYRIEDBG_ROOT and the VSIX-bundled Native\ copies.
         /// </summary>
         [DataMember] public string DevBinariesDir { get; set; } = string.Empty;
@@ -64,7 +64,7 @@ namespace ValkyrieDbg
         }
 
         /// <summary>
-        /// Resolves dbg_adapter.exe and dbg_agent.exe in priority order:
+        /// Resolves dbg_adapter.exe and ValkAgent.exe in priority order:
         ///   1. Explicit DevBinariesDir (from LaunchConfig)
         ///   2. VALKYRIEDBG_ROOT\build\bin\Release
         ///   3. Bundled &lt;extDir&gt;\Native\
@@ -75,7 +75,7 @@ namespace ValkyrieDbg
         {
             string bundledDir = Path.Combine(extDir ?? string.Empty, "Native");
             string bundledAdapter = Path.Combine(bundledDir, "dbg_adapter.exe");
-            string bundledAgent = Path.Combine(bundledDir, "dbg_agent.exe");
+            string bundledAgent = Path.Combine(bundledDir, "ValkAgent.exe");
             string explicitDir = (devBinariesDir ?? string.Empty).Trim();
 
             adapterPath = bundledAdapter;
@@ -97,14 +97,14 @@ namespace ValkyrieDbg
 
             agentPath = bundledAgent;
             agentSource = "bundled VSIX";
-            if (!string.IsNullOrEmpty(explicitDir) && File.Exists(Path.Combine(explicitDir, "dbg_agent.exe")))
+            if (!string.IsNullOrEmpty(explicitDir) && File.Exists(Path.Combine(explicitDir, "ValkAgent.exe")))
             {
-                agentPath = Path.Combine(explicitDir, "dbg_agent.exe");
+                agentPath = Path.Combine(explicitDir, "ValkAgent.exe");
                 agentSource = "DevBinariesDir";
             }
             else
             {
-                string devAgent = DevBuildPath("Release", "dbg_agent.exe");
+                string devAgent = DevBuildPath("Release", "ValkAgent.exe");
                 if (!string.IsNullOrEmpty(devAgent) && File.Exists(devAgent))
                 {
                     agentPath = devAgent;

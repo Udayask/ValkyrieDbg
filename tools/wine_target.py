@@ -8,7 +8,7 @@
 Android needs one *bootstrap* agent that you start yourself inside Winlator:
 
     python tools\\wine_target.py deploy        # copy binaries to C:\\valkyrie inside the container
-    (in Winlator)  C:\\valkyrie\\Release\\dbg_agent.exe --port 47110
+    (in Winlator)  C:\\valkyrie\\Release\\ValkAgent.exe --port 47110
     python tools\\run_all_tests.py --tier wine # with VALK_WINE_TARGET=android
 
 Why the bootstrap: processes started from `adb shell`/`run-as` land in a different SELinux
@@ -64,7 +64,7 @@ WINE_DBG_LINUX = to_wsl_path(DBG_DIR)
 BOOTSTRAP_PORT = int(os.environ.get("VALK_ANDROID_BOOTSTRAP_PORT", "47110"))
 BOOTSTRAP_ADAPTER = os.environ.get("VALK_BOOTSTRAP_ADAPTER") or ADAPTER_EXE
 
-# Which dbg_agent build the tests spawn on the phone: the x64 build (runs emulated under FEX) or the
+# Which ValkAgent build the tests spawn on the phone: the x64 build (runs emulated under FEX) or the
 # native ARM64EC build from build-arm64ec\ (see CLAUDE.md). The bootstrap agent can be either.
 ANDROID_AGENT = os.environ.get("VALK_ANDROID_AGENT", "x64").strip().lower()
 if ANDROID_AGENT not in ("x64", "arm64ec"):
@@ -86,12 +86,12 @@ if IS_ANDROID and WINE_HARNESS == "arm64ec":
 
 # (local dir, device sub-dir, files, required)
 _DEPLOY_FILES = [
-    (REL_DIR, "Release", ["dbg_agent.exe"], True),
+    (REL_DIR, "Release", ["ValkAgent.exe"], True),
     (DBG_DIR, "Debug", ["test_host.exe", "test_launcher.exe", "fake_d3d12.dll", "fake_dxgi.dll",
                         "fake_noexp.dll", "fake_d3d12_opt.dll"], True),
     (OPT_DIR, "RelWithDebInfo", ["test_host.exe", "test_launcher.exe", "fake_d3d12.dll", "fake_dxgi.dll",
                                  "fake_noexp.dll", "fake_d3d12_opt.dll"], True),
-    (ARM64EC_REL_DIR, "ARM64EC", ["dbg_agent.exe"], False),
+    (ARM64EC_REL_DIR, "ARM64EC", ["ValkAgent.exe"], False),
     # x64 host EXEs + ARM64EC-compiled target DLLs: native ARM64EC code inside an emulated x64 process
     (ARM64EC_DBG_DIR, "DebugEC", [os.path.join(DBG_DIR, "test_host.exe"), os.path.join(DBG_DIR, "test_launcher.exe"),
                                   "fake_d3d12.dll", "fake_dxgi.dll", os.path.join(DBG_DIR, "fake_noexp.dll")], False),
@@ -253,7 +253,7 @@ def _require_bootstrap():
     if not device_listening(BOOTSTRAP_PORT):
         raise RuntimeError(
             f"No bootstrap agent listening on the device port {BOOTSTRAP_PORT}. In Winlator run: "
-            f"C:\\valkyrie\\Release\\dbg_agent.exe --port {BOOTSTRAP_PORT}  "
+            f"C:\\valkyrie\\Release\\ValkAgent.exe --port {BOOTSTRAP_PORT}  "
             f"(run `python tools\\wine_target.py deploy` first if C:\\valkyrie is missing)")
 
 
@@ -334,14 +334,14 @@ class _AndroidAgent(_Handle):
         self._stopped = False
         _add_forward(port)
         try:
-            android_spawn(WINE_AGENT_DIR_WIN + r"\dbg_agent.exe", ["--console", "--port", str(port)])
+            android_spawn(WINE_AGENT_DIR_WIN + r"\ValkAgent.exe", ["--console", "--port", str(port)])
             deadline = time.time() + ready_timeout
             while time.time() < deadline:
                 if device_listening(port):
                     return
                 time.sleep(0.2)
             # Triage: is the agent running at all (bind failed / still starting), and who holds the port?
-            procs = adb_shell(f"ps -A -o PID,STAT,ARGS | grep -i 'dbg_agent' | grep -v grep", check=False).strip()
+            procs = adb_shell(f"ps -A -o PID,STAT,ARGS | grep -i 'ValkAgent' | grep -v grep", check=False).strip()
             socks = adb_shell(f"ss -tanp 2>/dev/null | grep ':{port} '", check=False).strip()
             raise RuntimeError(f"Android Winlator agent failed to listen on port {port}; "
                                f"agents: [{procs or 'none'}]; sockets on port: [{socks or 'none'}]")
@@ -358,7 +358,7 @@ class _AndroidAgent(_Handle):
         if self._stopped:
             return
         self._stopped = True
-        _pkill(rf"dbg_agent[.]exe.* --port {self.port}$")
+        _pkill(rf"ValkAgent[.]exe.* --port {self.port}$")
         _remove_forward(self.port)
 
 
@@ -379,11 +379,11 @@ class _AndroidHost(_Handle):
 
 
 def start_agent(port):
-    """Start a dbg_agent.exe listening on `port`, reachable at 127.0.0.1:`port` from this PC."""
+    """Start a ValkAgent.exe listening on `port`, reachable at 127.0.0.1:`port` from this PC."""
     if IS_ANDROID:
         return _AndroidAgent(port)
-    return _WslProc(f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine dbg_agent.exe --console --port {port}",
-                    f"dbg_agent.exe --console --port {port}")
+    return _WslProc(f"cd {shlex.quote(WINE_REL_LINUX)} && WINEDEBUG=-all wine ValkAgent.exe --console --port {port}",
+                    f"ValkAgent.exe --console --port {port}")
 
 
 def start_attach_target(tag, args, timeout=15.0):
@@ -444,7 +444,7 @@ if __name__ == "__main__":
         IS_ANDROID = True  # deploying only makes sense for Android
         deploy_android(force=True)
         print(f"Deployed to {android_drive_c()}/valkyrie (C:\\valkyrie inside Winlator, package {android_package()}).")
-        print(f"Now, in Winlator, start:  C:\\valkyrie\\Release\\dbg_agent.exe --port {BOOTSTRAP_PORT}  (it opens the agent window)")
+        print(f"Now, in Winlator, start:  C:\\valkyrie\\Release\\ValkAgent.exe --port {BOOTSTRAP_PORT}  (it opens the agent window)")
     elif cmd == "status":
         print("target:", TARGET)
         if TARGET == "android" or "--android" in sys.argv:

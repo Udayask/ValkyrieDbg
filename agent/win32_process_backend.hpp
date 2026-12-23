@@ -11,7 +11,7 @@
 
 namespace wdbg {
 
-// dbg_agent.exe is a Windows-subsystem exe, so it usually has no console. A console debuggee started without one
+// ValkAgent.exe is a Windows-subsystem exe, so it usually has no console. A console debuggee started without one
 // gets a brand-new console (a Windows Terminal tab on Windows 11; under a debugger the handoff can fail and the
 // target exits non-zero). With --console (scripts, tests, the adapter's auto-start) main() sets this and such
 // debuggees get a hidden console instead (CREATE_NO_WINDOW), as when the agent was a console exe. The agent

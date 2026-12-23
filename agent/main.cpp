@@ -8,7 +8,7 @@
 #include <winsock2.h>
 #include <windows.h>
 
-// dbg_agent.exe is a Windows-subsystem program: started without --console (double-click, Winlator file manager)
+// ValkAgent.exe is a Windows-subsystem program: started without --console (double-click, Winlator file manager)
 // it opens the agent window (agent_gui.cpp); with --console it is the classic console agent used by scripts,
 // tests and the adapter's auto-start.
 
@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
             std::fputs(wdbg::AgentUsageText(), stdout);
             std::fflush(stdout);
         } else {
-            MessageBoxA(nullptr, wdbg::AgentUsageText(), "dbg_agent.exe", MB_OK | MB_ICONINFORMATION);
+            MessageBoxA(nullptr, wdbg::AgentUsageText(), "ValkAgent.exe", MB_OK | MB_ICONINFORMATION);
         }
         return 0;
     }
@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
     }
 
     if (args.badPort) {
-        MessageBoxA(nullptr, "Invalid --port value (1..65535).", "dbg_agent.exe", MB_OK | MB_ICONWARNING);
+        MessageBoxA(nullptr, "Invalid --port value (1..65535).", "ValkAgent.exe", MB_OK | MB_ICONWARNING);
         return 2;
     }
     return wdbg::RunAgentGui(args);

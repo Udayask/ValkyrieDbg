@@ -28,7 +28,7 @@ When debugging on an Android phone running Winlator:
 adb forward tcp:47110 tcp:47110
 adb forward --list
 ```
-Then launch `dbg_agent.exe` inside Winlator (prefer the native ARM64EC build on ARM64 devices) and pass `auto_start_agent: false` in your launch profile.
+Then launch `ValkAgent.exe` inside Winlator (prefer the native ARM64EC build on ARM64 devices) and pass `auto_start_agent: false` in your launch profile.
 The plugin's `PreToolUse` hook (`hooks/check_agent.py`) checks, before a `debug_launch`/`debug_attach` with
 `auto_start_agent: false` on `127.0.0.1`, that something listens on the port, and adds a note to the conversation if
 nothing does. It never blocks the call.

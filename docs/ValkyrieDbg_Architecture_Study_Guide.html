@@ -671,7 +671,7 @@
 
     <!-- Agent -->
     <rect x="428" y="40" width="306" height="114" rx="5" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4"/>
-    <text x="440" y="58" font-size="10" font-weight="700" fill="#15803d">dbg_agent.exe &mdash; DebugSessionT&lt;WinX64AgentTraits&gt;</text>
+    <text x="440" y="58" font-size="10" font-weight="700" fill="#15803d">ValkAgent.exe &mdash; DebugSessionT&lt;WinX64AgentTraits&gt;</text>
     <text x="440" y="74" font-size="8.4" fill="#1e293b">&bull; Pure Win32 Debug API + Winsock2, static CRT (/MT)</text>
     <text x="440" y="88" font-size="8.4" fill="#1e293b">&bull; DEBUG_PROCESS multi-process (pid, base) keying</text>
     <text x="440" y="102" font-size="8.4" fill="#1e293b">&bull; PE header inspection in RAM (name + RSDS PDB GUID)</text>
@@ -706,7 +706,7 @@
 
 <h2>3.2 Four Wine-Specific Pitfalls ValkyrieDbg Solves Automatically</h2>
 <ol>
-  <li><strong>Static CRT (<code>/MT</code>) &amp; Embedded Debug Info (<code>/Z7</code> + <code>/DEBUG:FULL</code>):</strong> Wine does not ship MSVC debug CRT DLLs (<code>ucrtbased.dll</code>). Linking statically makes <code>dbg_agent.exe</code> completely self-contained on any Linux or Android Wine prefix.</li>
+  <li><strong>Static CRT (<code>/MT</code>) &amp; Embedded Debug Info (<code>/Z7</code> + <code>/DEBUG:FULL</code>):</strong> Wine does not ship MSVC debug CRT DLLs (<code>ucrtbased.dll</code>). Linking statically makes <code>ValkAgent.exe</code> completely self-contained on any Linux or Android Wine prefix.</li>
   <li><strong>Remote PE Inspection in RAM (<code>agent/pe_inspector.cpp</code>):</strong> Under Wine, <code>LOAD_DLL_DEBUG_EVENT.lpImageName</code> is frequently <code>NULL</code>. Instead of trusting it, ValkyrieDbg parses the loaded module's DOS/NT PE headers directly from target RAM via <code>ReadProcessMemory</code>, extracting the Export Directory DLL name, falling back to <code>GetMappedFileNameA</code> and the CodeView RSDS <code>.pdb</code> stem for zero-export DLLs (<code>B21</code>), plus the exact 16-byte PDB GUID and Age.</li>
   <li><strong>Multi-Process <code>(pid, baseAddress)</code> Keying &amp; Fast-Launcher Grace Poll (<code>B23</code>):</strong> Under Wine, both a launcher EXE and its spawned child game often load at the identical address <code>0x140000000</code>. Keying all modules, breakpoints, and memory pages by <code>(pid, base)</code> prevents collisions. When a fast launcher exits 1&ndash;15&nbsp;ms <em>before</em> Windows/Wine delivers the child's <code>CREATE_PROCESS_DEBUG_EVENT</code>, the agent polls up to 150&nbsp;ms before ending the session.</li>
   <li><strong>Visual Studio <code>DebugAdapterHost</code> Quirks:</strong> VS only sends C++ breakpoints if <code>launch.json</code> declares the C++ language GUID (<code>3A12D0B7-C26C-11D0-B442-00A0244A1DD2</code>), and VS silently auto-continues DAP <code>"reason": "entry"</code> stops &mdash; so <code>stopOnEntry</code> intentionally emits <code>"reason": "step"</code>.</li>
@@ -740,7 +740,7 @@
     <!-- Column headers -->
     <rect x="20" y="8" width="120" height="28" rx="4" fill="#0f172a"/><text x="80" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">Visual Studio</text>
     <rect x="210" y="8" width="130" height="28" rx="4" fill="#0284c7"/><text x="275" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">dbg_adapter.exe</text>
-    <rect x="415" y="8" width="130" height="28" rx="4" fill="#16a34a"/><text x="480" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">dbg_agent.exe</text>
+    <rect x="415" y="8" width="130" height="28" rx="4" fill="#16a34a"/><text x="480" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">ValkAgent.exe</text>
     <rect x="615" y="8" width="125" height="28" rx="4" fill="#d97706"/><text x="677" y="26" text-anchor="middle" font-size="9.5" font-weight="700" fill="#ffffff">Target (Wine)</text>
 
     <!-- Lifelines -->
@@ -1202,7 +1202,7 @@ static_assert(AgentTraits&lt;TestX64AgentTraits&gt;);</code></pre>
     <tr>
       <td><strong>4</strong></td>
       <td><strong>ARM64EC Build Target</strong><br><code>CMakeLists.txt</code></td>
-      <td>Cross-compile <code>dbg_agent.exe</code> with MSVC's installed ARM64EC toolset (<code>vcvarsamd64_arm64.bat</code> + <code>/arm64EC /MACHINE:ARM64EC</code>) and static CRT <code>/MT</code>.</td>
+      <td>Cross-compile <code>ValkAgent.exe</code> with MSVC's installed ARM64EC toolset (<code>vcvarsamd64_arm64.bat</code> + <code>/arm64EC /MACHINE:ARM64EC</code>) and static CRT <code>/MT</code>.</td>
     </tr>
     <tr>
       <td><strong>5</strong></td>
@@ -1215,7 +1215,7 @@ static_assert(AgentTraits&lt;TestX64AgentTraits&gt;);</code></pre>
 <div class="callout callout-blue">
   <div class="callout-title">Android Workflow (Zero New Network Stack Needed!)</div>
   <p style="margin:0;">
-    Run <code>adb forward tcp:47110 tcp:47110</code> on Windows, start <code>WINEDEBUG=-all wine dbg_agent.exe --port 47110</code>
+    Run <code>adb forward tcp:47110 tcp:47110</code> on Windows, start <code>WINEDEBUG=-all wine ValkAgent.exe --port 47110</code>
     inside Android Wine, open <strong>Debug &rarr; ValkyrieDbg</strong> in Visual Studio, select the <strong>Android ARM64EC</strong>
     preset, and click <strong>Launch</strong>. All DAP, DIA SDK, and VSIX layers work unchanged!
   </p>
@@ -1278,14 +1278,14 @@ static_assert(AgentTraits&lt;TestX64AgentTraits&gt;);</code></pre>
 cmake -S . -B build -G "Ninja Multi-Config"
 cmake --build build --config Debug
 cmake --build build --config RelWithDebInfo
-cmake --build build --config Release --target dbg_agent dbg_adapter unit_tests
+cmake --build build --config Release --target ValkAgent dbg_adapter unit_tests
 
 # Build Visual Studio Extension (VS 2022 + VS 18):
 msbuild vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /v:minimal
 
 # Start target agent inside WSL2 Wine 9.0:
 cd /mnt/c/Learning/wine-dll-debugger/build/bin/Release
-WINEDEBUG=-all wine dbg_agent.exe --port 47110</code></pre>
+WINEDEBUG=-all wine ValkAgent.exe --port 47110</code></pre>
 
 </body>
 </html>

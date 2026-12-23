@@ -29,7 +29,7 @@ public:
     void Disconnect();
     bool IsConnected() const { return m_connected.load(); }
 
-    // Typed synchronous RPC calls to dbg_agent.exe
+    // Typed synchronous RPC calls to ValkAgent.exe
     bool Hello(uint32_t& outProtoVer, TargetArch& outArch, uint32_t& outPid, bool& outPaused);
     bool Launch(const std::string& exePath, const std::string& args, const std::string& cwd,
                 const std::string& targetDllsCsv, bool followChildren, std::string& outErr);

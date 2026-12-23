@@ -289,7 +289,7 @@ class ValkyrieMcpSession:
         for line in text.splitlines():
             self._output_seq += 1
             self._output_ring.append((self._output_seq, category, line))
-            if "connected to dbg_agent" in line:
+            if "connected to ValkAgent" in line:
                 self._agent_info_line = line.strip()
             if "Lost connection to the agent" in line:
                 self._saw_connection_lost = True
@@ -636,7 +636,7 @@ class ValkyrieMcpSession:
             res["unbound_breakpoints"] = unbound
         if file_b47 and (self._saw_connection_lost or not self._saw_exited_event):
             issue = self._auto_fault(
-                summary="Lost connection to dbg_agent while session was live (B47)",
+                summary="Lost connection to ValkAgent while session was live (B47)",
                 expected="Target runs to normal exit or user debug_stop",
                 observed="Received terminated without exited (agent connection lost)",
                 suspect_hint="connection",
@@ -938,7 +938,7 @@ class ValkyrieMcpSession:
                 with open(os.path.join(adir, "ps.txt"), "w", encoding="utf-8") as f:
                     f.write(r.stdout)
                 wchan_cmd = (
-                    "for p in $(pgrep -f 'wine|dbg_agent' 2>/dev/null); do "
+                    "for p in $(pgrep -if 'wine|ValkAgent' 2>/dev/null); do "
                     "echo \"=== PID $p ===\"; "
                     "for t in /proc/$p/task/*; do "
                     "echo \"tid=$(basename $t) wchan=$(cat $t/wchan 2>/dev/null) syscall=$(cat $t/syscall 2>/dev/null)\"; "
@@ -1159,7 +1159,7 @@ class ValkyrieMcpSession:
             if os.path.exists(_REPO_ROOT):
                 self._session_roots.append(_REPO_ROOT)
 
-            agent_path = os.path.join(os.path.dirname(self.adapter_path), "dbg_agent.exe")
+            agent_path = os.path.join(os.path.dirname(self.adapter_path), "ValkAgent.exe")
             launch_payload = {
                 "autoStartAgent": bool(auto_start_agent),
                 "agentPath": agent_path,
@@ -1190,9 +1190,9 @@ class ValkyrieMcpSession:
                 err_txt = str(ex)
                 self._stop_locked(mode="terminate")
                 # Classify connection/environment errors cleanly (§7.8: no bug bundle for environment errors)
-                if "Could not connect to dbg_agent" in err_txt:
+                if "Could not connect to ValkAgent" in err_txt:
                     hint = (
-                        f"Agent not reachable at {host}:{port}. Start dbg_agent.exe on the target "
+                        f"Agent not reachable at {host}:{port}. Start ValkAgent.exe on the target "
                         "(or pass auto_start_agent=true for a local one). For Winlator, start it inside Winlator "
                         "and run `adb forward tcp:{p} tcp:{p}`."
                     ).format(p=port)
@@ -1282,7 +1282,7 @@ class ValkyrieMcpSession:
             if os.path.exists(_REPO_ROOT):
                 self._session_roots.append(_REPO_ROOT)
 
-            agent_path = os.path.join(os.path.dirname(self.adapter_path), "dbg_agent.exe")
+            agent_path = os.path.join(os.path.dirname(self.adapter_path), "ValkAgent.exe")
             attach_payload = {
                 "autoStartAgent": bool(auto_start_agent),
                 "agentPath": agent_path,
@@ -2058,7 +2058,7 @@ def _build_tool_specs(sess: ValkyrieMcpSession) -> List[Tuple[str, str, Callable
         ),
         (
             "list_processes",
-            "List running processes via remote dbg_agent ListProcesses RPC or local tasklist.",
+            "List running processes via remote ValkAgent ListProcesses RPC or local tasklist.",
             sess.list_processes,
             {
                 "type": "object",

@@ -14,8 +14,8 @@ the result installs on a machine that has no checkout:
         .claude-plugin/plugin.json      version stamped
         .mcp.json  hooks/  skills/  scripts/run_mcp.py
         server/tools/                   valkyrie_mcp.py, e2e_test.py, requirements-mcp.txt
-        server/build/bin/Release/       dbg_adapter.exe, dbg_agent.exe, msdia140.dll
-        agents/arm64ec/dbg_agent.exe    for the device (only when built)
+        server/build/bin/Release/       dbg_adapter.exe, ValkAgent.exe, msdia140.dll
+        agents/arm64ec/ValkAgent.exe    for the device (only when built)
         BUILD.json                      commit, dirty flag, UTC time, sha256 of every binary
 
 The server computes its root from its own location, so that layout makes it run unmodified.
@@ -40,8 +40,8 @@ MARKETPLACE = "valkyriedbg"
 MARKER = ".valkyrie-plugin-build"
 
 TOOLS = ["valkyrie_mcp.py", "e2e_test.py", "requirements-mcp.txt"]  # e2e_test.py supplies DapClient
-BINARIES = ["dbg_adapter.exe", "dbg_agent.exe", "msdia140.dll"]
-ARM64EC_AGENT = Path("build-arm64ec/bin/Release/dbg_agent.exe")
+BINARIES = ["dbg_adapter.exe", "ValkAgent.exe", "msdia140.dll"]
+ARM64EC_AGENT = Path("build-arm64ec/bin/Release/ValkAgent.exe")
 SOURCE_DIRS = ["adapter", "agent", "protocol"]  # staleness check only
 
 
@@ -162,7 +162,7 @@ def main() -> int:
     for b in BINARIES:
         put(checkout / "build" / "bin" / "Release" / b, pdir / "server" / "build" / "bin" / "Release" / b)
     if (checkout / ARM64EC_AGENT).is_file():
-        put(checkout / ARM64EC_AGENT, pdir / "agents" / "arm64ec" / "dbg_agent.exe")
+        put(checkout / ARM64EC_AGENT, pdir / "agents" / "arm64ec" / "ValkAgent.exe")
     else:
         warn(f"{ARM64EC_AGENT} not built: the ARM64EC device agent is not bundled.")
     if (checkout / "LICENSE").is_file():

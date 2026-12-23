@@ -4,7 +4,7 @@ add_executable(valk_prof
     classify.hpp
     aggregate.hpp
     export_summary.hpp
-    export_firefox.hpp
+    export_valkprof.hpp
 )
 
 target_link_libraries(valk_prof PRIVATE

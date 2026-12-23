@@ -11,7 +11,7 @@ Use the `valkyrie` MCP tools to inspect live state instead of adding printfs or 
 - Prefer a launch profile in `.valkyrie/profiles.json` (`debug_launch(profile="...")`) when available.
 - Set initial breakpoints in `debug_launch(..., breakpoints=[...])` so they are bound **before `configurationDone`** (catching early `DllMain` / initialization calls).
 - Prefer text-anchored breakpoints (`{"file": "...", "text": "exact unique snippet", "occurrence": 1}`) over raw line numbers so edits don't drift your breakpoints.
-- For remote Android Winlator targets, ensure `adb forward tcp:<port> tcp:<port>` is active and `dbg_agent.exe` is running on the device (`auto_start_agent=False`).
+- For remote Android Winlator targets, ensure `adb forward tcp:<port> tcp:<port>` is active and `ValkAgent.exe` is running on the device (`auto_start_agent=False`).
 
 ## 2. Verify Symbols First
 - On your first stop, check `list_modules(name_filter="<your_dll>")` and confirm `symbolStatus == "matched"`.

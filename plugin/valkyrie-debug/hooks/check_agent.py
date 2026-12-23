@@ -37,7 +37,7 @@ def main() -> int:
         pass
 
     note = (f"Nothing is listening on 127.0.0.1:{port}, and auto_start_agent is false, so this launch will fail "
-            f"with 'Agent not reachable'. Start dbg_agent.exe --port {port} on the target first.")
+            f"with 'Agent not reachable'. Start ValkAgent.exe --port {port} on the target first.")
     adb = shutil.which("adb")
     if adb:
         try:

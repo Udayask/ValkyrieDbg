@@ -5,7 +5,7 @@ Crosses 6 orthogonal axes while filtering out physically invalid combinations:
   Runtime (2) x BuildMode (2) x Topology (5) x FilterMode (4) x SessionOpt (3) x Workload (14)
 -> ~2,000+ valid, concrete, non-duplicate debugger test cases!
 
-Uses warm persistent `dbg_agent.exe` worker pools (both Windows & WSL2 Wine 9.0)
+Uses warm persistent `ValkAgent.exe` worker pools (both Windows & WSL2 Wine 9.0)
 so the entire ~2,000-case matrix runs smoothly in parallel without cold-boot overhead,
 while simultaneously stress-testing persistent agent session reuse across thousands of runs.
 """

@@ -1792,7 +1792,7 @@ void TestAdapter_AgentInfoConsoleLine() {
             wdbg::Json e;
             if (!f.server.GetTransport().WaitForEvent("output", e, k, 1000)) break;
             const std::string text = e["body"]["output"].AsString();
-            if (text.find("connected to dbg_agent") == std::string::npos) continue;
+            if (text.find("connected to ValkAgent") == std::string::npos) continue;
             CHECK(e["body"]["category"].AsString() == "console");
             if (seen++ == n) return text;
         }
@@ -1803,7 +1803,7 @@ void TestAdapter_AgentInfoConsoleLine() {
     std::string line = agentLine(0);
     CHECK(line.find("protocol v4") != std::string::npos);
     CHECK(line.find("x64 build (emulated) on Wine 9.0 (Linux, ARM64 host), pid 42") != std::string::npos);
-    CHECK(line.find("Native\\ARM64EC\\dbg_agent.exe") != std::string::npos);
+    CHECK(line.find("Native\\ARM64EC\\ValkAgent.exe") != std::string::npos);
 
     emit(R"({"build":"arm64ec","host":"wine","wineVersion":"9.0","hostSystem":"Linux","nativeMachine":"arm64","pid":43,"protocol":4})");
     line = agentLine(1);
@@ -2264,21 +2264,21 @@ void TestAdapter_StepSkipsHiddenLinesB38() {
           !wdbg::dap_detail::IsHiddenLine(1523u));
 }
 
-// dbg_agent window core (agent/agent_status_model.hpp): args, host line, and the event-fed status model.
+// ValkAgent window core (agent/agent_status_model.hpp): args, host line, and the event-fed status model.
 void TestAgentGui_ArgsHostLineAndStatusModel() {
     {
-        const char* a1[] = {"dbg_agent.exe"};
+        const char* a1[] = {"ValkAgent.exe"};
         auto a = wdbg::ParseAgentArgs(1, a1);
         CHECK(!a.console && !a.help && !a.portGiven && !a.badPort && a.port == 47110);
-        const char* a2[] = {"dbg_agent.exe", "--console", "--quiet", "--port", "47263", "--future-flag"};
+        const char* a2[] = {"ValkAgent.exe", "--console", "--quiet", "--port", "47263", "--future-flag"};
         a = wdbg::ParseAgentArgs(6, a2);
         CHECK(a.console && a.quiet && a.portGiven && a.port == 47263 && !a.badPort);
-        const char* a3[] = {"dbg_agent.exe", "--port", "70000"};
+        const char* a3[] = {"ValkAgent.exe", "--port", "70000"};
         a = wdbg::ParseAgentArgs(3, a3);
         CHECK(a.badPort && !a.portGiven && a.port == 47110);
-        const char* a4[] = {"dbg_agent.exe", "--port"};
+        const char* a4[] = {"ValkAgent.exe", "--port"};
         CHECK(wdbg::ParseAgentArgs(2, a4).badPort);
-        const char* a5[] = {"dbg_agent.exe", "/?"};
+        const char* a5[] = {"ValkAgent.exe", "/?"};
         CHECK(wdbg::ParseAgentArgs(2, a5).help);
     }
     {

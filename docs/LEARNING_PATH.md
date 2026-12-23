@@ -184,7 +184,7 @@ Items 1–4 need intimate access to the running process and the OS. Item 5 needs
                                     binary RPC over TCP, port 47110  |  (localhost, WSL2,
                                                                      |   or adb forward)
                                                          +-----------v-------------+
-                                                         |  dbg_agent.exe          |
+                                                         |  ValkAgent.exe          |
                                                          |  agent/ (runs on Windows|
                                                          |   OR inside Wine)       |
                                                          |  - Win32 Debug API      |
@@ -226,7 +226,7 @@ A useful way to keep the roles apart:
 | Directory | Contents |
 |---|---|
 | [protocol/](../protocol/) | Wire message format and the architecture concept (shared by agent and adapter) |
-| [agent/](../agent/) | `dbg_agent.exe`: debug loop, breakpoints, stepping, TCP server, PE header reader |
+| [agent/](../agent/) | `ValkAgent.exe`: debug loop, breakpoints, stepping, TCP server, PE header reader |
 | [adapter/](../adapter/) | `dbg_adapter.exe`: DAP server, TCP client, DIA symbol engine, JSON library, flight recorder |
 | [vsix/](../vsix/) | The Visual Studio extension (C#) |
 | [test_harness/](../test_harness/) | Programs to debug: `test_host.exe`, `test_launcher.exe`, fake DLLs with tricky code |
@@ -239,7 +239,7 @@ You do not need to understand every step yet. Each one is explained in a later p
 
 1. You press the ValkyrieDbg launch button. The VSIX writes a launch JSON and runs `DebugAdapterHost.Launch` ([ValkyrieLaunchCommand.cs:106-110](../vsix/ValkyrieLaunchCommand.cs#L106-L110)).
 2. Visual Studio starts `dbg_adapter.exe` and sends DAP `initialize`, then `launch`. *(Phase 7)*
-3. The adapter connects over TCP to `dbg_agent.exe`, optionally starting it first, and exchanges a `Hello`. *(Phase 6)*
+3. The adapter connects over TCP to `ValkAgent.exe`, optionally starting it first, and exchanges a `Hello`. *(Phase 6)*
 4. The adapter sends `Launch`. The agent calls `CreateProcessA(..., DEBUG_PROCESS, ...)`. *(Phase 3)*
 5. Windows begins delivering **debug events** to the agent: process created, DLLs loaded, threads created. *(Phase 3)*
 6. Windows triggers an **initial breakpoint** in the new process. The agent freezes there and reports `Entry`. *(Phase 4)*
@@ -892,7 +892,7 @@ Two TCP features interact badly. **Nagle's algorithm** (on the sender) holds bac
 
 ### 6.5 Adding a new RPC: checklist
 
-1. Add the `MsgType` value and its name in [wire_protocol.hpp](../protocol/wire_protocol.hpp), and bump `kProtocolVersion` (currently 4). The bump matters: since **B30** the adapter refuses to talk to an agent whose `Hello` reports a different version ([dap_server.inl:490-508](../adapter/dap_server.inl#L490-L508)). It fails the `launch` with "deploy dbg_agent.exe and dbg_adapter.exe from the same build", instead of silently misreading every frame whose layout changed. Changing the layout of an existing struct, such as `X64Regs` or `ModuleInfo`, needs a bump too.
+1. Add the `MsgType` value and its name in [wire_protocol.hpp](../protocol/wire_protocol.hpp), and bump `kProtocolVersion` (currently 4). The bump matters: since **B30** the adapter refuses to talk to an agent whose `Hello` reports a different version ([dap_server.inl:490-508](../adapter/dap_server.inl#L490-L508)). It fails the `launch` with "deploy ValkAgent.exe and dbg_adapter.exe from the same build", instead of silently misreading every frame whose layout changed. Changing the layout of an existing struct, such as `X64Regs` or `ModuleInfo`, needs a bump too.
 2. Add a public method on `DebugSessionT` whose body runs inside `RunOnDebugThread`.
 3. Add a `case` in [`TcpServerT::DispatchRequest`](../agent/tcp_server.cpp#L171) that reads the payload, calls the method, and writes the response.
 4. Add a typed method to `TcpClient` ([tcp_client.hpp](../adapter/tcp_client.hpp), [tcp_client.cpp](../adapter/tcp_client.cpp)) and the pass-through in `TcpAgentClient` ([win32_adapter_traits.hpp](../adapter/win32_adapter_traits.hpp)).
@@ -924,7 +924,7 @@ The adapter's main loop ([Run, dap_server.inl:256-321](../adapter/dap_server.inl
 ### 7.2 The startup handshake
 
 ```text
-Visual Studio                    dbg_adapter                          dbg_agent
+Visual Studio                    dbg_adapter                          ValkAgent
      | initialize ------------------> | capabilities
      | <----------------- response ---|
      | launch {program,args,targetDlls,port,stopOnEntry,symbolPaths,...}
@@ -945,7 +945,7 @@ Visual Studio                    dbg_adapter                          dbg_agent
 
 Relevant code: [HandleLaunchOrAttach](../adapter/dap_server.inl#L429-L564), the `Entry` handling ([L1557-1593](../adapter/dap_server.inl#L1557-L1593)), and [HandleConfigurationDone](../adapter/dap_server.inl#L757-L803).
 
-Two details of the "[start agent?] connect, Hello" step. **B30:** if the `Hello` reports a protocol version other than the adapter's own, the launch fails right there (6.5). **B29:** when the adapter starts a local `dbg_agent.exe` itself, it puts the agent in a Windows *job object* with `KILL_ON_JOB_CLOSE` ([win32_adapter_traits.hpp:37-93](../adapter/win32_adapter_traits.hpp#L37-L93)). If the adapter dies (Visual Studio crashes, a test harness kills it), the kernel closes the job and kills the agent with it. Before this, an orphaned agent could hold the port and keep its EXE locked against the next build. `SILENT_BREAKAWAY_OK` keeps the *debuggees* out of the job, so a detached game keeps running.
+Two details of the "[start agent?] connect, Hello" step. **B30:** if the `Hello` reports a protocol version other than the adapter's own, the launch fails right there (6.5). **B29:** when the adapter starts a local `ValkAgent.exe` itself, it puts the agent in a Windows *job object* with `KILL_ON_JOB_CLOSE` ([win32_adapter_traits.hpp:37-93](../adapter/win32_adapter_traits.hpp#L37-L93)). If the adapter dies (Visual Studio crashes, a test harness kills it), the kernel closes the job and kills the agent with it. Before this, an orphaned agent could hold the port and keep its EXE locked against the next build. `SILENT_BREAKAWAY_OK` keeps the *debuggees* out of the job, so a detached game keeps running.
 
 Why hold at `Entry`? Visual Studio sends breakpoints *after* `initialized` and finishes with `configurationDone`. Without the hold, the program could race past code before its breakpoints arrived. If `Entry` arrives after `configurationDone`, the adapter skips the hold ([L1573-1591](../adapter/dap_server.inl#L1573-L1591)).
 
@@ -1236,7 +1236,7 @@ Games are often started by a *launcher* EXE that spawns the real game and may th
 
 ### 11.3 Wine
 
-Wine reimplements the Windows API on Linux, including the debug API. `dbg_agent.exe` runs under Wine like any Windows program, and its `WaitForDebugEvent` calls are answered by Wine. Things that differ:
+Wine reimplements the Windows API on Linux, including the debug API. `ValkAgent.exe` runs under Wine like any Windows program, and its `WaitForDebugEvent` calls are answered by Wine. Things that differ:
 
 - **No MSVC debug runtime DLLs.** So everything links the C runtime statically (`/MT[d]`) and embeds debug info (`/Z7`). The root [CMakeLists.txt](../CMakeLists.txt) forces this.
 - **Same base address for different EXEs**, which is why the code keys by `(pid, base)`.
@@ -1340,7 +1340,7 @@ Then pick any unit test, break the line of production code it protects (for exam
 | Term | Meaning |
 |---|---|
 | **Adapter** | `dbg_adapter.exe`. Speaks DAP to Visual Studio and handles symbols. |
-| **Agent** | `dbg_agent.exe`. Controls the target with the OS debug API. |
+| **Agent** | `ValkAgent.exe`. Controls the target with the OS debug API. |
 | **Bundle (traits bundle)** | A struct of type aliases that selects the implementations for a logic template (Phase 2). |
 | **CodeView / RSDS** | The PE debug-directory record holding the PDB path, GUID and age. |
 | **Concept** | A C++20 named compile-time requirement on a type. |

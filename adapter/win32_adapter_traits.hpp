@@ -42,7 +42,7 @@ public:
         if (exePath.empty()) {
             char selfPath[MAX_PATH]{};
             ::GetModuleFileNameA(nullptr, selfPath, MAX_PATH);
-            exePath = (std::filesystem::path(selfPath).parent_path() / "dbg_agent.exe").string();
+            exePath = (std::filesystem::path(selfPath).parent_path() / "ValkAgent.exe").string();
         }
 
         // --console: no agent window (it opens one by default); --quiet: don't attach to this adapter's console.
@@ -67,13 +67,13 @@ public:
             &pi);
 
         if (!ok) {
-            outErr = "Failed to auto-start dbg_agent.exe at " + exePath + " (err=" + std::to_string(::GetLastError()) + ")";
+            outErr = "Failed to auto-start ValkAgent.exe at " + exePath + " (err=" + std::to_string(::GetLastError()) + ")";
             return false;
         }
 
         // B29: tie the auto-started agent's lifetime to this adapter. If the adapter is killed
         // (VS crash, test harness terminate()), the kernel closes the job handle and kills the agent,
-        // instead of leaving an orphaned dbg_agent.exe holding its port and its EXE locked.
+        // instead of leaving an orphaned ValkAgent.exe holding its port and its EXE locked.
         // SILENT_BREAKAWAY_OK keeps the debuggees the agent launches OUT of the job, so a detached
         // target keeps running after the adapter exits. Best effort: on failure we just run unjobbed.
         m_localAgentJob = ::CreateJobObjectA(nullptr, nullptr);

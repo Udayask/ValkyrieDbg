@@ -24,7 +24,7 @@ def main():
     exe_bp_line = find_line(test_host_cpp, "uint64_t resHandle = device->CreateCommittedResource(&texDesc);")
     dll_bp_line = find_line(fake_d3d12_cpp, "rec.vertexCount = vertexCountPerInstance;")
     call_line = find_line(fake_d3d12_cpp, "ValidateAndAppendDraw(rec, totalInstances);")
-    print(f"[e2e-wine] starting wine dbg_agent.exe in WSL2 on port {port}...")
+    print(f"[e2e-wine] starting wine ValkAgent.exe in WSL2 on port {port}...")
 
     wine_proc = subprocess.Popen(
         [
@@ -32,7 +32,7 @@ def main():
             "--",
             "bash",
             "-lc",
-            f"cd {shlex.quote(wine_bin_dir_linux)} && WINEDEBUG=-all wine dbg_agent.exe --console --port {port}",
+            f"cd {shlex.quote(wine_bin_dir_linux)} && WINEDEBUG=-all wine ValkAgent.exe --console --port {port}",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -40,7 +40,7 @@ def main():
 
     dap = DapClient(adapter_exe, log_path)
     try:
-        # Give Wine a moment to spin up dbg_agent.exe and bind TCP port
+        # Give Wine a moment to spin up ValkAgent.exe and bind TCP port
         time.sleep(1.5)
 
         dap.request("initialize", {"adapterID": "wine-dll-dbg"})
@@ -60,7 +60,7 @@ def main():
             },
         )
         dap.wait_event("initialized")
-        print("[e2e-wine] connected Windows dbg_adapter.exe -> WSL2 wine dbg_agent.exe!")
+        print("[e2e-wine] connected Windows dbg_adapter.exe -> WSL2 wine ValkAgent.exe!")
 
         # Set deferred breakpoints in BOTH child EXE and DLL
         dap.request("setBreakpoints", {"source": {"path": test_host_cpp}, "breakpoints": [{"line": exe_bp_line}]})

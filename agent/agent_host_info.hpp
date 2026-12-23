@@ -1,5 +1,5 @@
 #pragma once
-// Which dbg_agent build is running, and where. Sent once per connection as the `agent_info` diag event right
+// Which ValkAgent build is running, and where. Sent once per connection as the `agent_info` diag event right
 // after the Hello response, so the adapter can say which agent it talks to (the x64 and the native ARM64EC
 // agent are otherwise identical on the wire). Win32-only: used by the production TcpServerT, not by the
 // OS-neutral DebugSessionT.

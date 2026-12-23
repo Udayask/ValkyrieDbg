@@ -15,7 +15,7 @@ Visual Studio 2022 / VS 18 (ValkyrieDbg VSIX -> DebugAdapterHost / DAP)
         │           4 KB memory page cache, .xdata cache, expression eval)
         │  TCP (127.0.0.1:47110 — localhost, WSL2 forward, or `adb forward`)
         ▼
-  dbg_agent.exe    (Target: Win32 Debug API + Winsock2, static CRT /MT,
+  ValkAgent.exe    (Target: Win32 Debug API + Winsock2, static CRT /MT,
         │           DEBUG_PROCESS multi-process, agent-side StepRange)
         ▼
   Launcher -> Child EXE + Target DLL (d3d12.dll / fake_d3d12.dll)
@@ -25,7 +25,7 @@ Visual Studio 2022 / VS 18 (ValkyrieDbg VSIX -> DebugAdapterHost / DAP)
 - **Sub-millisecond Wine stepping:** Single-`send()` TCP framing (no 40 ms Delayed ACK), 4 KB per-stop memory page cache, permanent `.xdata` unwind cache, embedded stop registers, and agent-side `StepRange` (~2.5 ms per `F10` step across Windows ↔ WSL2 Wine 9.0).
 - **Launcher → Child EXE → Dynamic DLL:** Uses `DEBUG_PROCESS` with `(pid, baseAddress)` module keying—stays attached to spawned child games after the launcher exits, and binds deferred DLL breakpoints before `DllMain` runs.
 - **D3D12-ready ergonomics:** Silently suppresses non-target first-chance SEH noise (e.g. `SetThreadName`), auto-breaks on Access Violations with exact read/write faulting address, deadlock-aware **Break All** (skips `ntdll!DbgBreakPoint` and focuses the target DLL thread), and multi-thread-safe breakpoint re-arming.
-- **ValkyrieDbg VSIX (`vsix/`):** Dark-glass Skunkworks launcher dialog (browse `.exe`, working directory, args, target DLLs, PDB symbol paths, `Win → WSL Z:\` path converter, live TCP agent ping, one-click **Export Diagnostics .zip**) bundling `/O2` `dbg_adapter.exe`, `msdia140.dll`, and `dbg_agent.exe`.
+- **ValkyrieDbg VSIX (`vsix/`):** Dark-glass Skunkworks launcher dialog (browse `.exe`, working directory, args, target DLLs, PDB symbol paths, `Win → WSL Z:\` path converter, live TCP agent ping, one-click **Export Diagnostics .zip**) bundling `/O2` `dbg_adapter.exe`, `msdia140.dll`, and `ValkAgent.exe`.
 - **C++20 Traits-Bundle Dependency Injection:** Zero-overhead compile-time architecture & backend wiring across both `agent/` (`DebugSessionT<AgentTraits>`, `Win32ProcessBackend<T>`) and `adapter/` (`DapServerT<AdapterTraits>`, `TcpAgentClient<T>`, `DiaSymbolEngine<T>`, `StdioDapTransport<T>`) using layered acyclic C++20 `concepts` (`ArchConcept`, `HasArch`, `AgentTraits`, `AdapterTraits`) and inheritance-based `TestX64AgentTraits` / `TestX64AdapterTraits` overrides for 75 ms deterministic in-memory C++ unit tests (`unit_tests.exe`).
 - **Always-on Flight Recorder & Triage CLI:** Structured rotating JSONL logs (`%LocalAppData%\ValkyrieDbg\logs\session_*.jsonl`, last 10 sessions) interleaving adapter (`session`, `dap`, `rpc`, `pdb`, `bp`, `step`) and target agent (`EvtDiagLog`) events with millisecond timings, PDB GUID/Age verification, and `tools\analyze_log.py` for 1-page root-cause reports from `.jsonl` or exported `.zip` bundles.
 
@@ -37,7 +37,7 @@ From a Visual Studio x64 Developer Command Prompt:
 cmake -S . -B build -G "Ninja Multi-Config"
 cmake --build build --config Debug
 cmake --build build --config RelWithDebInfo
-cmake --build build --config Release --target dbg_agent dbg_adapter
+cmake --build build --config Release --target ValkAgent dbg_adapter
 ```
 
 ## Build the Visual Studio VSIX Extension (`ValkyrieDbg.vsix`)
@@ -78,7 +78,7 @@ Covers launch/launcher/3-level grandchild/dual-child/attach/clean `Detach` (`ter
 1. Start the Release agent inside Wine:
    ```bash
    cd /mnt/c/path/to/ValkyrieDbg/build/bin/Release   # your checkout, as seen from WSL
-   WINEDEBUG=-all wine dbg_agent.exe --console --port 47110   # without --console it opens the agent window
+   WINEDEBUG=-all wine ValkAgent.exe --console --port 47110   # without --console it opens the agent window
    ```
    *(On Android, forward the port from Windows: `adb forward tcp:47110 tcp:47110`.)*
 2. In Visual Studio, open **Debug → ValkyrieDbg: Launch / Configure...** (`Ctrl+Shift+Alt+V`), pick the **WSL2 Wine** or **Android ARM64EC** preset, browse to your `.exe`, and click **LAUNCH VALKYRIEDBG**.

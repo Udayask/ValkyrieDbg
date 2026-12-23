@@ -20,7 +20,7 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DBG_DIR = os.path.join(ROOT, "build", "bin", "Debug")
 REL_DIR = os.path.join(ROOT, "build", "bin", "Release")
 ADAPTER_EXE = os.path.join(REL_DIR, "dbg_adapter.exe")
-AGENT_EXE = os.path.join(REL_DIR, "dbg_agent.exe")
+AGENT_EXE = os.path.join(REL_DIR, "ValkAgent.exe")
 UNIT_TESTS_EXE = os.path.join(REL_DIR, "unit_tests.exe")
 TEST_HOST_EXE = os.path.join(DBG_DIR, "test_host.exe")
 TEST_LAUNCHER_EXE = os.path.join(DBG_DIR, "test_launcher.exe")
@@ -1310,7 +1310,7 @@ def tc65_vsix_bundle_integrity():
         "Resources/SkunkworksIcon16.png",
         "Native/dbg_adapter.exe",
         "Native/msdia140.dll",
-        "Native/dbg_agent.exe",
+        "Native/ValkAgent.exe",
         "Native/valk_prof.exe",
     }
     with zipfile.ZipFile(VSIX_PATH, "r") as zf:
@@ -1319,17 +1319,17 @@ def tc65_vsix_bundle_integrity():
         manifest = zf.read("extension.vsixmanifest").decode("utf-8")
         assert "ValkyrieDbg" in manifest and "[17.0,19.0)" in manifest
         assert zf.read("Native/dbg_adapter.exe") == open(ADAPTER_EXE, "rb").read()
-        assert zf.read("Native/dbg_agent.exe") == open(AGENT_EXE, "rb").read()
+        assert zf.read("Native/ValkAgent.exe") == open(AGENT_EXE, "rb").read()
         prof_exe = os.path.join(REL_DIR, "valk_prof.exe")
         assert zf.read("Native/valk_prof.exe") == open(prof_exe, "rb").read()
         # Native ARM64EC agent (tools\build_arm64ec.bat). The VSIX build only warns when it's missing, so check
         # it whenever the ARM64EC build exists here.
-        ec_agent = os.path.join(ROOT, "build-arm64ec", "bin", "Release", "dbg_agent.exe")
+        ec_agent = os.path.join(ROOT, "build-arm64ec", "bin", "Release", "ValkAgent.exe")
         if os.path.isfile(ec_agent):
-            assert "Native/ARM64EC/dbg_agent.exe" in zf.namelist(), "VSIX is missing Native/ARM64EC/dbg_agent.exe"
-            ec = zf.read("Native/ARM64EC/dbg_agent.exe")
-            assert ec == open(ec_agent, "rb").read(), "Native/ARM64EC/dbg_agent.exe differs from build-arm64ec"
-            assert ec != zf.read("Native/dbg_agent.exe")
+            assert "Native/ARM64EC/ValkAgent.exe" in zf.namelist(), "VSIX is missing Native/ARM64EC/ValkAgent.exe"
+            ec = zf.read("Native/ARM64EC/ValkAgent.exe")
+            assert ec == open(ec_agent, "rb").read(), "Native/ARM64EC/ValkAgent.exe differs from build-arm64ec"
+            assert ec != zf.read("Native/ValkAgent.exe")
 
 
 # ==============================================================================

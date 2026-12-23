@@ -1,5 +1,5 @@
 #pragma once
-// Resource ids for dbg_agent.rc (agent window).
+// Resource ids for ValkAgent.rc (agent window).
 
 #define IDI_AGENT 101
 #define IDD_OPTIONS 201

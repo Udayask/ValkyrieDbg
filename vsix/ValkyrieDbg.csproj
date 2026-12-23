@@ -121,8 +121,8 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
-    <Content Include="..\build\bin\Release\dbg_agent.exe">
-      <Link>Native\dbg_agent.exe</Link>
+    <Content Include="..\build\bin\Release\ValkAgent.exe">
+      <Link>Native\ValkAgent.exe</Link>
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
@@ -133,15 +133,15 @@
     </Content>
     <!-- Native ARM64EC agent for Wine ARM64EC on Android (tools\build_arm64ec.bat). Copy it into the Winlator
          container instead of the x64 agent: it runs natively instead of under FEX. -->
-    <Content Include="..\build-arm64ec\bin\Release\dbg_agent.exe" Condition="Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')">
-      <Link>Native\ARM64EC\dbg_agent.exe</Link>
+    <Content Include="..\build-arm64ec\bin\Release\ValkAgent.exe" Condition="Exists('..\build-arm64ec\bin\Release\ValkAgent.exe')">
+      <Link>Native\ARM64EC\ValkAgent.exe</Link>
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
   </ItemGroup>
 
-  <Target Name="WarnMissingArm64EcAgent" BeforeTargets="Build" Condition="!Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')">
-    <Warning Text="build-arm64ec\bin\Release\dbg_agent.exe not found: the VSIX will not contain Native\ARM64EC\dbg_agent.exe. Run tools\build_arm64ec.bat first." />
+  <Target Name="WarnMissingArm64EcAgent" BeforeTargets="Build" Condition="!Exists('..\build-arm64ec\bin\Release\ValkAgent.exe')">
+    <Warning Text="build-arm64ec\bin\Release\ValkAgent.exe not found: the VSIX will not contain Native\ARM64EC\ValkAgent.exe. Run tools\build_arm64ec.bat first." />
   </Target>
 
   <!-- Post-build standalone agents archive next to ValkyrieDbg.vsix so users don't have to unpack the .vsix -->
@@ -157,10 +157,10 @@
     </PropertyGroup>
     <RemoveDir Directories="$(AgentsStageDir)" Condition="Exists('$(AgentsStageDir)')" />
     <MakeDir Directories="$(AgentsStageDir)" />
-    <Copy SourceFiles="..\build\bin\Release\dbg_agent.exe" DestinationFolder="$(AgentsStageDir)" Condition="Exists('..\build\bin\Release\dbg_agent.exe')" />
+    <Copy SourceFiles="..\build\bin\Release\ValkAgent.exe" DestinationFolder="$(AgentsStageDir)" Condition="Exists('..\build\bin\Release\ValkAgent.exe')" />
     <Copy SourceFiles="README.txt" DestinationFolder="$(AgentsStageDir)" Condition="Exists('README.txt')" />
     <Copy SourceFiles="releaseNotes.txt" DestinationFolder="$(AgentsStageDir)" Condition="Exists('releaseNotes.txt')" />
-    <Copy SourceFiles="..\build-arm64ec\bin\Release\dbg_agent.exe" DestinationFolder="$(AgentsStageDir)ARM64EC\" Condition="Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')" />
+    <Copy SourceFiles="..\build-arm64ec\bin\Release\ValkAgent.exe" DestinationFolder="$(AgentsStageDir)ARM64EC\" Condition="Exists('..\build-arm64ec\bin\Release\ValkAgent.exe')" />
     <ZipDirectory SourceDirectory="$(AgentsStageDir)" DestinationFile="$(AgentsZipPath)" Overwrite="true" />
     <Message Importance="High" Text="Packaged agents zip -> $(AgentsZipPath)" />
   </Target>

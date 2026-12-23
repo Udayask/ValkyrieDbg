@@ -76,7 +76,7 @@ inline std::string QuoteWin32Arg(const std::string& arg) {
     return out;
 }
 
-// Console line for the agent's `agent_info` diag event (agent/agent_host_info.hpp): which dbg_agent build the
+// Console line for the agent's `agent_info` diag event (agent/agent_host_info.hpp): which ValkAgent build the
 // adapter is connected to and where it runs. The x64 and ARM64EC agents are otherwise identical on the wire.
 inline std::string FormatAgentInfoLine(const Json& info) {
     auto str = [&](const char* key) {
@@ -85,7 +85,7 @@ inline std::string FormatAgentInfoLine(const Json& info) {
     };
     const std::string build = str("build");
     const std::string native = str("nativeMachine");
-    std::string line = "ValkyrieDbg: connected to dbg_agent";
+    std::string line = "ValkyrieDbg: connected to ValkAgent";
     if (const Json* p = info.Find("protocol"); p && p->IsNumber()) line += " (protocol v" + std::to_string(p->AsInt()) + ")";
     line += ": ";
     if (build == "arm64ec") {
@@ -109,7 +109,7 @@ inline std::string FormatAgentInfoLine(const Json& info) {
     }
     if (const Json* pid = info.Find("pid"); pid && pid->IsNumber()) line += ", pid " + std::to_string(pid->AsInt());
     if (build == "x64" && native == "arm64") {
-        line += ". The native ARM64EC agent is faster here: Native\\ARM64EC\\dbg_agent.exe in the extension folder "
+        line += ". The native ARM64EC agent is faster here: Native\\ARM64EC\\ValkAgent.exe in the extension folder "
                 "(build-arm64ec\\bin\\Release).";
     }
     return line + "\n";
@@ -625,7 +625,7 @@ void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cm
         d["port"] = port;
         m_diag.Error("session", "agent_connect_failed", d);
         SendResponse(seq, cmd, false, Json::MakeObject(),
-                     "Could not connect to dbg_agent at " + host + ":" + std::to_string(port));
+                     "Could not connect to ValkAgent at " + host + ":" + std::to_string(port));
         return;
     }
 
@@ -647,9 +647,9 @@ void DapServerT<Traits>::HandleLaunchOrAttach(int64_t seq, const std::string& cm
     // B30: refuse a mismatched agent. Every later frame layout depends on kProtocolVersion, so a
     // v2 agent talking to a v3 adapter would silently misparse registers/events instead of failing.
     if (protoVer != kProtocolVersion) {
-        std::string msg = "dbg_agent speaks protocol v" + std::to_string(protoVer) + " but dbg_adapter expects v" +
+        std::string msg = "ValkAgent speaks protocol v" + std::to_string(protoVer) + " but dbg_adapter expects v" +
                           std::to_string(kProtocolVersion) +
-                          "; deploy dbg_agent.exe and dbg_adapter.exe from the same build";
+                          "; deploy ValkAgent.exe and dbg_adapter.exe from the same build";
         Json d = Json::MakeObject();
         d["agentProtoVer"] = protoVer;
         d["adapterProtoVer"] = kProtocolVersion;

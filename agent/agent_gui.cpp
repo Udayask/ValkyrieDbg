@@ -1,7 +1,7 @@
 #include "agent_gui.hpp"
 
 #include "agent_host_info.hpp"
-#include "dbg_agent_res.h"
+#include "ValkAgent_res.h"
 #include "debug_session.hpp"
 #include "tcp_server.hpp"
 #include "win32_process_backend.hpp"
@@ -70,7 +70,7 @@ std::wstring IniPath() {
     DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
     std::wstring p(path, n);
     const size_t slash = p.find_last_of(L"\\/");
-    return (slash == std::wstring::npos ? std::wstring() : p.substr(0, slash + 1)) + L"dbg_agent.ini";
+    return (slash == std::wstring::npos ? std::wstring() : p.substr(0, slash + 1)) + L"ValkAgent.ini";
 }
 
 uint16_t ReadIniPort() {
@@ -784,7 +784,7 @@ int AgentWindow::Run(HINSTANCE inst, uint16_t iniPort, bool portFromArgs) {
     m_model.SetOnChange([this] { Poke(); });
     m_model.Log("ValkyrieDbg agent " + std::string(kValkyrieVersion) + " started: " + m_hostLine + ", pid " +
                 std::to_string(m_host.pid));
-    if (!portFromArgs && iniPort != 0) m_model.Log("Port " + std::to_string(iniPort) + " from dbg_agent.ini");
+    if (!portFromArgs && iniPort != 0) m_model.Log("Port " + std::to_string(iniPort) + " from ValkAgent.ini");
 
     HWND hwnd = CreateWindowExW(0, kWindowClass, L"ValkyrieDbg Agent", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                                 CW_USEDEFAULT, CW_USEDEFAULT, 0, 0, nullptr, nullptr, inst, this);

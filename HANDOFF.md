@@ -32,7 +32,7 @@
 cmake -S . -B build -G "Ninja Multi-Config"
 cmake --build build --config Debug
 cmake --build build --config RelWithDebInfo
-cmake --build build --config Release --target dbg_agent dbg_adapter
+cmake --build build --config Release --target ValkAgent dbg_adapter
 ```
 Outputs go to `build\bin\Debug\`, `build\bin\RelWithDebInfo\`, and `build\bin\Release\` (`msdia140.dll` is copied automatically beside `dbg_adapter.exe`).
 
@@ -42,7 +42,7 @@ Outputs go to `build\bin\Debug\`, `build\bin\RelWithDebInfo\`, and `build\bin\Re
 & "C:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\MSBuild.exe" vsix\ValkyrieDbg.csproj /t:Rebuild /p:Configuration=Release /v:minimal
 ```
 Output: `vsix\bin\Release\ValkyrieDbg.vsix`.  
-*(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, dbg_agent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
+*(Note: `ValkyrieDbg.csproj` bundles `..\build\bin\Release\{dbg_adapter.exe, msdia140.dll, ValkAgent.exe}`, so rebuild Release C++ targets before rebuilding the VSIX.)*
 
 ### Run Automated Verification (Windows + WSL2 Wine 9.0 + `/O2` + VSIX + Diagnostics)
 ```bat
@@ -60,12 +60,12 @@ protocol/
   arch_traits.hpp           # Leaf C++20 ArchConcept, HasArch<T>, and X64Arch (breakpoint opcode span, IP/SP/FP, single-step flag, display register iterator, ARM64EC hooks: BRK opcode, Arm64EcGpr, ARM64EC register view)
   pe_hybrid.hpp             # ARM64EC/ARM64X CHPE code map + ExtraRFETable parser (agent BP opcode choice, adapter unwinder)
   arm64_decode.hpp          # AArch64 successor decoder for software single-step in native code
-agent/                      # dbg_agent.exe — pure Win32 Debug API + Winsock2 (static CRT /MT)
+agent/                      # ValkAgent.exe — pure Win32 Debug API + Winsock2 (static CRT /MT)
   main.cpp                  # Args (ParseAgentArgs); --console: DebugSessionT + TcpServerT on stderr; else RunAgentGui (Windows subsystem, /ENTRY:mainCRTStartup)
-  agent_gui.hpp/.cpp        # Agent window (Win32 + comctl32, runs under Wine): status, client, processes + Kill process / Detach all / Kill all, Options (dbg_agent.ini port), Copy connection info, log
+  agent_gui.hpp/.cpp        # Agent window (Win32 + comctl32, runs under Wine): status, client, processes + Kill process / Detach all / Kill all, Options (ValkAgent.ini port), Copy connection info, log
   agent_status_model.hpp    # OS-free: AgentArgs, AgentHostInfo display line, ServerNote, AgentStatusModel fed by the event stream (unit-tested)
   agent_host_info.hpp       # QueryAgentHostInfo() (build, Wine version/host, native machine) + the agent_info JSON
-  dbg_agent.rc/.manifest/.ico, dbg_agent_res.h  # Icon, Options dialog, comctl32 v6 + DPI-aware manifest
+  ValkAgent.rc/.manifest/.ico, ValkAgent_res.h  # Icon, Options dialog, comctl32 v6 + DPI-aware manifest
   agent_traits.hpp          # OS-neutral OsDebugEvent, ProcessBackendConcept, HasProcessBackend<T>, AgentTraits<T>
   win32_process_backend.hpp # Win32ProcessBackend<HasArch> + WinX64AgentTraits bundle (static_assert verified)
   pe_inspector.hpp/.cpp     # Reads PE Export name + GetMappedFileNameA + CodeView RSDS PDB GUID/Age/path via ReadProcessMemory (handles zero-export DLLs)
@@ -119,7 +119,7 @@ tools/
 
 1. **Single-`send()` TCP framing (`agent/tcp_server.cpp`, `adapter/tcp_client.cpp`):** Always coalesce `FrameHeader + payload` into one buffer and one `send()` call. Splitting header and payload into two `send()` calls triggers Linux's 40 ms TCP Delayed ACK on every RPC (caused 1,233 ms `stackTrace` in Wine; coalescing + caching brought it to < 5 ms).
 2. **Static CRT (`/MTd`/`/MT`) & Embedded Debug Info (`/Z7` + `/DEBUG:FULL`) in `CMakeLists.txt`:**
-   - Wine does not ship Microsoft Debug CRT DLLs (`ucrtbased.dll`, `VCRUNTIME140D.dll`); static CRT makes `dbg_agent.exe` and test binaries self-contained on Linux Wine and Android Wine.
+   - Wine does not ship Microsoft Debug CRT DLLs (`ucrtbased.dll`, `VCRUNTIME140D.dll`); static CRT makes `ValkAgent.exe` and test binaries self-contained on Linux Wine and Android Wine.
    - `/Z7` avoids `mspdbsrv.exe` IPC errors while `/DEBUG:FULL` still emits full `.pdb` files.
 3. **Zero-registration DIA loading (`adapter/dia_symbols.cpp`):** `msdia140.dll` is loaded via `LoadLibraryW` + `DllGetClassObject` from `dbg_adapter.exe`'s directory so `regsvr32` / admin rights are never required.
 4. **Multi-process `(pid, baseAddress)` keying (`agent/debug_session.inl`, `adapter/dia_symbols.cpp`):** Under Wine, both `test_launcher.exe` and spawned `test_host.exe` load at `0x140000000`. All modules, breakpoints, and memory reads are keyed by PID. When a launcher exits while child processes remain, `CleanupProcess` removes only the launcher and keeps the session alive.
@@ -141,10 +141,10 @@ tools/
 13. **Fast-launcher child-spawn grace poll (`agent/debug_session.inl`):** When a fast launcher calls `CreateProcess` and exits before `WaitForDebugEvent` delivers the child's `CREATE_PROCESS_DEBUG_EVENT`, `EXIT_PROCESS_DEBUG_EVENT` empties `m_processes` prematurely. When `m_followChildren && !m_terminating`, the debug loop polls for up to 150 ms for a queued child `CREATE_PROCESS_DEBUG_EVENT` before emitting `EvtProcessExit`.
 14. **`/O2` live-range locals, inlinees & snap bounds (`adapter/dia_symbols.cpp`):** Use `findChildrenExByVA(..., frame.rip)` instead of `findChildren(SymTagData)` so `/O2` variables in `XMM0..15` (`CV_AMD64_XMM0L` / `XMM0_0`) and 8/16-bit GPRs read live register values instead of unwritten shadow stack slots. Always enforce `actualLine >= line && actualLine <= line + 15` on BOTH `findLinesByLinenum` AND `findInlineeLinesByLinenum` so `/O2` breakpoints never jump >100 lines into unrelated functions.
 15. **Ref-counted user vs internal breakpoints (`agent/debug_session.inl`, `adapter/dap_server.inl`):** Internal BPs (`stopOnEntry`, `StepOut` temp BPs) pass `isInternal = true` on removal so clearing them never deletes a co-located user breakpoint.
-16. **Pooled agent pipe hygiene (`tools/tests_matrix.py`, `tools/run_all_tests.py`):** Never attach `stderr=subprocess.PIPE` to a persistent `dbg_agent.exe` without a reader thread—Windows' 4 KB anonymous pipe fills up after ~5 sessions and deadlocks the debug loop (`DEVNULL` is required). Under WSL2, poll TCP readiness before launching and terminate Wine agents with `wsl -- pkill -f "dbg_agent.exe --console --port <port>"` since killing `wsl.exe` leaves the Linux Wine process running.
+16. **Pooled agent pipe hygiene (`tools/tests_matrix.py`, `tools/run_all_tests.py`):** Never attach `stderr=subprocess.PIPE` to a persistent `ValkAgent.exe` without a reader thread—Windows' 4 KB anonymous pipe fills up after ~5 sessions and deadlocks the debug loop (`DEVNULL` is required). Under WSL2, poll TCP readiness before launching and terminate Wine agents with `wsl -- pkill -f "ValkAgent.exe --console --port <port>"` since killing `wsl.exe` leaves the Linux Wine process running.
 17. **Orphaned Trap Flag & symbol-less stepping hygiene (`B26`, `B27`):** Whenever `ClearRangeStep()` or a queued sibling `0xCC` breakpoint cancels an active step, always clear `Arch::SetSingleStep(regs, false)` (`EFlags.TF`) so the thread never fires an unhandled `EXCEPTION_SINGLE_STEP` after `Continue()`. When `next`/`stepIn` starts inside a symbol-less module (`startFile.empty()`), stop cleanly after 1 instruction step rather than spinning 256 frozen single-steps inside OS exception dispatchers.
 18. **EXE images mapped as DLLs are never targets (`B28`, `agent/pe_inspector.cpp`, `agent/debug_session.inl`, `adapter/dap_server.inl`):** Proton maps a child EXE into its *parent* as an image during `CreateProcess` (a `LOAD_DLL` event, e.g. `test_host.exe` at `0x100200000` inside the launcher). `ModuleInfo.isExeImage` (agent-local, set when `IMAGE_FILE_DLL` is clear) keeps that phantom mapping from being treated as a target, and the adapter forgets its `stopOnEntry` entry BP when the module that holds it unloads, so the BP re-arms in the real child.
-19. **Auto-started agent lives in a kill-on-close Job (`B29`, `adapter/win32_adapter_traits.hpp`):** `StartLocalAgent` creates the agent suspended and assigns it to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` job. A killed adapter can no longer orphan `dbg_agent.exe`, which used to keep holding its port and lock the EXE (LNK1104). Silent breakaway keeps debuggees out of the job so a detached target survives the adapter.
+19. **Auto-started agent lives in a kill-on-close Job (`B29`, `adapter/win32_adapter_traits.hpp`):** `StartLocalAgent` creates the agent suspended and assigns it to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK` job. A killed adapter can no longer orphan `ValkAgent.exe`, which used to keep holding its port and lock the EXE (LNK1104). Silent breakaway keeps debuggees out of the job so a detached target survives the adapter.
 20. **Protocol version is enforced (`B30`, `adapter/dap_server.inl`):** after `Hello`, an agent reporting a `kProtocolVersion` different from the adapter's is disconnected (and an auto-started one stopped) with a clear launch error, before any `Launch`/`Attach` frame is sent.
 21. **Mismatched PDBs are rejected (`B31`, `adapter/dia_symbols.cpp`):** `FindPdbCandidates` returns every existing candidate (CodeView path, then each `symbolPaths` entry). The first whose GUID *and* Age match the module is used; mismatching ones are released and reported (`pdb_guid_mismatch`, `pdbLoaded=false`, `pdbRejected=N`). Never fall back to a mismatched PDB: its lines and variable locations describe a different build.
 22. **Unwinder restores XMM6..XMM15 (`B32`, `UnwindOneFrame`):** `UWOP_SAVE_XMM128` (op 8, offset x16) and `UWOP_SAVE_XMM128_FAR` (op 9, unscaled 32-bit) restore `xmmLow[n]` from the same frame base as `UWOP_SAVE_NONVOL`, so `/O2` float/double locals in caller frames are correct (case 162).
@@ -154,7 +154,7 @@ tools/
 26. **`exitCode` is a signed Int32 (`B36`, `EvtProcessExit`):** VS DebugAdapterHost parses `exited.exitCode` as Int32, so NTSTATUS exit codes such as `0xC0000135` (`STATUS_DLL_NOT_FOUND`) failed with "Could not convert to integer". They are now sent as `int32_t` (e.g. -1073741515); the flight recorder keeps the unsigned value.
 27. **Native step-over return BP vs SP-moving callees (`B37`):** on ARM64EC, `/GS` functions start with `bl __security_push_cookie`, which returns with SP 16 lower. The agent's "return BP hit with SP below the call SP = recursion" test then let the real return run free, so F10 never finished. For native calls the agent also records FP at the call (`rangeCallFp`, callee-saved) and only treats a deeper-SP hit as recursion when FP differs. MSVC ARM64 code doesn't always chain FP, so a direct recursive call (the step started inside the function the `BL` targets: `rangeCallRecursive`) treats any deeper-SP hit as recursion (wine-ec case 60).
 28. **Steps go through MSVC hidden lines (`B38`, `dap_detail::IsHiddenLine`):** compiler-generated code carries the reserved line numbers `0xF00F00` / `0xFEEFEE`. F10/F11 stopped there (`ShimLog.cpp:15732480`); the adapter now treats them as no line change and keeps stepping to the next real line, as VS does.
-29. **Agent window by default, `--console` for scripts (`agent/agent_gui.cpp`):** `dbg_agent.exe` is a Windows-subsystem exe, so double-clicking it (Windows, Winlator's file manager) opens the agent window without a console flash. Every spawner passes `--console` before `--port` (the adapter: `--console --quiet`). Two consequences to keep: (a) the session sink feeds `AgentStatusModel` on the debug thread and only `PostMessage`s the window; it must never block. (b) Without a console of its own, a `--console` agent launches debuggees with `CREATE_NO_WINDOW`. Otherwise each console debuggee gets a new console (on Windows 11 a Windows Terminal tab, error `0x800700e8`) and exits non-zero under the debugger (cases 01/03/04/11/12/52/56 failed that way). Regression: cases 176 (window serves a DAP session; status/log read via `WM_GETTEXT`/`LB_GETTEXT`, `WM_CLOSE` exits) and 177 (`--console --help`, bad `--port`). "Kill process" (button or right-click on a row) calls `DebugSessionT::TerminateOne(pid)`: it terminates only that process and, if the debug thread is paused on that process's event, resumes so the exit event can arrive (unit test "TerminateOne kills one process"). Control ids up to `IDC_LOG` = 2010 are read by case 176; append new ids after it.
+29. **Agent window by default, `--console` for scripts (`agent/agent_gui.cpp`):** `ValkAgent.exe` is a Windows-subsystem exe, so double-clicking it (Windows, Winlator's file manager) opens the agent window without a console flash. Every spawner passes `--console` before `--port` (the adapter: `--console --quiet`). Two consequences to keep: (a) the session sink feeds `AgentStatusModel` on the debug thread and only `PostMessage`s the window; it must never block. (b) Without a console of its own, a `--console` agent launches debuggees with `CREATE_NO_WINDOW`. Otherwise each console debuggee gets a new console (on Windows 11 a Windows Terminal tab, error `0x800700e8`) and exits non-zero under the debugger (cases 01/03/04/11/12/52/56 failed that way). Regression: cases 176 (window serves a DAP session; status/log read via `WM_GETTEXT`/`LB_GETTEXT`, `WM_CLOSE` exits) and 177 (`--console --help`, bad `--port`). "Kill process" (button or right-click on a row) calls `DebugSessionT::TerminateOne(pid)`: it terminates only that process and, if the debug thread is paused on that process's event, resumes so the exit event can arrive (unit test "TerminateOne kills one process"). Control ids up to `IDC_LOG` = 2010 are read by case 176; append new ids after it.
 30. **Wine's `conhost.exe` is never a debuggee (`B39`, `IsConsoleHostHelper`):** under Wine a console debuggee spawns `conhost.exe` as a child, so with `followChildren` it became a debugged process (listed in the agent window, frozen at every stop). A frozen conhost can block the debuggee's console I/O and window messages. The agent now continues its create event without announcing it and detaches it immediately (`m_pendingHelperDetachPid`, diag `console_host_detached`). Regression: unit test "Wine conhost.exe child is detached (B39)".
 31. **Checked `ArmSingleStep` failure recovery (`B40`, `agent/debug_session.inl`, `adapter/dap_server.inl`):** Every `ArmSingleStep` call site (`Continue`, `SingleStep`, `StepRange`, and inside the range-step loop) now checks its boolean return. If planting a native software-step `BRK` fails (unreadable/unwritable successor or read-only/guard page), the agent logs `soft_step_arm_failed`, restores any temporarily unpatched BP, clears `rangeStepping`, thaws `suspendedThreads` (preventing a frozen-sibling deadlock), and fails the RPC (or stops cleanly with `StopReason::SingleStep` mid-loop). On the adapter side, `StartLineStep` checks the `StepRange`/`SingleStep` RPC return value and emits a DAP `stopped` event with a console warning instead of hanging Visual Studio.
 32. **Sibling threads hitting transient soft-step BRKs are suspended, not livelocked (`B41`, `agent/debug_session.inl`):** When a non-stepping sibling thread hits a transient `softOwned` ARM64 software-step `BRK`, rewinding and immediately continuing (`DBG_CONTINUE`) caused a 100% CPU livelock against the same `BRK` until the stepping thread finished. Siblings are now suspended (`SuspendThread` + `suspendedThreads`) and resumed once `CancelSoftStep` removes the `BRK` (whenever `!rangeFreezeOthers && rearmBpAddr == 0`).
@@ -190,9 +190,9 @@ Verified on a Winlator (Proton 9.0 ARM64EC + FEX) phone, wine tier in three conf
 - **Step over / out:** `BL` pushes nothing. The decoder reports the call (`lastStepCallRet`), and StepRange installs its return BP from that instead of `[SP]`. The adapter's StepOut accepts the return-address hit when `SP >= unwound caller SP` (`m_stepOutCallerSp`) instead of `SP > start SP`.
 - **Unwinding** (`adapter/arm64_unwind.hpp`, `SymbolManager::UnwindArm64Frame`): ARM64 packed (Flag 1/2, canonical prolog rebuilt as instructions) and `.xdata` unwind codes, including partially executed prologs/epilogs, `save_next`, `save_any_reg`, `MSFT_OP_MACHINE_FRAME` / `CONTEXT`, and `MSFT_OP_EC_CONTEXT` (EC → x64 boundary). Entry thunks are unwound like any frame, and lr then holds the x64 return address (the emulator already popped it). The x64 unwinder takes over in `test_host`. PAC signatures are stripped with `VaMaskFor(highest mapped address)` (39-bit VA on the test phone). Cross-checked offline against `dumpbin /unwindinfo` of the four ARM64EC binaries: the packed prolog model matches all 906 distinct packed encodings instruction for instruction, and a simulator that executes each listed prolog/epilog and unwinds at every offset agrees on 96,344 points in 13,217 functions (packed and `.xdata`). This found two bugs, now fixed and covered by unit-test vectors: `save_any_reg` decoding, and packed `RegI=1, CR=1`, which MSVC emits as `sub sp,sp,#16; stp x19,lr,[sp]`.
 - **Locals and registers:** `CV_ARM64_*` ids (they overlap `CV_AMD64_*` numerically, so `UnwoundFrame::arm64` selects the table) via `arm64::CvArm64RegValue`. Native frames show a "Registers (ARM64EC)" scope.
-- **Build:** `tools\build_arm64ec.bat` → `build-arm64ec\` (native `dbg_agent`, ARM64EC `fake_d3d12`/`fake_dxgi`/`fake_d3d12_opt`).
+- **Build:** `tools\build_arm64ec.bat` → `build-arm64ec\` (native `ValkAgent`, ARM64EC `fake_d3d12`/`fake_dxgi`/`fake_d3d12_opt`).
 - **`/O2` coverage:** the `/O2` cases 71–79 and 162 also run through Wine as 164–173. On the phone with `VALK_WINE_HARNESS=arm64ec` that is the ARM64EC `/O2` build. Case 173 checks d8/d9 restored from the callee's `stp d8,d9` save slot against real compiler output (`OptXmmCaller` keeps `keepX`/`keepY` in d9/d8, and `OptXmmCallee` saves and reuses both). All 11 `/O2` Wine cases pass in all three combinations.
-- **VSIX** ships the native agent as `Native\ARM64EC\dbg_agent.exe` (case 65 checks parity when `build-arm64ec` exists).
+- **VSIX** ships the native agent as `Native\ARM64EC\ValkAgent.exe` (case 65 checks parity when `build-arm64ec` exists).
 - **Agent identification:** both agent builds send the same Hello reply (`X64Arch::kTargetArch`). After the Hello response the agent therefore sends an `agent_info` `EvtDiagLog` (`agent/agent_host_info.hpp`) with its build (`_M_ARM64EC`), Wine version and host via `wine_get_version` / `wine_get_host_version`, and the native machine via `IsWow64Process2`, which reports ARM64 even inside the FEX-emulated x64 agent. The adapter turns it into a Debug Output console line (`dap_detail::FormatAgentInfoLine`). There's no protocol bump: old agents just don't send it, and old adapters only log it.
 
 ### 5.2 Remaining / Completed Enhancements
@@ -288,7 +288,7 @@ Constraints:
   - `exited` (with `exitCode`, reported as Int32 per B36), then `terminated`.
   - `breakpoint` with `reason: "changed"` when a breakpoint re-binds (`dap_server.inl`).
   - DAP frame ids and `variablesReference`s are valid only until the next resume.
-- **The on-device agent (`dbg_agent`) reads `OutputDebugString`** (`agent/debug_session.inl`).
+- **The on-device agent (`ValkAgent`) reads `OutputDebugString`** (`agent/debug_session.inl`).
 - **`DapClient`** (`tools/e2e_test.py`):
   - Drains the adapter's stdout/stderr on background threads (a CLAUDE.md invariant).
   - `request()` buffers events that arrive while it waits into `self.events`.
@@ -304,7 +304,7 @@ Constraints:
   1. `--adapter <path>`;
   2. else `%VALKYRIEDBG_ROOT%\build\bin\Release\dbg_adapter.exe`;
   3. else `<repo>\build\bin\Release\dbg_adapter.exe` (relative to the script).
-- **Local agent:** for local auto-start the adapter finds `dbg_agent.exe` next to itself.
+- **Local agent:** for local auto-start the adapter finds `ValkAgent.exe` next to itself.
 - **Registration:**
   - Claude Code: `claude mcp add valkyrie -- python C:\...\tools\valkyrie_mcp.py`, or a project `.mcp.json` at the repo root.
   - Gemini CLI: `mcpServers.valkyrie = {command: "python", args: ["tools/valkyrie_mcp.py"]}` in `.gemini/settings.json`.
@@ -384,7 +384,7 @@ Names are verbs, and descriptions say what blocks and what's destructive.
 - Every list is capped (frames, children, output). The cap is reported as `"truncated": true`.
 - No tool sends raw DAP. An `allow_raw_dap` escape hatch is left out on purpose.
 - Kill and terminate happen only through `debug_stop` or the target's own exit. The MCP client's per-tool approval (e.g. Claude Code permissions) can gate `debug_stop`, `pause` and `debug_launch`.
-- The server never starts or kills a Winlator agent. On the phone, the user starts the bootstrap agent inside Winlator; `adb forward` is the user's or VSIX's job. `session_status` explains a failed connect: "agent not reachable at host:port; on Android run adb forward and start dbg_agent.exe inside Winlator".
+- The server never starts or kills a Winlator agent. On the phone, the user starts the bootstrap agent inside Winlator; `adb forward` is the user's or VSIX's job. `session_status` explains a failed connect: "agent not reachable at host:port; on Android run adb forward and start ValkAgent.exe inside Winlator".
 - **(§7.7)** The on-device agent is shared with the user's VS session.
   - A connect refused because another client holds the agent is reported as `agent busy (another client connected)`, not as "not reachable".
   - When the MCP server's stdin closes (the client exits or is killed), it runs `debug_stop("terminate")` first, so a target is never left stopped at a breakpoint and the agent stays usable.
@@ -424,7 +424,7 @@ Names are verbs, and descriptions say what blocks and what's destructive.
    - `evaluate("rec.vertexCount")` succeeds;
    - `step_over` moves the line;
    - `set_breakpoints(file, [])`, then `continue_execution` → `exited`;
-   - `debug_stop` → the adapter exits, with no leftover `test_host` / `dbg_agent` processes.
+   - `debug_stop` → the adapter exits, with no leftover `test_host` / `ValkAgent` processes.
 2. **Case 194** "[Wine 9.0] [MCP] same flow on the Wine target": in the wine tier, so it runs on the phone with `VALK_WINE_TARGET=android` and in every `--tier wine-ec` combination. The host and port come from `wine_target`, with `auto_start_agent=False`.
 3. **Timeout path:** `continue_execution(timeout_s=2)` on a long `--loops` run returns `{"state":"running"}`; then `pause` → stopped (local only, since Break All is unsafe under FEX).
 4. **Regression:**
@@ -750,7 +750,7 @@ Results go directly to a native `.valkprof.json` (`valkprof-v1`) file rendered i
 
 ```
                          ┌──────────── device (phone or WoA box) ─────────────┐
-valk_prof.exe (x64 host) │ dbg_agent.exe (v5)         PMU source               │
+valk_prof.exe (x64 host) │ ValkAgent.exe (v5)         PMU source               │
  ├ capture orchestrator ─┼─ TCP 47110: module/thread  ├ Android: simpleperf    │
  │                       │   maps, timer sampler,     │   (adb shell, root)    │
  │                       │   ETW collector (WoA)      └ WoA: ETW kernel session│

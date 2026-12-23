@@ -49,7 +49,7 @@ int main(int argc, char** argv) {
         {
             wdbg::TcpClient client([](wdbg::MsgType, const std::vector<uint8_t>&) {});
             if (!client.Connect(listHost, listPort, 3000)) {
-                std::fprintf(stderr, "Could not connect to dbg_agent at %s:%u\n", listHost.c_str(),
+                std::fprintf(stderr, "Could not connect to ValkAgent at %s:%u\n", listHost.c_str(),
                              static_cast<unsigned>(listPort));
             } else {
                 uint32_t protoVer = 0, existingPid = 0;
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "Protocol version mismatch: agent v%u vs adapter v%u\n", protoVer,
                                  wdbg::kProtocolVersion);
                 } else if (!client.ListProcesses(procs)) {
-                    std::fprintf(stderr, "Agent ListProcesses RPC failed (upgrade dbg_agent.exe)\n");
+                    std::fprintf(stderr, "Agent ListProcesses RPC failed (upgrade ValkAgent.exe)\n");
                 } else {
                     wdbg::Json arr = wdbg::Json::MakeArray();
                     for (const auto& p : procs) {

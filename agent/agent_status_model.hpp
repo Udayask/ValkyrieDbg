@@ -1,5 +1,5 @@
 #pragma once
-// OS-free state behind the dbg_agent window (agent/agent_gui.cpp): command-line parsing, the agent build/host
+// OS-free state behind the ValkAgent window (agent/agent_gui.cpp): command-line parsing, the agent build/host
 // description, and a model fed by the agent's outgoing event stream plus TcpServerT notes. Header-only and
 // free of Win32 so unit_tests can drive it.
 //
@@ -34,7 +34,7 @@ struct AgentArgs {
     bool console = false;   // --console: no window, today's console agent (scripts, tests, the adapter)
     bool quiet = false;     // --quiet: with --console, don't attach to the parent's console (adapter auto-start)
     bool help = false;      // --help / -h / /?
-    bool portGiven = false; // --port given (beats dbg_agent.ini in GUI mode)
+    bool portGiven = false; // --port given (beats ValkAgent.ini in GUI mode)
     bool badPort = false;   // --port value missing or not 1..65535
     uint16_t port = kDefaultAgentPort;
 };
@@ -75,8 +75,8 @@ inline AgentArgs ParseAgentArgs(int argc, const char* const* argv) {
 }
 
 inline const char* AgentUsageText() {
-    return "Usage: dbg_agent.exe [--port <port>] [--console [--quiet]]\n"
-           "  (no --console)  open the agent window (port from --port, else dbg_agent.ini, else 47110)\n"
+    return "Usage: ValkAgent.exe [--port <port>] [--console [--quiet]]\n"
+           "  (no --console)  open the agent window (port from --port, else ValkAgent.ini, else 47110)\n"
            "  --console       run without a window, logging to stderr (scripts, tests, the adapter)\n"
            "  --quiet         with --console: don't attach to the parent's console window\n"
            "  --port <port>   TCP port to listen on (default 47110)\n";
