@@ -2,6 +2,7 @@
 #include "dap_server.hpp"
 #include "agent_status_model.hpp"
 #include "debug_session.hpp"
+#include "profiler_session.hpp"
 #include "export_summary.hpp"
 #include "export_valkprof.hpp"
 #include "mock_adapter_components.hpp"
@@ -4169,6 +4170,194 @@ void TestSymbols_WorktreePathSuffixMatching() {
     CHECK(arr[0].Find("message")->AsString() == "bound via path suffix: C:\\wt1\\src\\d3d12\\Foo.cpp");
 }
 
+void TestProfiler_SessionSamplingSuspendBalanceAndBatching() {
+    using namespace wdbg;
+
+    // 1. Protocol v5 wire round-trip (ProfConfig, ProfThread, ProfSample with full X64Regs x87/MM, ProfStatus)
+    {
+        ProfConfigWire cfg{};
+        cfg.pid = 0;
+        cfg.exePath = "C:\\test\\game.exe";
+        cfg.args = "--prof hot";
+        cfg.cwd = "C:\\test";
+        cfg.sampleRateHz = 1000;
+        cfg.stackBytesPerSample = 4096;
+        cfg.sourceFlags = kProfSourceTimer | kProfSourceOffCpu;
+        cfg.maxDurationMs = 2000;
+        cfg.counterIds = {1, 2, 3};
+
+        ProfSampleWire sw{};
+        sw.timestampNs = 123456789ULL;
+        sw.weightNs = 1000000ULL;
+        sw.pid = 42;
+        sw.tid = 101;
+        sw.unixTid = 999;
+        sw.cpu = 5;
+        sw.cpuCluster = 2;
+        sw.source = 1;
+        sw.codeKind = static_cast<uint8_t>(CodeKind::Arm64EC);
+        sw.flags = kProfSampleHasRegs | kProfSampleOffCpu;
+        sw.waitReason = "event";
+        sw.regs.rip = 0x7FF800002000ULL;
+        sw.regs.rsp = 0xA00000ULL;
+        sw.regs.x87Low[0] = 0xDEADBEEF12345678ULL; // ARM64EC lr slot (§8.8 Contract #2)
+        sw.regs.x87High[3] = 0xCAFEu;
+        sw.stackBaseVa = 0xA00000ULL;
+        sw.stackBytes = {0x11, 0x22, 0x33, 0x44};
+        sw.counters = {{1, 5000}, {2, 9000}};
+
+        ProfThreadWire tw{42, 101, 999, 0xA10000ULL, 0xA00000ULL, "MainRenderThread"};
+        ProfStatusWire st{ProfStatusState::Exited, 42, 0, 1234, 2, "target exited"};
+
+        ByteWriter bw;
+        bw.WriteProfConfig(cfg);
+        bw.WriteProfThread(tw);
+        bw.WriteProfSample(sw);
+        bw.WriteProfStatus(st);
+
+        ByteReader br(bw.Data());
+        ProfConfigWire cfg2{};
+        ProfThreadWire tw2{};
+        ProfSampleWire sw2{};
+        ProfStatusWire st2{};
+        CHECK(br.ReadProfConfig(cfg2));
+        CHECK(br.ReadProfThread(tw2));
+        CHECK(br.ReadProfSample(sw2));
+        CHECK(br.ReadProfStatus(st2));
+        CHECK(br.Remaining() == 0);
+        CHECK(cfg2.exePath == cfg.exePath && cfg2.counterIds.size() == 3);
+        CHECK(tw2.name == "MainRenderThread" && tw2.unixTid == 999);
+        CHECK(sw2.regs.x87Low[0] == 0xDEADBEEF12345678ULL && sw2.regs.x87High[3] == 0xCAFEu);
+        CHECK(sw2.stackBytes.size() == 4 && sw2.counters.size() == 2 && sw2.waitReason == "event");
+        CHECK(st2.state == ProfStatusState::Exited && st2.totalSamples == 1234 && st2.droppedSamples == 2);
+    }
+
+    // 2. ProfilerSessionT<TestX64AgentTraits>: monitor-mode launch, suspend/resume balance, batching, off-CPU
+    std::mutex evMtx;
+    std::vector<ModuleInfo> seenMods;
+    std::vector<ProfSampleWire> seenSamples;
+    std::vector<ProfStatusWire> seenStatuses;
+
+    ProfilerSessionT<TestX64AgentTraits> prof([&](MsgType type, const std::vector<uint8_t>& payload) {
+        std::lock_guard<std::mutex> lk(evMtx);
+        ByteReader r(payload);
+        if (type == MsgType::EvtProfModules) {
+            uint32_t pid = 0, cnt = 0;
+            if (r.ReadU32(pid) && r.ReadU32(cnt)) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    ModuleInfo m{};
+                    if (r.ReadModuleInfo(m)) seenMods.push_back(std::move(m));
+                }
+            }
+        } else if (type == MsgType::EvtProfSamples) {
+            uint32_t cnt = 0;
+            if (r.ReadU32(cnt)) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    ProfSampleWire s{};
+                    if (r.ReadProfSample(s)) seenSamples.push_back(std::move(s));
+                }
+            }
+        } else if (type == MsgType::EvtProfStatus) {
+            ProfStatusWire st{};
+            if (r.ReadProfStatus(st)) seenStatuses.push_back(std::move(st));
+        }
+    });
+
+    auto& backend = prof.GetBackend();
+    backend.SetNextLaunchPid(555);
+
+    ModuleInfo ecMod{};
+    ecMod.pid = 555;
+    ecMod.baseAddress = 0x7FF800000000ULL;
+    ecMod.imageSize = 0x10000;
+    ecMod.dllName = "fake_d3d12.dll";
+    ecMod.codeRanges = {{0x1000, 0x8000, CodeKind::Arm64EC}};
+    backend.RegisterModule(555, ecMod);
+    backend.WriteRawMemory(555, 0xA00000ULL, {0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44});
+
+    X64Regs regsActive{};
+    regsActive.rip = 0x7FF800002000ULL;
+    regsActive.rsp = 0xA00000ULL;
+    regsActive.x87Low[0] = 0xCAFEBABE11223344ULL;
+    backend.AddMockProfileThread(555, 101, ProfThreadWire{555, 101, 0, 0xA01000ULL, 0x9FF000ULL, "RenderThread"},
+                                 regsActive, /*cyclesPerQuery=*/50000);
+
+    X64Regs regsWait{};
+    regsWait.rip = 0x7FF800003000ULL;
+    regsWait.rsp = 0xA00000ULL;
+    backend.AddMockProfileThread(555, 102, ProfThreadWire{555, 102, 0, 0xA01000ULL, 0x9FF000ULL, "WaitThread"},
+                                 regsWait, /*cyclesPerQuery=*/0);
+    // Prime WaitThread with non-zero initial cycles so cyclesWork=true and delta==0 is detected as off-CPU
+    backend.SetMockThreadCyclesStep(102, 100);
+
+    // Reject self-profiling
+    {
+        ProfConfigWire selfCfg{};
+        selfCfg.pid = backend.CurrentProcessId();
+        uint32_t outPid = 0;
+        std::string err;
+        CHECK(!prof.Start(selfCfg, outPid, err));
+    }
+
+    ProfConfigWire startCfg{};
+    startCfg.pid = 0;
+    startCfg.exePath = "test_host.exe";
+    startCfg.sampleRateHz = 500;
+    startCfg.stackBytesPerSample = 64;
+    startCfg.sourceFlags = kProfSourceTimer | kProfSourceOffCpu;
+
+    uint32_t launchedPid = 0;
+    std::string err;
+    CHECK(prof.Start(startCfg, launchedPid, err));
+    CHECK(launchedPid == 555);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    backend.SetMockThreadCyclesStep(102, 0); // WaitThread now blocks (0 cycles delta)
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    // Monitor-mode GetModules, GetThreads, ReadMemory all work without DEBUG_PROCESS
+    std::vector<ModuleInfo> mods;
+    std::vector<ProfThreadWire> threads;
+    std::vector<uint8_t> mem;
+    CHECK(prof.GetModules(555, mods) && mods.size() == 1 && mods[0].dllName == "fake_d3d12.dll");
+    CHECK(prof.GetThreads(555, threads) && threads.size() == 2);
+    CHECK(prof.ReadMemory(555, 0xA00000ULL, 4, mem) && mem.size() == 4 && mem[0] == 0xAA);
+
+    uint64_t total = 0, dropped = 0;
+    CHECK(prof.Stop(555, true, total, dropped));
+    CHECK(total >= 10 && dropped == 0);
+    // Strict suspend/resume balance guarantee
+    CHECK(backend.GetSuspendCount(101) == 0);
+    CHECK(backend.GetSuspendCount(102) == 0);
+
+    std::lock_guard<std::mutex> lk(evMtx);
+    CHECK(!seenMods.empty() && seenMods[0].dllName == "fake_d3d12.dll");
+    CHECK(seenSamples.size() == total);
+
+    bool sawActiveOnCpu = false;
+    bool sawWaitOffCpu = false;
+    bool sawArm64EcRegsAndStack = false;
+    for (const auto& s : seenSamples) {
+        if (s.tid == 101 && (s.flags & kProfSampleOffCpu) == 0) {
+            sawActiveOnCpu = true;
+            if (s.codeKind == static_cast<uint8_t>(CodeKind::Arm64EC) &&
+                s.regs.x87Low[0] == 0xCAFEBABE11223344ULL &&
+                s.stackBytes.size() >= 4 && s.stackBytes[0] == 0xAA) {
+                sawArm64EcRegsAndStack = true;
+            }
+        }
+        if (s.tid == 102 && (s.flags & kProfSampleOffCpu) != 0) {
+            sawWaitOffCpu = true;
+        }
+    }
+    CHECK(sawActiveOnCpu);
+    CHECK(sawArm64EcRegsAndStack);
+    CHECK(sawWaitOffCpu);
+    CHECK(seenStatuses.size() >= 2);
+    CHECK(seenStatuses.front().state == ProfStatusState::Running);
+    CHECK(seenStatuses.back().state == ProfStatusState::Stopped);
+}
+
 
 int main() {
     struct TestCase {
@@ -4233,6 +4422,8 @@ int main() {
         {"Profiler: valkprof-v1 flame trie ordering & timeline span coalescing (§8)", TestProfiler_ValkProfFlameTrieAndTimelineCoalescing},
         {"Profiler: classifier by host machine, .so.N/full-path names, wait reasons below the scheduler (§8)",
          TestProfiler_ClassifierSelectionSoNamesAndWaitReasons},
+        {"Profiler: Protocol v5 wire round-trip, ProfilerSessionT sampling, suspend balance & off-CPU (§8)",
+         TestProfiler_SessionSamplingSuspendBalanceAndBatching},
     };
 
     int passed = 0;

@@ -10,7 +10,7 @@
 namespace wdbg {
 
 constexpr uint32_t kWireMagic = 0x57444247u; // "WDBG"
-constexpr uint32_t kProtocolVersion = 4;  // v4: X64Regs x87/MM block (ARM64EC lr,x6..x17), ModuleInfo code map
+constexpr uint32_t kProtocolVersion = 5;  // v5: ValkyrieProf monitor-mode RPCs & batched sample events
 constexpr const char* kValkyrieVersion = "1.0.14";
 
 enum class DiagLevel : uint8_t {
@@ -69,8 +69,12 @@ enum class MsgType : uint16_t {
     StepRange = 15,
     Detach = 16,
     ListProcesses = 17,
+    ProfModules = 18,
+    ProfThreads = 19,
+    ProfStart = 20,
+    ProfStop = 21,
 
-    // Async Events (Agent -> Adapter, seq = 0)
+    // Async Events (Agent -> Adapter/Profiler, seq = 0)
     EvtModuleLoad = 100,
     EvtModuleUnload = 101,
     EvtStopped = 102,
@@ -79,6 +83,9 @@ enum class MsgType : uint16_t {
     EvtProcessExit = 105,
     EvtOutput = 106,
     EvtDiagLog = 107,
+    EvtProfSamples = 108,
+    EvtProfStatus = 109,
+    EvtProfModules = 110,
 };
 
 inline const char* MsgTypeName(MsgType t) {
@@ -100,6 +107,10 @@ inline const char* MsgTypeName(MsgType t) {
     case MsgType::StepRange: return "StepRange";
     case MsgType::Detach: return "Detach";
     case MsgType::ListProcesses: return "ListProcesses";
+    case MsgType::ProfModules: return "ProfModules";
+    case MsgType::ProfThreads: return "ProfThreads";
+    case MsgType::ProfStart: return "ProfStart";
+    case MsgType::ProfStop: return "ProfStop";
     case MsgType::EvtModuleLoad: return "EvtModuleLoad";
     case MsgType::EvtModuleUnload: return "EvtModuleUnload";
     case MsgType::EvtStopped: return "EvtStopped";
@@ -108,6 +119,9 @@ inline const char* MsgTypeName(MsgType t) {
     case MsgType::EvtProcessExit: return "EvtProcessExit";
     case MsgType::EvtOutput: return "EvtOutput";
     case MsgType::EvtDiagLog: return "EvtDiagLog";
+    case MsgType::EvtProfSamples: return "EvtProfSamples";
+    case MsgType::EvtProfStatus: return "EvtProfStatus";
+    case MsgType::EvtProfModules: return "EvtProfModules";
     default: return "Unknown";
     }
 }
@@ -182,6 +196,82 @@ struct StoppedInfo {
     X64Regs regs{};
 };
 
+// -----------------------------------------------------------------------------
+// Protocol v5: ValkyrieProf Monitor-Mode Profiling Wire Types (HANDOFF §8.3, §8.8)
+// -----------------------------------------------------------------------------
+constexpr uint32_t kProfSourceTimer = 1u << 0;
+constexpr uint32_t kProfSourceEtw = 1u << 1;
+constexpr uint32_t kProfSourceOffCpu = 1u << 2;
+constexpr uint32_t kProfFlagFollowChildren = 1u << 3;
+constexpr uint32_t kProfFlagKillOnStop = 1u << 4;
+
+constexpr uint8_t kProfSampleOffCpu = 1u << 0;
+constexpr uint8_t kProfSampleHasRegs = 1u << 1;
+
+constexpr uint32_t kMaxProfStackBytes = 65536u;
+constexpr uint16_t kMaxProfCounters = 64u;
+constexpr uint32_t kMaxProfSamplesPerBatch = 4096u;
+
+enum class ProfStatusState : uint8_t {
+    Stopped = 0,
+    Running = 1,
+    Error = 2,
+    Exited = 3,
+};
+
+struct ProfConfigWire {
+    uint32_t pid = 0;               // 0 = launch exePath in monitor mode; >0 = attach to existing pid
+    std::string exePath;
+    std::string args;
+    std::string cwd;
+    uint32_t sampleRateHz = 1000;
+    uint32_t stackBytesPerSample = 4096;
+    uint32_t sourceFlags = kProfSourceTimer | kProfSourceOffCpu;
+    uint32_t maxDurationMs = 0;     // 0 = until ProfStop or target exits
+    std::vector<uint16_t> counterIds;
+};
+
+struct ProfThreadWire {
+    uint32_t pid = 0;
+    uint32_t tid = 0;
+    uint32_t unixTid = 0;
+    uint64_t stackBase = 0;
+    uint64_t stackLimit = 0;
+    std::string name;
+};
+
+struct ProfCounterWire {
+    uint16_t counterId = 0;
+    uint64_t value = 0;
+};
+
+struct ProfSampleWire {
+    uint64_t timestampNs = 0;
+    uint64_t weightNs = 1000000;
+    uint32_t pid = 0;
+    uint32_t tid = 0;
+    uint32_t unixTid = 0;
+    uint16_t cpu = 0;
+    uint8_t cpuCluster = 0;
+    uint8_t source = 0;
+    uint8_t codeKind = 0;
+    uint8_t flags = 0;
+    std::string waitReason;
+    X64Regs regs{};                 // Full register context (x64 + ARM64EC x87/MM block)
+    uint64_t stackBaseVa = 0;
+    std::vector<uint8_t> stackBytes;
+    std::vector<ProfCounterWire> counters;
+};
+
+struct ProfStatusWire {
+    ProfStatusState state = ProfStatusState::Stopped;
+    uint32_t pid = 0;
+    uint32_t exitCode = 0;
+    uint64_t totalSamples = 0;
+    uint64_t droppedSamples = 0;
+    std::string message;
+};
+
 // Simple little-endian binary writer/reader helpers
 class ByteWriter {
 public:
@@ -218,6 +308,66 @@ public:
             WriteU32(r.length);
             WriteU8(static_cast<uint8_t>(r.kind));
         }
+    }
+
+    void WriteProfConfig(const ProfConfigWire& cfg) {
+        WriteU32(cfg.pid);
+        WriteString(cfg.exePath);
+        WriteString(cfg.args);
+        WriteString(cfg.cwd);
+        WriteU32(cfg.sampleRateHz);
+        WriteU32(cfg.stackBytesPerSample);
+        WriteU32(cfg.sourceFlags);
+        WriteU32(cfg.maxDurationMs);
+        WriteU32(static_cast<uint32_t>(cfg.counterIds.size()));
+        for (uint16_t id : cfg.counterIds) {
+            WriteU16(id);
+        }
+    }
+
+    void WriteProfThread(const ProfThreadWire& t) {
+        WriteU32(t.pid);
+        WriteU32(t.tid);
+        WriteU32(t.unixTid);
+        WriteU64(t.stackBase);
+        WriteU64(t.stackLimit);
+        WriteString(t.name);
+    }
+
+    void WriteProfSample(const ProfSampleWire& s) {
+        WriteU64(s.timestampNs);
+        WriteU64(s.weightNs);
+        WriteU32(s.pid);
+        WriteU32(s.tid);
+        WriteU32(s.unixTid);
+        WriteU16(s.cpu);
+        WriteU8(s.cpuCluster);
+        WriteU8(s.source);
+        WriteU8(s.codeKind);
+        WriteU8(s.flags);
+        WriteString(s.waitReason);
+        if (s.flags & kProfSampleHasRegs) {
+            WriteBytes(&s.regs, sizeof(s.regs));
+        }
+        WriteU64(s.stackBaseVa);
+        WriteU32(static_cast<uint32_t>(s.stackBytes.size()));
+        if (!s.stackBytes.empty()) {
+            WriteBytes(s.stackBytes.data(), s.stackBytes.size());
+        }
+        WriteU16(static_cast<uint16_t>(s.counters.size()));
+        for (const auto& c : s.counters) {
+            WriteU16(c.counterId);
+            WriteU64(c.value);
+        }
+    }
+
+    void WriteProfStatus(const ProfStatusWire& st) {
+        WriteU8(static_cast<uint8_t>(st.state));
+        WriteU32(st.pid);
+        WriteU32(st.exitCode);
+        WriteU64(st.totalSamples);
+        WriteU64(st.droppedSamples);
+        WriteString(st.message);
     }
 
     const std::vector<uint8_t>& Data() const { return m_buf; }
@@ -275,6 +425,63 @@ public:
             if (!ReadU32(r.rva) || !ReadU32(r.length) || !ReadU8(kind) || kind > 2) return false;
             r.kind = static_cast<CodeKind>(kind);
         }
+        return true;
+    }
+
+    bool ReadProfConfig(ProfConfigWire& cfg) {
+        uint32_t counterCount = 0;
+        if (!ReadU32(cfg.pid) || !ReadString(cfg.exePath) || !ReadString(cfg.args) || !ReadString(cfg.cwd) ||
+            !ReadU32(cfg.sampleRateHz) || !ReadU32(cfg.stackBytesPerSample) || !ReadU32(cfg.sourceFlags) ||
+            !ReadU32(cfg.maxDurationMs) || !ReadU32(counterCount) || counterCount > kMaxProfCounters) {
+            return false;
+        }
+        cfg.counterIds.resize(counterCount);
+        for (uint32_t i = 0; i < counterCount; ++i) {
+            if (!ReadU16(cfg.counterIds[i])) return false;
+        }
+        return true;
+    }
+
+    bool ReadProfThread(ProfThreadWire& t) {
+        return ReadU32(t.pid) && ReadU32(t.tid) && ReadU32(t.unixTid) &&
+               ReadU64(t.stackBase) && ReadU64(t.stackLimit) && ReadString(t.name);
+    }
+
+    bool ReadProfSample(ProfSampleWire& s) {
+        if (!ReadU64(s.timestampNs) || !ReadU64(s.weightNs) || !ReadU32(s.pid) || !ReadU32(s.tid) ||
+            !ReadU32(s.unixTid) || !ReadU16(s.cpu) || !ReadU8(s.cpuCluster) || !ReadU8(s.source) ||
+            !ReadU8(s.codeKind) || !ReadU8(s.flags) || !ReadString(s.waitReason)) {
+            return false;
+        }
+        if (s.flags & kProfSampleHasRegs) {
+            if (!ReadBytes(&s.regs, sizeof(s.regs))) return false;
+        } else {
+            std::memset(&s.regs, 0, sizeof(s.regs));
+        }
+        uint32_t stackLen = 0;
+        if (!ReadU64(s.stackBaseVa) || !ReadU32(stackLen) || stackLen > kMaxProfStackBytes || stackLen > Remaining()) {
+            return false;
+        }
+        s.stackBytes.resize(stackLen);
+        if (stackLen > 0 && !ReadBytes(s.stackBytes.data(), stackLen)) return false;
+
+        uint16_t cnt = 0;
+        if (!ReadU16(cnt) || cnt > kMaxProfCounters) return false;
+        s.counters.resize(cnt);
+        for (uint16_t i = 0; i < cnt; ++i) {
+            if (!ReadU16(s.counters[i].counterId) || !ReadU64(s.counters[i].value)) return false;
+        }
+        return true;
+    }
+
+    bool ReadProfStatus(ProfStatusWire& st) {
+        uint8_t stateRaw = 0;
+        if (!ReadU8(stateRaw) || stateRaw > static_cast<uint8_t>(ProfStatusState::Exited) ||
+            !ReadU32(st.pid) || !ReadU32(st.exitCode) || !ReadU64(st.totalSamples) ||
+            !ReadU64(st.droppedSamples) || !ReadString(st.message)) {
+            return false;
+        }
+        st.state = static_cast<ProfStatusState>(stateRaw);
         return true;
     }
 

@@ -10,6 +10,8 @@ add_executable(ValkAgent
     pe_inspector.cpp
     debug_session.hpp
     debug_session.inl
+    profiler_session.hpp
+    profiler_session.inl
     tcp_server.hpp
     tcp_server.cpp
     ValkAgent_res.h

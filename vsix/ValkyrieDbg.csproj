@@ -54,6 +54,9 @@
       <DependentUpon>LaunchDialog.xaml</DependentUpon>
     </Compile>
     <Compile Include="ProfileHeatMargin.cs" />
+    <Compile Include="ProfileTargetDialog.xaml.cs">
+      <DependentUpon>ProfileTargetDialog.xaml</DependentUpon>
+    </Compile>
     <Compile Include="ProfilerModel.cs" />
     <Compile Include="ProfilerToolWindow.cs" />
     <Compile Include="ProfilerToolWindowControl.xaml.cs">
@@ -67,6 +70,10 @@
 
   <ItemGroup>
     <Page Include="LaunchDialog.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="ProfileTargetDialog.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>

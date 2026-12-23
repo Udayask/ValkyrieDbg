@@ -1,4 +1,5 @@
 #include "aggregate.hpp"
+#include "capture_agent.hpp"
 #include "classify.hpp"
 #include "dia_symbols.hpp"
 #include "export_summary.hpp"
@@ -6,10 +7,12 @@
 #include "profile_model.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -150,14 +153,55 @@ wdbg::prof::ProfileSessionData MakeSyntheticDemoSession() {
 }
 
 void PrintUsage() {
-    std::printf("Usage: valk_prof.exe <command> [options]\n"
-                "Commands:\n"
-                "  report --synthetic [--json]               Print hotspot & EC breakdown summary\n"
-                "  export --synthetic --out <file.valkprof.json>  Export native valkprof-v1 JSON for VS ValkyrieProf\n"
-                "Options:\n"
-                "  --arm64ec   Use the ARM64 host rules (EC thunks, FEX JIT, Wine unix, GPU driver) even when the\n"
-                "              capture doesn't say it ran on an ARM64 host (they are chosen from agent_info otherwise)\n"
-                "  record ...                                (Requires Protocol v5 freeze; see HANDOFF §8.8)\n");
+    std::printf(
+        "Usage: valk_prof.exe <command> [options]\n"
+        "Commands:\n"
+        "  record [options]                              Live monitor-mode capture via ValkAgent (Protocol v5)\n"
+        "    --program <exe>                             Launch executable in monitor mode (no debugger)\n"
+        "    --args \"<arguments>\"                        Command-line arguments for --program\n"
+        "    --cwd <dir>                                 Working directory for --program\n"
+        "    --pid <pid>                                 Attach to running PID in monitor mode\n"
+        "    --host <ip>                                 Agent host (default 127.0.0.1)\n"
+        "    --port <port>                               Agent port (default 47110; 0 = ephemeral with auto-start)\n"
+        "    --auto-start-agent                          Auto-launch local ValkAgent.exe --console --quiet\n"
+        "    --agent-path <exe>                          Explicit ValkAgent.exe path\n"
+        "    --rate <hz>                                 Sampling rate in Hz (default 1000)\n"
+        "    --duration <ms>                             Max capture duration in ms (0 = until exit for --program)\n"
+        "    --stack-bytes <n>                           Stack bytes per sample for unwinding (default 4096)\n"
+        "    --symbol-path <dir>                         PDB search directory (repeatable or ';'-separated)\n"
+        "    --out <file.valkprof.json>                  Write native valkprof-v1 JSON for VS ValkyrieProf\n"
+        "    --summary-json <file.json>                  Also write compact summary JSON\n"
+        "    --json                                      Print summary JSON to stdout\n"
+        "    --quiet                                     Suppress stderr progress output\n"
+        "  report --synthetic [--json]                   Print synthetic demo hotspot & EC summary\n"
+        "  export --synthetic --out <file.valkprof.json> Export synthetic demo valkprof-v1 JSON\n"
+        "Options:\n"
+        "  --arm64ec   Force ARM64 host classifier rules (EC thunks, FEX JIT, Wine unix, GPU driver)\n");
+}
+
+void AppendSplitPaths(const std::string& raw, std::vector<std::string>& out) {
+    size_t start = 0;
+    while (start < raw.size()) {
+        size_t sep = raw.find(';', start);
+        if (sep == std::string::npos) sep = raw.size();
+        std::string item = raw.substr(start, sep - start);
+        while (!item.empty() && (item.front() == ' ' || item.front() == '\t')) item.erase(item.begin());
+        while (!item.empty() && (item.back() == ' ' || item.back() == '\t')) item.pop_back();
+        if (!item.empty()) out.push_back(std::move(item));
+        start = sep + 1;
+    }
+}
+
+bool WriteTextFile(const std::string& path, const std::string& content) {
+    std::error_code ec;
+    auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return static_cast<bool>(ofs);
 }
 
 } // namespace
@@ -177,12 +221,44 @@ int main(int argc, char** argv) {
     bool asJson = false;
     bool forceArm64Ec = false;
     std::string outPath;
+    std::string summaryJsonPath;
+    wdbg::prof::AgentCaptureConfig cap{};
+
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--synthetic") == 0) synthetic = true;
         else if (std::strcmp(argv[i], "--json") == 0) asJson = true;
         else if (std::strcmp(argv[i], "--arm64ec") == 0) forceArm64Ec = true;
+        else if (std::strcmp(argv[i], "--auto-start-agent") == 0) cap.autoStartAgent = true;
+        else if (std::strcmp(argv[i], "--quiet") == 0) cap.quiet = true;
+        else if (std::strcmp(argv[i], "--no-kill") == 0) cap.killOnStop = false;
         else if ((std::strcmp(argv[i], "--out") == 0 || std::strcmp(argv[i], "--valkprof") == 0) && i + 1 < argc) {
             outPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--summary-json") == 0 && i + 1 < argc) {
+            summaryJsonPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--program") == 0 && i + 1 < argc) {
+            cap.program = argv[++i];
+        } else if (std::strcmp(argv[i], "--args") == 0 && i + 1 < argc) {
+            cap.args = argv[++i];
+        } else if (std::strcmp(argv[i], "--cwd") == 0 && i + 1 < argc) {
+            cap.cwd = argv[++i];
+        } else if (std::strcmp(argv[i], "--pid") == 0 && i + 1 < argc) {
+            cap.pid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            cap.host = argv[++i];
+        } else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            cap.port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--agent-path") == 0 && i + 1 < argc) {
+            cap.agentPath = argv[++i];
+        } else if (std::strcmp(argv[i], "--rate") == 0 && i + 1 < argc) {
+            cap.sampleRateHz = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--duration") == 0 && i + 1 < argc) {
+            cap.maxDurationMs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--stack-bytes") == 0 && i + 1 < argc) {
+            cap.stackBytesPerSample = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
+        } else if (std::strcmp(argv[i], "--symbol-path") == 0 && i + 1 < argc) {
+            AppendSplitPaths(argv[++i], cap.symbolPaths);
+        } else if (std::strcmp(argv[i], "--stop-file") == 0 && i + 1 < argc) {
+            cap.stopFile = argv[++i];
         }
     }
 
@@ -210,19 +286,58 @@ int main(int argc, char** argv) {
         auto sess = MakeSyntheticDemoSession();
         auto cls = makeClassifier(sess);
         std::string s = wdbg::prof::ExportValkProfJson(sess, &cls).Dump();
-        std::ofstream ofs(outPath, std::ios::binary);
-        if (!ofs) {
+        if (!WriteTextFile(outPath, s)) {
             std::fprintf(stderr, "error: could not open %s for writing\n", outPath.c_str());
             return 1;
         }
-        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
         std::printf("Wrote ValkyrieProf JSON (%zu bytes) -> %s\n", s.size(), outPath.c_str());
         return 0;
     }
 
     if (cmd == "record") {
-        std::fprintf(stderr, "valk_prof record: live agent capture awaits Protocol v5 freeze after Phase 0 spikes (HANDOFF §8.7-8.8).\n");
-        return 2;
+        wdbg::prof::ProfileSessionData sess{};
+        std::string err;
+        wdbg::prof::AgentCaptureImporter importer(cap);
+        if (!importer.Import(sess, err)) {
+            std::fprintf(stderr, "valk_prof record failed: %s\n", err.c_str());
+            return 1;
+        }
+
+        auto cls = makeClassifier(sess);
+        auto rep = wdbg::prof::AggregateProfile(sess, &cls);
+
+        if (!outPath.empty()) {
+            std::string jsonStr = wdbg::prof::ExportValkProfJson(sess, &cls).Dump();
+            if (!WriteTextFile(outPath, jsonStr)) {
+                std::fprintf(stderr, "error: could not open %s for writing\n", outPath.c_str());
+                return 1;
+            }
+            if (!cap.quiet) {
+                std::fprintf(stderr, "[valk_prof] wrote %zu samples (%llu on-CPU, %llu off-CPU) -> %s (%zu bytes)\n",
+                             sess.samples.size(),
+                             static_cast<unsigned long long>(rep.onCpuSamples),
+                             static_cast<unsigned long long>(rep.offCpuSamples),
+                             outPath.c_str(), jsonStr.size());
+            }
+        }
+
+        if (!summaryJsonPath.empty()) {
+            std::string sumStr = wdbg::prof::ExportSummaryJson(sess, rep).Dump();
+            if (!WriteTextFile(summaryJsonPath, sumStr)) {
+                std::fprintf(stderr, "error: could not open %s for writing\n", summaryJsonPath.c_str());
+                return 1;
+            }
+        }
+
+        if (asJson) {
+            std::string s = wdbg::prof::ExportSummaryJson(sess, rep).Dump();
+            std::fwrite(s.data(), 1, s.size(), stdout);
+            std::fputc('\n', stdout);
+        } else if (outPath.empty() || !cap.quiet) {
+            std::string s = wdbg::prof::ExportSummaryText(sess, rep);
+            std::fwrite(s.data(), 1, s.size(), stdout);
+        }
+        return 0;
     }
 
     PrintUsage();

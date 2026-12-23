@@ -3,6 +3,7 @@
 #include "agent_host_info.hpp"
 #include "ValkAgent_res.h"
 #include "debug_session.hpp"
+#include "profiler_session.hpp"
 #include "tcp_server.hpp"
 #include "win32_process_backend.hpp"
 
@@ -128,10 +129,12 @@ class AgentWindow {
 public:
     using Traits = WinX64AgentTraits;
     using Session = DebugSessionT<Traits>;
+    using Profiler = ProfilerSessionT<Traits>;
     using Server = TcpServerT<Traits>;
 
     explicit AgentWindow(uint16_t port)
         : m_session([this](MsgType type, const std::vector<uint8_t>& payload) { OnSessionEvent(type, payload); }),
+          m_profiler([this](MsgType type, const std::vector<uint8_t>& payload) { OnProfilerEvent(type, payload); }),
           m_port(port) {
         m_host = QueryAgentHostInfo();
         m_hostLine = AgentHostDisplayLine(m_host);
@@ -149,6 +152,11 @@ private:
         m_model.OnEvent(type, payload); // debug thread: decode + brief lock + PostMessage, never blocks
     }
 
+    void OnProfilerEvent(MsgType type, const std::vector<uint8_t>& payload) {
+        std::lock_guard<std::mutex> lk(m_serverMtx);
+        if (m_server) m_server->SendEvent(type, payload);
+    }
+
     void Poke() {
         if (m_hwnd && !m_refreshPosted.exchange(true)) PostMessageW(m_hwnd, WM_APP_REFRESH, 0, 0);
     }
@@ -156,7 +164,7 @@ private:
     void ServerLoop() {
         while (!m_quit) {
             {
-                auto server = std::make_unique<Server>(m_port.load(), m_session);
+                auto server = std::make_unique<Server>(m_port.load(), m_session, &m_profiler);
                 server->SetObserver([this](const ServerNote& n) { m_model.OnServerNote(n); });
                 {
                     std::lock_guard<std::mutex> lk(m_serverMtx);
@@ -258,6 +266,7 @@ private:
 
     AgentStatusModel m_model; // before m_session: the sink feeds it
     Session m_session;
+    Profiler m_profiler;
     AgentHostInfo m_host;
     std::string m_hostLine;
 
@@ -807,6 +816,7 @@ int AgentWindow::Run(HINSTANCE inst, uint16_t iniPort, bool portFromArgs) {
     m_hwnd = nullptr; // no more PostMessage to a dead window
     StopServerThread();
     if (m_actionThread.joinable()) m_actionThread.join();
+    m_profiler.OnClientDisconnected();
     m_session.Stop();
     return 0;
 }

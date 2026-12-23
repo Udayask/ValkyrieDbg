@@ -2,6 +2,7 @@
 
 #include "agent_status_model.hpp"
 #include "debug_session.hpp"
+#include "profiler_session.hpp"
 #include "wire_protocol.hpp"
 
 #include <atomic>
@@ -17,8 +18,9 @@ template <AgentTraits Traits>
 class TcpServerT {
 public:
     using Session = DebugSessionT<Traits>;
+    using ProfilerSession = ProfilerSessionT<Traits>;
 
-    TcpServerT(uint16_t port, Session& session);
+    TcpServerT(uint16_t port, Session& session, ProfilerSession* profiler = nullptr);
     ~TcpServerT();
 
     bool Run();
@@ -41,6 +43,7 @@ private:
 
     uint16_t m_port;
     Session& m_session;
+    ProfilerSession* m_profiler = nullptr;
     std::atomic<bool> m_stop{false};
 
     SOCKET m_listenSock = INVALID_SOCKET;

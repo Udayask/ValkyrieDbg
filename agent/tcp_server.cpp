@@ -11,7 +11,8 @@
 namespace wdbg {
 
 template <AgentTraits Traits>
-TcpServerT<Traits>::TcpServerT(uint16_t port, Session& session) : m_port(port), m_session(session) {}
+TcpServerT<Traits>::TcpServerT(uint16_t port, Session& session, ProfilerSession* profiler)
+    : m_port(port), m_session(session), m_profiler(profiler) {}
 
 template <AgentTraits Traits>
 TcpServerT<Traits>::~TcpServerT() {
@@ -185,6 +186,9 @@ void TcpServerT<Traits>::HandleClient(SOCKET clientSock) {
     }
     closesocket(clientSock);
     m_session.OnClientDisconnected();
+    if (m_profiler) {
+        m_profiler->OnClientDisconnected();
+    }
 }
 
 template <AgentTraits Traits>
@@ -338,8 +342,13 @@ void TcpServerT<Traits>::DispatchRequest(SOCKET clientSock, const FrameHeader& h
         uint64_t addr = 0;
         uint32_t size = 0;
         std::vector<uint8_t> data;
-        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && r.ReadU32(size) &&
-                  m_session.ReadMemory(pid, addr, size, data);
+        bool ok = r.ReadU32(pid) && r.ReadU64(addr) && r.ReadU32(size);
+        if (ok) {
+            ok = m_session.ReadMemory(pid, addr, size, data);
+            if (!ok && m_profiler) {
+                ok = m_profiler->ReadMemory(pid, addr, size, data);
+            }
+        }
         w.WriteU32(ok ? 0u : 1u);
         w.WriteU32(static_cast<uint32_t>(data.size()));
         if (!data.empty()) {
@@ -431,6 +440,66 @@ void TcpServerT<Traits>::DispatchRequest(SOCKET clientSock, const FrameHeader& h
             w.WriteU32(p.parentPid);
             w.WriteString(p.exeName);
         }
+        break;
+    }
+
+    case MsgType::ProfModules: {
+        uint32_t pid = 0;
+        std::vector<ModuleInfo> mods;
+        bool ok = r.ReadU32(pid) && m_profiler && m_profiler->GetModules(pid, mods);
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU32(static_cast<uint32_t>(mods.size()));
+        for (const auto& m : mods) {
+            w.WriteModuleInfo(m);
+        }
+        break;
+    }
+
+    case MsgType::ProfThreads: {
+        uint32_t pid = 0;
+        std::vector<ProfThreadWire> threads;
+        bool ok = r.ReadU32(pid) && m_profiler && m_profiler->GetThreads(pid, threads);
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU32(static_cast<uint32_t>(threads.size()));
+        for (const auto& t : threads) {
+            w.WriteProfThread(t);
+        }
+        break;
+    }
+
+    case MsgType::ProfStart: {
+        ProfConfigWire cfg{};
+        uint32_t targetPid = 0;
+        std::string err;
+        bool ok = r.ReadProfConfig(cfg);
+        if (!ok) {
+            err = "Malformed ProfStart payload";
+        } else if (!m_profiler) {
+            ok = false;
+            err = "Profiler session unavailable";
+        } else {
+            ok = m_profiler->Start(cfg, targetPid, err);
+        }
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU32(targetPid);
+        w.WriteString(err);
+        break;
+    }
+
+    case MsgType::ProfStop: {
+        uint32_t pid = 0;
+        uint8_t terminateTarget = 0;
+        uint64_t totalSamples = 0, droppedSamples = 0;
+        bool ok = r.ReadU32(pid);
+        r.ReadU8(terminateTarget); // optional (defaults to 0)
+        if (ok && m_profiler) {
+            ok = m_profiler->Stop(pid, terminateTarget != 0, totalSamples, droppedSamples);
+        } else {
+            ok = false;
+        }
+        w.WriteU32(ok ? 0u : 1u);
+        w.WriteU64(totalSamples);
+        w.WriteU64(droppedSamples);
         break;
     }
 

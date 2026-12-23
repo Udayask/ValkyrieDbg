@@ -31,6 +31,7 @@ REL_DIR = os.path.join(ROOT, "build", "bin", "Release")
 OPT_DIR = os.path.join(ROOT, "build", "bin", "RelWithDebInfo")
 ADAPTER_EXE = os.path.join(REL_DIR, "dbg_adapter.exe")
 AGENT_EXE = os.path.join(REL_DIR, "ValkAgent.exe")
+VALK_PROF_EXE = os.path.join(REL_DIR, "valk_prof.exe")
 
 TEST_HOST_EXE = os.path.join(DBG_DIR, "test_host.exe")
 TEST_LAUNCHER_EXE = os.path.join(DBG_DIR, "test_launcher.exe")
@@ -3072,6 +3073,127 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay(fastmcp=False):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _tc196_run_valk_prof_live(wine=False):
+    """§8.6: Live Protocol v5 monitor-mode profiling (hot 3:1 ratio + line heat + flame graph, wait >=80% off-CPU,
+    and clean --stop-file early stop on local Windows)."""
+    tmp_dir = tempfile.mkdtemp(prefix="valk_prof_e2e_")
+    wine_proc = None
+    try:
+        if wine:
+            port = _port()
+            wine_proc = wine_target.start_agent(port)
+            if not wine_target.IS_ANDROID:
+                time.sleep(1.5)  # WSL: give wine time to bind (Android start_agent waits for LISTEN itself)
+            prog = f"{WINE_DBG_WIN}\\test_host.exe"
+            cwd = WINE_DBG_WIN
+            conn_args = ["--host", "127.0.0.1", "--port", str(port)]
+        else:
+            prog = TEST_HOST_EXE
+            cwd = DBG_DIR
+            conn_args = ["--auto-start-agent", "--port", "0"]
+
+        # 1. Hot workload: ProfHotA vs ProfHotB (~3:1) + source line heat on PROF_HOT_A_LINE
+        hot_out = os.path.join(tmp_dir, "hot.valkprof.json")
+        hot_sum = os.path.join(tmp_dir, "hot_sum.json")
+        cmd_hot = [
+            VALK_PROF_EXE, "record", *conn_args,
+            "--program", prog,
+            "--args", "--prof hot --prof-ms 1500",
+            "--cwd", cwd,
+            "--symbol-path", DBG_DIR,
+            "--rate", "1000",
+            "--out", hot_out,
+            "--summary-json", hot_sum,
+            "--quiet",
+        ]
+        res = subprocess.run(cmd_hot, capture_output=True, text=True, timeout=45)
+        assert res.returncode == 0, f"valk_prof hot failed ({res.returncode}): {res.stderr}\n{res.stdout}"
+        assert os.path.isfile(hot_out), "hot.valkprof.json not written"
+
+        doc = json.load(open(hot_out, encoding="utf-8"))
+        assert doc["schema"] == "valkprof-v1", doc.get("schema")
+        meta = doc["meta"]
+        assert meta["onCpuSamples"] >= 30, f"Too few on-CPU samples: {meta}"
+
+        hotspots = doc["hotspots"]
+        hot_a = next((h for h in hotspots if "ProfHotA" in h["function"]), None)
+        hot_b = next((h for h in hotspots if "ProfHotB" in h["function"]), None)
+        assert hot_a is not None and hot_b is not None, f"Missing ProfHotA/ProfHotB in {[h['key'] for h in hotspots[:8]]}"
+        ratio_a = hot_a["selfPct"] / max(1e-6, hot_a["selfPct"] + hot_b["selfPct"])
+        lo, hi = (0.52, 0.92) if wine else (0.58, 0.90)
+        assert lo <= ratio_a <= hi, f"ProfHotA share {ratio_a:.3f} outside [{lo},{hi}] (A={hot_a['selfPct']:.1f}%, B={hot_b['selfPct']:.1f}%)"
+
+        # Source line heat must attribute to fake_d3d12.cpp near PROF_HOT_A_LINE
+        expected_hot_a_line = find_line(FAKE_D3D12_CPP, "PROF_HOT_A_LINE")
+        d3d_heat = [fh for fh in doc.get("lineHeat", []) if fh["file"].lower().endswith("fake_d3d12.cpp")]
+        assert d3d_heat, f"No lineHeat for fake_d3d12.cpp: {[fh['file'] for fh in doc.get('lineHeat', [])]}"
+        hot_lines = [entry["line"] for entry in d3d_heat[0]["lines"]]
+        assert any(abs(ln - expected_hot_a_line) <= 3 for ln in hot_lines), \
+            f"Expected line near {expected_hot_a_line} in fake_d3d12.cpp heat, got {hot_lines}"
+
+        # Unwound flameGraph root must have children
+        fg = doc.get("flameGraph", {})
+        assert fg.get("children"), f"Empty flameGraph: {fg}"
+
+        # 2. Wait workload: ProfWaiter (>=80% off-CPU on Windows, >=70% on Wine)
+        wait_out = os.path.join(tmp_dir, "wait.valkprof.json")
+        cmd_wait = [
+            VALK_PROF_EXE, "record", *conn_args,
+            "--program", prog,
+            "--args", "--prof wait --prof-ms 1500",
+            "--cwd", cwd,
+            "--symbol-path", DBG_DIR,
+            "--rate", "1000",
+            "--out", wait_out,
+            "--quiet",
+        ]
+        res_w = subprocess.run(cmd_wait, capture_output=True, text=True, timeout=45)
+        assert res_w.returncode == 0, f"valk_prof wait failed ({res_w.returncode}): {res_w.stderr}\n{res_w.stdout}"
+        wdoc = json.load(open(wait_out, encoding="utf-8"))
+        wmeta = wdoc["meta"]
+        assert wmeta["totalSamples"] >= 30, f"Too few wait samples: {wmeta}"
+        off_ratio = wmeta["offCpuSamples"] / max(1, wmeta["totalSamples"])
+        min_off = 0.70 if wine else 0.80
+        assert off_ratio >= min_off, f"Expected off-CPU >= {min_off:.0%}, got {off_ratio:.1%} ({wmeta})"
+
+        # 3. Local-only check: --stop-file cleanly stops a long-running target and writes a valid profile
+        if not wine:
+            stop_out = os.path.join(tmp_dir, "early_stop.valkprof.json")
+            stop_flag = os.path.join(tmp_dir, "early_stop.stop")
+            p = subprocess.Popen(
+                [VALK_PROF_EXE, "record", "--auto-start-agent", "--port", "0",
+                 "--program", TEST_HOST_EXE, "--args", "--prof hot --prof-ms 15000",
+                 "--cwd", DBG_DIR, "--symbol-path", DBG_DIR,
+                 "--stop-file", stop_flag, "--out", stop_out, "--quiet"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                time.sleep(0.8)
+                open(stop_flag, "w").write("stop")
+                out_s, err_s = p.communicate(timeout=10)
+                assert p.returncode == 0, f"--stop-file capture failed ({p.returncode}): {err_s}\n{out_s}"
+                sdoc = json.load(open(stop_out, encoding="utf-8"))
+                assert sdoc["schema"] == "valkprof-v1" and sdoc["meta"]["totalSamples"] >= 10, sdoc["meta"]
+            finally:
+                if p.poll() is None:
+                    p.kill()
+    finally:
+        if wine_proc is not None:
+            try:
+                wine_proc.stop()
+            except Exception:
+                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def tc196_prof_live_windows():
+    _tc196_run_valk_prof_live(wine=False)
+
+
+def tc197_prof_live_wine():
+    _tc196_run_valk_prof_live(wine=True)
+
+
 EXTENDED_TESTS = [
     # Category 9: RelWithDebInfo (/O2)
     ("71. [/O2] Optimized launch + breakpoint in fake_d3d12_opt", tc71_opt_o2_launch_and_bp),
@@ -3217,4 +3339,8 @@ EXTENDED_TESTS = [
      lambda: tc193_mcp_agent_drives_session(wine=True)),
     ("195. [MCP §7.8 + P2] Auto-reports (adapter crash, B47 agent kill), env non-filing, run_to_line & replay_dap.py",
      tc195_mcp_fault_reporting_both_servers),
+    ("196. [Prof] valk_prof record hot (3:1 + line heat), wait (>=80% off-CPU) & --stop-file",
+     tc196_prof_live_windows),
+    ("197. [Wine 9.0] [Prof] valk_prof record hot (3:1 + line heat) & wait (off-CPU) on Wine",
+     tc197_prof_live_wine),
 ]

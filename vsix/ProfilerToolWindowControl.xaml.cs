@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -17,6 +20,8 @@ namespace ValkyrieDbg
     {
         private ValkProfDocument _doc;
         private ValkProfFlameNode _selectedFlameNode;
+        private System.Diagnostics.Process _activeRecordProc;
+        private string _activeStopFile;
 
         public ProfilerToolWindowControl()
         {
@@ -224,6 +229,170 @@ namespace ValkyrieDbg
             catch (Exception ex)
             {
                 MessageBox.Show($"Could not generate synthetic profile:\n{ex.Message}", "ValkyrieProf", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private async void BtnRecordTarget_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new ProfileTargetDialog();
+            if (Application.Current?.MainWindow != null)
+            {
+                dlg.Owner = Application.Current.MainWindow;
+            }
+            if (dlg.ShowDialog() != true || dlg.ResultConfig == null)
+            {
+                return;
+            }
+
+            var rcfg = dlg.ResultConfig;
+            var lcfg = LaunchConfig.Load();
+            string extDir = Path.GetDirectoryName(typeof(ValkyriePackage).Assembly.Location) ?? string.Empty;
+            string profExe = LaunchConfig.ResolveProfilerPath(extDir, lcfg.DevBinariesDir, out string profSource);
+            LaunchConfig.ResolveNativePaths(extDir, lcfg.DevBinariesDir, out _, out string agentExe, out _, out _);
+
+            if (!File.Exists(profExe))
+            {
+                MessageBox.Show($"Could not locate valk_prof.exe ({profExe}).", "ValkyrieProf", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            string profDir = Path.Combine(LaunchConfig.SettingsDir, "profiles");
+            Directory.CreateDirectory(profDir);
+            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
+            string outPath = Path.Combine(profDir, $"capture_{stamp}.valkprof.json");
+            string stopFile = outPath + ".stop";
+            try { if (File.Exists(stopFile)) File.Delete(stopFile); } catch { }
+            _activeStopFile = stopFile;
+
+            var args = new StringBuilder();
+            args.Append("record");
+            if (rcfg.AttachMode)
+            {
+                args.Append($" --pid {rcfg.AttachPid}");
+            }
+            else
+            {
+                args.Append($" --program \"{rcfg.Program}\"");
+                if (!string.IsNullOrWhiteSpace(rcfg.Arguments))
+                    args.Append($" --args \"{rcfg.Arguments.Replace("\"", "\\\"")}\"");
+                if (!string.IsNullOrWhiteSpace(rcfg.WorkingDirectory))
+                    args.Append($" --cwd \"{rcfg.WorkingDirectory}\"");
+            }
+
+            args.Append($" --host \"{rcfg.Host}\"");
+            args.Append($" --port {(rcfg.AutoStartAgent ? 0 : rcfg.Port)}");
+            if (rcfg.AutoStartAgent)
+            {
+                args.Append(" --auto-start-agent");
+                if (File.Exists(agentExe))
+                    args.Append($" --agent-path \"{agentExe}\"");
+            }
+            args.Append($" --rate {rcfg.SampleRateHz}");
+            if (rcfg.DurationMs > 0)
+                args.Append($" --duration {rcfg.DurationMs}");
+            if (!string.IsNullOrWhiteSpace(rcfg.SymbolPaths))
+                args.Append($" --symbol-path \"{rcfg.SymbolPaths}\"");
+            if (rcfg.ForceArm64Ec)
+                args.Append(" --arm64ec");
+            args.Append($" --stop-file \"{stopFile}\"");
+            args.Append($" --out \"{outPath}\"");
+
+            BtnRecordTarget.IsEnabled = false;
+            BtnStopRecord.IsEnabled = true;
+            BtnStopRecord.Visibility = Visibility.Visible;
+            TxtStatus.Text = $"Recording live profile via valk_prof.exe ({profSource})...";
+
+            try
+            {
+                var (exitCode, stderr) = await Task.Run(() =>
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = profExe,
+                        Arguments = args.ToString(),
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                    };
+                    var sbErr = new StringBuilder();
+                    using (var proc = System.Diagnostics.Process.Start(psi))
+                    {
+                        if (proc == null) return (-1, "Failed to start valk_prof.exe.");
+                        _activeRecordProc = proc;
+                        proc.ErrorDataReceived += (s, ev) =>
+                        {
+                            if (!string.IsNullOrEmpty(ev.Data))
+                            {
+                                sbErr.AppendLine(ev.Data);
+#pragma warning disable VSTHRD001, VSTHRD110
+                                Dispatcher.BeginInvoke(new Action(() => TxtStatus.Text = ev.Data));
+#pragma warning restore VSTHRD001, VSTHRD110
+                            }
+                        };
+                        proc.BeginErrorReadLine();
+                        _ = proc.StandardOutput.ReadToEnd();
+                        proc.WaitForExit();
+                        _activeRecordProc = null;
+                        return (proc.ExitCode, sbErr.ToString().Trim());
+                    }
+                });
+
+                if (exitCode == 0 && File.Exists(outPath))
+                {
+                    ValkyrieProfileStore.LoadFromFile(outPath);
+                    TxtStatus.Text = $"Live profile captured and loaded: {Path.GetFileName(outPath)}";
+                }
+                else
+                {
+                    TxtStatus.Text = $"Capture ended (code {exitCode}).";
+                    if (!string.IsNullOrWhiteSpace(stderr))
+                    {
+                        MessageBox.Show($"Live profile capture failed (exit {exitCode}):\n\n{stderr}",
+                            "ValkyrieProf", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                TxtStatus.Text = $"Capture error: {ex.Message}";
+                MessageBox.Show($"Live profile capture error:\n{ex.Message}", "ValkyrieProf", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                _activeRecordProc = null;
+                try { if (!string.IsNullOrEmpty(_activeStopFile) && File.Exists(_activeStopFile)) File.Delete(_activeStopFile); } catch { }
+                _activeStopFile = null;
+                BtnStopRecord.Visibility = Visibility.Collapsed;
+                BtnRecordTarget.IsEnabled = true;
+            }
+        }
+
+        private void BtnStopRecord_Click(object sender, RoutedEventArgs e)
+        {
+            if (!string.IsNullOrEmpty(_activeStopFile))
+            {
+                try
+                {
+                    File.WriteAllText(_activeStopFile, "stop");
+                    TxtStatus.Text = "Stopping capture cleanly and finalizing profile...";
+                    BtnStopRecord.IsEnabled = false;
+                    return;
+                }
+                catch { }
+            }
+            var proc = _activeRecordProc;
+            if (proc != null)
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        proc.Kill();
+                        TxtStatus.Text = "Stopped recording.";
+                    }
+                }
+                catch { }
             }
         }
 

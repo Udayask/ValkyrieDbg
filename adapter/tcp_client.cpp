@@ -465,4 +465,75 @@ bool TcpClient::ListProcesses(std::vector<ProcessInfo>& outProcs) {
     return true;
 }
 
+bool TcpClient::ProfModules(uint32_t pid, std::vector<ModuleInfo>& outModules) {
+    outModules.clear();
+    ByteWriter w;
+    w.WriteU32(pid);
+    std::vector<uint8_t> resp;
+    if (!SendRpc(MsgType::ProfModules, w.Data(), resp)) return false;
+    ByteReader r(resp);
+    uint32_t status = 1;
+    uint32_t count = 0;
+    if (!r.ReadU32(status) || status != 0 || !r.ReadU32(count)) return false;
+    outModules.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        ModuleInfo m{};
+        if (!r.ReadModuleInfo(m)) return false;
+        outModules.push_back(std::move(m));
+    }
+    return true;
+}
+
+bool TcpClient::ProfThreads(uint32_t pid, std::vector<ProfThreadWire>& outThreads) {
+    outThreads.clear();
+    ByteWriter w;
+    w.WriteU32(pid);
+    std::vector<uint8_t> resp;
+    if (!SendRpc(MsgType::ProfThreads, w.Data(), resp)) return false;
+    ByteReader r(resp);
+    uint32_t status = 1;
+    uint32_t count = 0;
+    if (!r.ReadU32(status) || status != 0 || !r.ReadU32(count)) return false;
+    outThreads.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        ProfThreadWire ti{};
+        if (!r.ReadProfThread(ti)) return false;
+        outThreads.push_back(std::move(ti));
+    }
+    return true;
+}
+
+bool TcpClient::ProfStart(const ProfConfigWire& cfg, uint32_t& outPid, std::string& outErr) {
+    outPid = 0;
+    outErr.clear();
+    ByteWriter w;
+    w.WriteProfConfig(cfg);
+    std::vector<uint8_t> resp;
+    if (!SendRpc(MsgType::ProfStart, w.Data(), resp)) {
+        outErr = "TCP RPC failed";
+        return false;
+    }
+    ByteReader r(resp);
+    uint32_t status = 1;
+    if (!r.ReadU32(status) || !r.ReadU32(outPid)) {
+        outErr = "Malformed ProfStart response";
+        return false;
+    }
+    r.ReadString(outErr);
+    return status == 0;
+}
+
+bool TcpClient::ProfStop(uint32_t pid, bool terminateTarget, uint64_t& outTotalSamples, uint64_t& outDroppedSamples) {
+    outTotalSamples = 0;
+    outDroppedSamples = 0;
+    ByteWriter w;
+    w.WriteU32(pid);
+    w.WriteU8(terminateTarget ? 1 : 0);
+    std::vector<uint8_t> resp;
+    if (!SendRpc(MsgType::ProfStop, w.Data(), resp)) return false;
+    ByteReader r(resp);
+    uint32_t status = 1;
+    return r.ReadU32(status) && r.ReadU64(outTotalSamples) && r.ReadU64(outDroppedSamples) && status == 0;
+}
+
 } // namespace wdbg

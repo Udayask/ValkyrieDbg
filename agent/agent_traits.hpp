@@ -82,7 +82,14 @@ concept ProcessBackendConcept = requires(
     const typename Arch::Registers& constRegs,
     OsDebugEvent<typename B::ProcessHandle, typename B::ThreadHandle, typename B::FileHandle>& outEv,
     ContinueDisposition disp,
-    ModuleInfo& outMod) {
+    ModuleInfo& outMod,
+    typename B::ProcessHandle& outProc,
+    typename B::ThreadHandle& outThread,
+    std::vector<ModuleInfo>& outMods,
+    std::vector<uint32_t>& outTids,
+    ProfThreadWire& outProfThread,
+    uint64_t& outU64A,
+    uint64_t& outU64B) {
     typename B::ProcessHandle;
     typename B::ThreadHandle;
     typename B::FileHandle;
@@ -109,6 +116,20 @@ concept ProcessBackendConcept = requires(
 
     { b.InspectModule(hProc, addr, hFile, outMod) } -> std::same_as<bool>;
     { b.ReadDebugString(hProc, addr, u32, flag, outStr) } -> std::same_as<bool>;
+
+    // Protocol v5: ValkyrieProf monitor-mode primitives (no DEBUG_PROCESS attach)
+    { b.CurrentProcessId() } -> std::same_as<uint32_t>;
+    { b.LaunchForProfiling(str, str, str, outU32, outProc, outThread, outU32, outStr) } -> std::same_as<bool>;
+    { b.OpenForProfiling(u32, outProc, outU32, outStr) } -> std::same_as<bool>;
+    { b.CloseProcessHandle(hProc) } -> std::same_as<void>;
+    { b.CloseThreadHandle(hThread) } -> std::same_as<void>;
+    { b.IsProcessAlive(hProc, outU32) } -> std::same_as<bool>;
+    { b.EnumModules(u32, hProc, outMods) } -> std::same_as<bool>;
+    { b.EnumThreadIds(u32, outTids) } -> std::same_as<bool>;
+    { b.OpenThreadForSampling(u32, outThread) } -> std::same_as<bool>;
+    { b.QueryThreadMetadata(hProc, hThread, u32, u32, outProfThread) } -> std::same_as<bool>;
+    { b.QueryThreadTimesAndCycles(hThread, outU64A, outU64B) } -> std::same_as<bool>;
+    { b.WaitMicros(u32) } -> std::same_as<void>;
 };
 
 // -----------------------------------------------------------------------------

@@ -299,6 +299,138 @@ public:
         return m_lastKillOnExit;
     }
 
+    // --- Protocol v5: ValkyrieProf Monitor-Mode Mock Primitives ---
+    void SetMockProcessAlive(ProcessHandle hProc, bool alive, uint32_t exitCode = 0) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_procAlive[hProc] = alive;
+        m_procExitCode[hProc] = exitCode;
+    }
+
+    void AddMockProfileThread(uint32_t pid, uint32_t tid, const ProfThreadWire& meta, const Registers& regs,
+                              uint64_t cyclesPerQuery = 100000) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_profThreads[pid].push_back(tid);
+        m_profThreadMeta[tid] = meta;
+        m_regs[tid] = regs;
+        m_threadCyclesStep[tid] = cyclesPerQuery;
+        m_threadCyclesAccum[tid] = cyclesPerQuery > 0 ? 1000 : 0;
+    }
+
+    void SetMockThreadCyclesStep(uint32_t tid, uint64_t step) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        m_threadCyclesStep[tid] = step;
+    }
+
+    uint32_t CurrentProcessId() { return 99999u; }
+
+    bool LaunchForProfiling(const std::string& /*exePath*/, const std::string& /*args*/, const std::string& /*cwd*/,
+                            uint32_t& outPid, ProcessHandle& outProc, ThreadHandle& outMainThread,
+                            uint32_t& outOsErr, std::string& outErr) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        outOsErr = 0;
+        if (!m_failLaunchErr.empty()) {
+            outErr = m_failLaunchErr;
+            m_failLaunchErr.clear();
+            return false;
+        }
+        outPid = m_nextLaunchPid;
+        outProc = m_nextLaunchPid;
+        outMainThread = m_nextLaunchPid * 10 + 1;
+        m_procAlive[outProc] = true;
+        return true;
+    }
+
+    bool OpenForProfiling(uint32_t pid, ProcessHandle& outProc, uint32_t& outOsErr, std::string& outErr) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        outOsErr = 0;
+        if (pid == 0) {
+            outErr = "invalid pid";
+            return false;
+        }
+        outProc = pid;
+        if (m_procAlive.find(pid) == m_procAlive.end()) {
+            m_procAlive[pid] = true;
+        }
+        return true;
+    }
+
+    void CloseProcessHandle(ProcessHandle /*hProc*/) {}
+    void CloseThreadHandle(ThreadHandle /*hThread*/) {}
+
+    bool IsProcessAlive(ProcessHandle hProc, uint32_t& outExitCode) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = m_procAlive.find(hProc);
+        if (it == m_procAlive.end() || it->second) {
+            outExitCode = 0;
+            return true;
+        }
+        outExitCode = m_procExitCode[hProc];
+        return false;
+    }
+
+    bool EnumModules(uint32_t pid, ProcessHandle hProc, std::vector<ModuleInfo>& outModules) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        outModules.clear();
+        auto pit = m_modules.find(hProc);
+        if (pit == m_modules.end()) return false;
+        for (const auto& [base, mod] : pit->second) {
+            ModuleInfo m = mod;
+            m.pid = pid;
+            outModules.push_back(std::move(m));
+        }
+        return !outModules.empty();
+    }
+
+    bool EnumThreadIds(uint32_t pid, std::vector<uint32_t>& outTids) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = m_profThreads.find(pid);
+        if (it == m_profThreads.end()) {
+            outTids.clear();
+            return true;
+        }
+        outTids = it->second;
+        return true;
+    }
+
+    bool OpenThreadForSampling(uint32_t tid, ThreadHandle& outThread) {
+        outThread = tid;
+        return tid != 0;
+    }
+
+    bool QueryThreadMetadata(ProcessHandle /*hProc*/, ThreadHandle /*hThread*/, uint32_t pid, uint32_t tid,
+                             ProfThreadWire& outInfo) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        auto it = m_profThreadMeta.find(tid);
+        if (it != m_profThreadMeta.end()) {
+            outInfo = it->second;
+            outInfo.pid = pid;
+            outInfo.tid = tid;
+            return true;
+        }
+        outInfo = ProfThreadWire{};
+        outInfo.pid = pid;
+        outInfo.tid = tid;
+        return true;
+    }
+
+    bool QueryThreadTimesAndCycles(ThreadHandle hThread, uint64_t& outCycles, uint64_t& outCpuTime100ns) {
+        std::lock_guard<std::mutex> lk(m_mtx);
+        uint64_t step = 0;
+        if (auto it = m_threadCyclesStep.find(hThread); it != m_threadCyclesStep.end()) {
+            step = it->second;
+        }
+        m_threadCyclesAccum[hThread] += step;
+        outCycles = m_threadCyclesAccum[hThread];
+        outCpuTime100ns = outCycles / 100;
+        return true;
+    }
+
+    void WaitMicros(uint32_t us) {
+        if (us > 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(us));
+        }
+    }
+
 private:
     std::mutex m_mtx;
     std::condition_variable m_evCv;
@@ -318,6 +450,13 @@ private:
     std::vector<ProcessHandle> m_breakCalls;
     std::vector<ProcessHandle> m_terminateCalls;
     std::vector<uint32_t> m_detachCalls;
+
+    std::unordered_map<ProcessHandle, bool> m_procAlive;
+    std::unordered_map<ProcessHandle, uint32_t> m_procExitCode;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> m_profThreads;
+    std::unordered_map<uint32_t, ProfThreadWire> m_profThreadMeta;
+    std::unordered_map<ThreadHandle, uint64_t> m_threadCyclesStep;
+    std::unordered_map<ThreadHandle, uint64_t> m_threadCyclesAccum;
 };
 
 // -----------------------------------------------------------------------------

@@ -705,9 +705,9 @@ The bundle stays on the machine. It contains target paths, source excerpts and m
 
 ---
 
-## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Step 1 (x64 core) done, v5 drafted
+## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Protocol v5 & Live Capture done
 
-Status: **§8.8 Step 1 + Native VS VSIX Visualizer implemented and verified** (`valk_symbols` static library extracted in `adapter/CMakeLists.txt`; `profiler/` core model, plug-in `ClassifierTable`, recursion-safe `AggregateProfile` with per-cluster PMU metrics & line heat, native `valkprof-v1` (`export_valkprof.hpp`) + Summary exporters, `valk_prof.exe` bundled in VSIX, native WPF `ProfilerToolWindow` with interactive `FlameGraphControl`, Hotspots/PMU, Call Edges/Waits, `ThreadTimelineControl`, and MEF `ProfileHeatMargin` in the VS editor — zero browser/Firefox dependencies; `--prof` workloads in `test_harness/`, unit tests 48–50 and 53–54). Protocol stays at **v4** until v5 freezes.
+Status: **Protocol v5 frozen (`kProtocolVersion = 5`), Monitor Mode (Spike 7), `ProfilerSessionT`, `valk_prof record`, and Native VS VSIX Live Recording UI implemented and verified** (`valk_symbols` static library; `agent/profiler_session.{hpp,inl}` with RAII suspend/resume balance, high-resolution 1 kHz waitable timer, `QueryThreadCycleTime` off-CPU detection, and PC-miss + periodic `EnumProcessModulesEx` module discovery; `profiler/symbolize.hpp` with 4 KB remote page cache & PE export fallback; `profiler/capture_agent.hpp` & `valk_prof.exe record`; native WPF `ProfilerToolWindow` + `ProfileTargetDialog` + `--stop-file` clean stop + `FlameGraphControl` + `ThreadTimelineControl` + `ProfileHeatMargin`; unit test 56 & E2E cases 196–197 on Windows x64 + WSL2 Wine in `--tier prof`). Next remaining platform phases: Android `simpleperf` PMU backend (Phase 2) and WoA ETW collector (Phase 3).
 
 ### 8.1 Context
 There is no VTune-class profiler for ARM64EC code:
@@ -1025,32 +1025,35 @@ Fixed by the ARM64 side after re-verifying `7e3eb84`:
 
 Unit tests 53 (`TestProfiler_FirefoxLibsKeyedByPidAndBase`) and 54 (`TestProfiler_ClassifierSelectionSoNamesAndWaitReasons`) cover these.
 
-#### Draft Protocol v5 Wire Layout (PROPOSED — NOT YET MERGED; `kProtocolVersion` stays `4` until Phase 0 spikes finish)
+#### Protocol v5 Wire Layout (FROZEN & IMPLEMENTED — `kProtocolVersion = 5`)
 
 All frames use the existing single-`send()` 16-byte `FrameHeader` (`kWireMagic`, `MsgType`, `flags`, `seq`, `payloadSize`), little-endian `ByteWriter`/`ByteReader` encoding:
 
-- **`ProfModules = 18`** (review note: the existing `ListModules = 14` already returns `ModuleInfo` with `codeRanges`; reuse it unless a profiling-specific field is needed, and drop this request before the v5 freeze):
+- **`ProfModules = 18`** (monitor-mode module enumeration without `DEBUG_PROCESS`):
   - Request: `u32 pid`
-  - Response: `u32 status` (`0 = ok`), `u32 count`, `count × ModuleInfo` (same `WriteModuleInfo` layout including `codeRanges`!)
+  - Response: `u32 status` (`0 = ok`), `u32 count`, `count × ModuleInfo` (same `WriteModuleInfo` layout including `codeRanges`)
 - **`ProfThreads = 19`:**
   - Request: `u32 pid`
-  - Response: `u32 status`, `u32 count`, `count × { u32 pid, u32 tid, u32 unixTid, u64 stackBase, u64 stackLimit, string name }`
-- **`ProfStart = 20` (`ProfConfig`):**
-  - Request: `u32 pid`, `u32 sampleRateHz` (default 1000), `u32 stackBytesPerSample` (default 4096), `u32 sourceFlags` (`bit0=timer`, `bit1=etw`, `bit2=offcpu`), `u32 counterCount`, `counterCount × u16 counterId`
-  - Response: `u32 status`, `string error`
+  - Response: `u32 status`, `u32 count`, `count × ProfThreadWire { u32 pid, u32 tid, u32 unixTid, u64 stackBase, u64 stackLimit, string name }`
+- **`ProfStart = 20` (`ProfConfigWire`):**
+  - Request: `u32 pid` (`0` = launch `exePath` in monitor mode without `DEBUG_PROCESS`; `>0` = attach to existing `pid`), `string exePath`, `string args`, `string cwd`, `u32 sampleRateHz`, `u32 stackBytesPerSample`, `u32 sourceFlags` (`bit0=timer`, `bit1=etw`, `bit2=offcpu`, `bit3=followChildren`, `bit4=killOnStop`), `u32 maxDurationMs`, `u32 counterCount`, `counterCount × u16 counterId`
+  - Response: `u32 status`, `u32 targetPid`, `string error`
 - **`ProfStop = 21`:**
-  - Request: `u32 pid` (`0 = all`)
+  - Request: `u32 pid` (`0 = active`), `u8 terminateTarget` (optional, default `0`)
   - Response: `u32 status`, `u64 totalSamples`, `u64 droppedSamples`
+- **`ReadMemory = 10`** also falls back to `ProfilerSessionT::ReadMemory` when `DebugSessionT` does not own `pid` (so `valk_prof` reads `.pdata`/`UNWIND_INFO`/PE exports during live monitor-mode capture).
 - **`EvtProfSamples = 108` (Agent → Host, batched, one `send()` per batch):**
   - Payload: `u32 sampleCount`, `sampleCount × ProfSampleWire`:
     - `u64 timestampNs`, `u64 weightNs`, `u32 pid`, `u32 tid`, `u32 unixTid`
-    - `u16 cpu`, `u8 cpuCluster`, `u8 source` (`SampleSource`), `u8 codeKind` (`CodeKind`), `u8 flags` (`bit0=isOffCpu`, `bit1=hasRegs`)
-    - `string waitReason` (empty when on-CPU)
-    - If `hasRegs`: raw `X64Regs` (full struct including x87/MM block for ARM64EC `lr, x6..x17`!)
-    - `u64 stackBaseVa`, `u32 stackByteCount`, `u8[stackByteCount]` (raw stack snapshot for host-side `SymbolManager::UnwindStack`)
+    - `u16 cpu`, `u8 cpuCluster`, `u8 source`, `u8 codeKind`, `u8 flags` (`bit0=isOffCpu`, `bit1=hasRegs`)
+    - `string waitReason`
+    - If `hasRegs`: raw `X64Regs` (full struct including x87/MM block for ARM64EC `lr, x6..x17`)
+    - `u64 stackBaseVa`, `u32 stackByteCount`, `u8[stackByteCount]`
     - `u16 counterCount`, `counterCount × { u16 counterId, u64 value }`
 - **`EvtProfStatus = 109` (Agent → Host):**
-  - Payload: `u8 state` (`0=stopped, 1=running, 2=error`), `u64 totalSamples`, `u64 droppedSamples`, `string message`
+  - Payload: `u8 state` (`0=stopped, 1=running, 2=error, 3=exited`), `u32 pid`, `u32 exitCode`, `u64 totalSamples`, `u64 droppedSamples`, `string message`
+- **`EvtProfModules = 110` (Agent → Host, monitor-mode incremental module discovery):**
+  - Payload: `u32 pid`, `u32 count`, `count × ModuleInfo`
 
 ---
 

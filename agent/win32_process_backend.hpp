@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 #include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
 
 namespace wdbg {
 
@@ -330,6 +332,281 @@ public:
         }
         outText.assign(buf.data());
         return !outText.empty();
+    }
+
+    // -------------------------------------------------------------------------
+    // Protocol v5: ValkyrieProf Monitor-Mode Primitives (no DEBUG_PROCESS)
+    // -------------------------------------------------------------------------
+    uint32_t CurrentProcessId() {
+        return static_cast<uint32_t>(::GetCurrentProcessId());
+    }
+
+    bool LaunchForProfiling(const std::string& exePath, const std::string& args, const std::string& cwd,
+                            uint32_t& outPid, ProcessHandle& outProc, ThreadHandle& outMainThread,
+                            uint32_t& outOsErr, std::string& outErr) {
+        outPid = 0;
+        outProc = nullptr;
+        outMainThread = nullptr;
+        outOsErr = 0;
+        std::string cmdLine = "\"" + exePath + "\"";
+        if (!args.empty()) {
+            cmdLine += " " + args;
+        }
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        const char* cwdPtr = cwd.empty() ? nullptr : cwd.c_str();
+        std::vector<char> mutableCmd(cmdLine.begin(), cmdLine.end());
+        mutableCmd.push_back('\0');
+
+        DWORD creationFlags = CREATE_SUSPENDED;
+        if (HideDebuggeeConsoleWithoutOwn() && !ProcessHasConsole()) {
+            creationFlags |= CREATE_NO_WINDOW;
+        }
+        BOOL ok = ::CreateProcessA(
+            exePath.c_str(),
+            mutableCmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            creationFlags,
+            nullptr,
+            cwdPtr,
+            &si,
+            &pi);
+        if (!ok) {
+            outOsErr = static_cast<uint32_t>(::GetLastError());
+            outErr = "CreateProcessA (monitor mode) failed with error " + std::to_string(outOsErr);
+            return false;
+        }
+        outPid = static_cast<uint32_t>(pi.dwProcessId);
+        outProc = pi.hProcess;
+        outMainThread = pi.hThread;
+        return true;
+    }
+
+    bool OpenForProfiling(uint32_t pid, ProcessHandle& outProc, uint32_t& outOsErr, std::string& outErr) {
+        outProc = nullptr;
+        outOsErr = 0;
+        HANDLE h = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE | PROCESS_TERMINATE,
+                                 FALSE, pid);
+        if (!h) {
+            h = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
+        }
+        if (!h) {
+            outOsErr = static_cast<uint32_t>(::GetLastError());
+            outErr = "OpenProcess(pid=" + std::to_string(pid) + ") failed with error " + std::to_string(outOsErr);
+            return false;
+        }
+        outProc = h;
+        return true;
+    }
+
+    void CloseProcessHandle(ProcessHandle hProc) {
+        if (hProc) ::CloseHandle(hProc);
+    }
+
+    void CloseThreadHandle(ThreadHandle hThread) {
+        if (hThread) ::CloseHandle(hThread);
+    }
+
+    bool IsProcessAlive(ProcessHandle hProc, uint32_t& outExitCode) {
+        outExitCode = 0;
+        if (!hProc) return false;
+        DWORD code = 0;
+        if (!::GetExitCodeProcess(hProc, &code)) return false;
+        if (code == STILL_ACTIVE) return true;
+        outExitCode = static_cast<uint32_t>(code);
+        return false;
+    }
+
+    bool EnumModules(uint32_t pid, ProcessHandle hProc, std::vector<ModuleInfo>& outModules) {
+        outModules.clear();
+        if (!hProc) return false;
+
+        std::vector<uint64_t> bases;
+        std::vector<HMODULE> hmods(256);
+        DWORD needed = 0;
+        if (::EnumProcessModulesEx(hProc, hmods.data(), static_cast<DWORD>(hmods.size() * sizeof(HMODULE)),
+                                   &needed, LIST_MODULES_ALL)) {
+            if (needed > hmods.size() * sizeof(HMODULE)) {
+                hmods.resize(needed / sizeof(HMODULE) + 16);
+                ::EnumProcessModulesEx(hProc, hmods.data(), static_cast<DWORD>(hmods.size() * sizeof(HMODULE)),
+                                       &needed, LIST_MODULES_ALL);
+            }
+            const size_t count = (std::min)(hmods.size(), static_cast<size_t>(needed / sizeof(HMODULE)));
+            bases.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                bases.push_back(reinterpret_cast<uint64_t>(hmods[i]));
+            }
+        } else {
+            HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+            if (snap != INVALID_HANDLE_VALUE) {
+                MODULEENTRY32W me{};
+                me.dwSize = sizeof(me);
+                for (BOOL ok = ::Module32FirstW(snap, &me); ok; ok = ::Module32NextW(snap, &me)) {
+                    bases.push_back(reinterpret_cast<uint64_t>(me.modBaseAddr));
+                }
+                ::CloseHandle(snap);
+            }
+        }
+
+        outModules.reserve(bases.size());
+        for (uint64_t base : bases) {
+            if (base == 0) continue;
+            ModuleInfo mi{};
+            if (!InspectRemotePeModule(hProc, base, nullptr, mi)) {
+                mi.baseAddress = base;
+                MODULEINFO pmi{};
+                if (::GetModuleInformation(hProc, reinterpret_cast<HMODULE>(base), &pmi, sizeof(pmi))) {
+                    mi.imageSize = static_cast<uint32_t>(pmi.SizeOfImage);
+                }
+                char nameBuf[MAX_PATH]{};
+                if (::GetModuleBaseNameA(hProc, reinterpret_cast<HMODULE>(base), nameBuf, sizeof(nameBuf)) > 0) {
+                    mi.dllName = nameBuf;
+                }
+            }
+            if (mi.dllName.empty()) {
+                char nameBuf[MAX_PATH]{};
+                if (::GetModuleBaseNameA(hProc, reinterpret_cast<HMODULE>(base), nameBuf, sizeof(nameBuf)) > 0) {
+                    mi.dllName = nameBuf;
+                }
+            }
+            mi.pid = pid;
+            outModules.push_back(std::move(mi));
+        }
+        return !outModules.empty();
+    }
+
+    bool EnumThreadIds(uint32_t pid, std::vector<uint32_t>& outTids) {
+        outTids.clear();
+        HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snap == INVALID_HANDLE_VALUE) return false;
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        for (BOOL ok = ::Thread32First(snap, &te); ok; ok = ::Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID == pid) {
+                outTids.push_back(static_cast<uint32_t>(te.th32ThreadID));
+            }
+        }
+        ::CloseHandle(snap);
+        return true;
+    }
+
+    bool OpenThreadForSampling(uint32_t tid, ThreadHandle& outThread) {
+        outThread = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+        return outThread != nullptr;
+    }
+
+    bool QueryThreadMetadata(ProcessHandle hProc, ThreadHandle hThread, uint32_t pid, uint32_t tid,
+                             ProfThreadWire& outInfo) {
+        outInfo = ProfThreadWire{};
+        outInfo.pid = pid;
+        outInfo.tid = tid;
+        outInfo.unixTid = 0; // ARM64/Android: Wine exposes no TEB unix_tid (HANDOFF §8.7 #4); matched by SP/comm
+
+        if (!hThread) return false;
+
+        // Thread name via GetThreadDescription (Windows 10 1607+ & modern Wine)
+        using PfnGetThreadDesc = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+        static PfnGetThreadDesc pGetDesc = reinterpret_cast<PfnGetThreadDesc>(
+            ::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription"));
+        if (pGetDesc) {
+            PWSTR wdesc = nullptr;
+            if (SUCCEEDED(pGetDesc(hThread, &wdesc)) && wdesc) {
+                if (wdesc[0] != L'\0') {
+                    int need = ::WideCharToMultiByte(CP_UTF8, 0, wdesc, -1, nullptr, 0, nullptr, nullptr);
+                    if (need > 1) {
+                        outInfo.name.resize(static_cast<size_t>(need - 1));
+                        ::WideCharToMultiByte(CP_UTF8, 0, wdesc, -1, outInfo.name.data(), need, nullptr, nullptr);
+                    }
+                }
+                ::LocalFree(wdesc);
+            }
+        }
+
+        // TEB StackBase / StackLimit via NtQueryInformationThread(ThreadBasicInformation = 0)
+        struct ClientId { void* uniqueProcess; void* uniqueThread; };
+        struct ThreadBasicInfo {
+            LONG exitStatus;
+            void* tebBaseAddress;
+            ClientId clientId;
+            ULONG_PTR affinityMask;
+            LONG priority;
+            LONG basePriority;
+        };
+        using PfnNtQueryInfoThread = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
+        static PfnNtQueryInfoThread pNtQit = reinterpret_cast<PfnNtQueryInfoThread>(
+            ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+        if (pNtQit && hProc) {
+            ThreadBasicInfo tbi{};
+            if (pNtQit(hThread, 0, &tbi, sizeof(tbi), nullptr) == 0 && tbi.tebBaseAddress) {
+                NT_TIB tib{};
+                SIZE_T rd = 0;
+                if (::ReadProcessMemory(hProc, tbi.tebBaseAddress, &tib, sizeof(tib), &rd) && rd == sizeof(tib)) {
+                    outInfo.stackBase = reinterpret_cast<uint64_t>(tib.StackBase);
+                    outInfo.stackLimit = reinterpret_cast<uint64_t>(tib.StackLimit);
+                }
+            }
+        }
+        return true;
+    }
+
+    bool QueryThreadTimesAndCycles(ThreadHandle hThread, uint64_t& outCycles, uint64_t& outCpuTime100ns) {
+        outCycles = 0;
+        outCpuTime100ns = 0;
+        if (!hThread) return false;
+
+        bool any = false;
+        ULONG64 cyc = 0;
+        if (::QueryThreadCycleTime(hThread, &cyc)) {
+            outCycles = static_cast<uint64_t>(cyc);
+            any = true;
+        }
+        FILETIME ct{}, et{}, kt{}, ut{};
+        if (::GetThreadTimes(hThread, &ct, &et, &kt, &ut)) {
+            ULARGE_INTEGER k{}, u{};
+            k.LowPart = kt.dwLowDateTime;
+            k.HighPart = kt.dwHighDateTime;
+            u.LowPart = ut.dwLowDateTime;
+            u.HighPart = ut.dwHighDateTime;
+            outCpuTime100ns = k.QuadPart + u.QuadPart;
+            any = true;
+        }
+        return any;
+    }
+
+    void WaitMicros(uint32_t us) {
+        if (us == 0) return;
+        // High-resolution waitable timer (Windows 10 1803+ & Wine) avoids the default 15.6 ms Sleep granularity,
+        // enabling true 1 kHz (1 ms) sampling without globally mutating system timer resolution.
+        struct HiResTimer {
+            HANDLE h = nullptr;
+            HiResTimer() {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+                constexpr DWORD kHighResFlag = 0x00000002u;
+#else
+                constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+                h = ::CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+                if (!h) {
+                    h = ::CreateWaitableTimerW(nullptr, TRUE, nullptr);
+                }
+            }
+            ~HiResTimer() {
+                if (h) ::CloseHandle(h);
+            }
+        };
+        thread_local HiResTimer timer;
+        if (timer.h) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -static_cast<LONGLONG>(us) * 10LL; // 100 ns units, negative = relative
+            if (::SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) {
+                ::WaitForSingleObject(timer.h, INFINITE);
+                return;
+            }
+        }
+        ::Sleep((us + 999u) / 1000u);
     }
 };
 

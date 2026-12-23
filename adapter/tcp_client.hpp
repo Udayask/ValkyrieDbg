@@ -52,6 +52,12 @@ public:
     bool ListModules(std::vector<ModuleInfo>& outModules);
     bool ListProcesses(std::vector<ProcessInfo>& outProcs);
 
+    // Protocol v5: ValkyrieProf monitor-mode RPCs
+    bool ProfModules(uint32_t pid, std::vector<ModuleInfo>& outModules);
+    bool ProfThreads(uint32_t pid, std::vector<ProfThreadWire>& outThreads);
+    bool ProfStart(const ProfConfigWire& cfg, uint32_t& outPid, std::string& outErr);
+    bool ProfStop(uint32_t pid, bool terminateTarget, uint64_t& outTotalSamples, uint64_t& outDroppedSamples);
+
 private:
     struct PendingCall {
         std::mutex mtx;

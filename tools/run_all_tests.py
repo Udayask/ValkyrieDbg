@@ -1673,6 +1673,8 @@ def select_tests(tier, filter_arg):
         base = list(CORE_TESTS)
     elif tier == "wine":
         base = [(n, fn) for n, fn in CORE_TESTS if "[wine" in n.lower()]
+    elif tier == "prof":
+        base = [CORE_TESTS[0]] + [(n, fn) for n, fn in CORE_TESTS if "[prof]" in n.lower()]
     elif tier == "soak":
         base = [(n, fn) for n, fn in CORE_TESTS if any(n.startswith(p) for p in SOAK_NUMS)]
     elif tier == "matrix":
@@ -1776,7 +1778,7 @@ def _run_one(name, fn):
 def main():
     parser = argparse.ArgumentParser(description="ValkyrieDbg Automated Test Suite (Smoke / Core 160 / Wine / Soak / Full ~2000+ Matrix)")
     parser.add_argument("filter", nargs="?", default="", help="Optional case-insensitive substring filter")
-    parser.add_argument("--tier", choices=["unit", "smoke", "core", "wine", "wine-ec", "soak", "matrix", "full"],
+    parser.add_argument("--tier", choices=["unit", "smoke", "core", "wine", "wine-ec", "prof", "soak", "matrix", "full"],
                         default="core",
                         help="Test tier to execute (default: core = 161 handcrafted + unit tests; wine-ec = the wine "
                              "tier on Android for agent/harness x64/x64, arm64ec/x64, arm64ec/arm64ec)")
@@ -1786,7 +1788,7 @@ def main():
     args = parser.parse_args()
 
     if args.list_counts:
-        for t in ("unit", "smoke", "core", "wine", "soak", "matrix", "full"):
+        for t in ("unit", "smoke", "core", "wine", "prof", "soak", "matrix", "full"):
             print(f"  tier={t:8s}: {len(select_tests(t, args.filter)):5d} cases")
         print(f"  tier={'wine-ec':8s}: {len(WINE_EC_COMBOS) * len(select_tests('wine', args.filter)):5d} cases "
               f"({len(WINE_EC_COMBOS)} x wine, Android)")

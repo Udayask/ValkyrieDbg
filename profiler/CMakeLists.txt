@@ -3,6 +3,8 @@ add_executable(valk_prof
     profile_model.hpp
     classify.hpp
     aggregate.hpp
+    symbolize.hpp
+    capture_agent.hpp
     export_summary.hpp
     export_valkprof.hpp
 )

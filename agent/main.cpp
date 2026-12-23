@@ -1,6 +1,7 @@
 #include "agent_gui.hpp"
 #include "agent_status_model.hpp"
 #include "debug_session.hpp"
+#include "profiler_session.hpp"
 #include "tcp_server.hpp"
 #include "win32_process_backend.hpp"
 
@@ -42,17 +43,20 @@ int RunConsole(uint16_t port) {
     static_assert(wdbg::AgentTraits<Traits>);
 
     wdbg::TcpServerT<Traits>* serverPtr = nullptr;
-    wdbg::DebugSessionT<Traits> session([&](wdbg::MsgType type, const std::vector<uint8_t>& payload) {
+    auto sendEv = [&](wdbg::MsgType type, const std::vector<uint8_t>& payload) {
         if (serverPtr) {
             serverPtr->SendEvent(type, payload);
         }
-    });
+    };
+    wdbg::DebugSessionT<Traits> session(sendEv);
+    wdbg::ProfilerSessionT<Traits> profiler(sendEv);
 
-    wdbg::TcpServerT<Traits> server(port, session);
+    wdbg::TcpServerT<Traits> server(port, session, &profiler);
     serverPtr = &server;
 
     session.Start();
     bool ok = server.Run();
+    profiler.OnClientDisconnected();
     session.Stop();
 
     WSACleanup();

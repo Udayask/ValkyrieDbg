@@ -745,16 +745,16 @@ extern "C" FAKE_D3D12_API int __cdecl FakeD3D12CreateDevice(uint32_t adapterInde
 // -----------------------------------------------------------------------------
 namespace {
 
-__declspec(noinline) uint64_t ProfHotA(uint32_t iters) {
-    uint64_t acc = 0x123456789ABCDEF0ULL;
+__declspec(noinline) uint64_t ProfHotA(uint32_t iters, uint64_t seed = 0x123456789ABCDEF0ULL) {
+    uint64_t acc = seed ^ 0x123456789ABCDEF0ULL;
     for (uint32_t i = 0; i < iters; ++i) {
         acc = (acc * 6364136223846793005ULL + 1442695040888963407ULL) ^ (acc >> 17); // PROF_HOT_A_LINE
     }
     return acc;
 }
 
-__declspec(noinline) uint64_t ProfHotB(uint32_t iters) {
-    uint64_t acc = 0x0FEDCBA987654321ULL;
+__declspec(noinline) uint64_t ProfHotB(uint32_t iters, uint64_t seed = 0x0FEDCBA987654321ULL) {
+    uint64_t acc = seed ^ 0x0FEDCBA987654321ULL;
     for (uint32_t i = 0; i < iters; ++i) {
         acc = (acc * 2862933555777941757ULL + 3037000493ULL) ^ (acc >> 13); // PROF_HOT_B_LINE
     }
@@ -808,7 +808,8 @@ extern "C" FAKE_D3D12_API uint64_t __cdecl FakeD3D12ProfRun(const char* scenario
     if (std::strcmp(scenario, "hot") == 0) {
         uint64_t calls = 0;
         while (GetTickCount64() < deadline) {
-            sink = sink + ProfHotA(300000u) + ProfHotB(100000u);
+            uint64_t s = sink;
+            sink = s + ProfHotA(300000u, s) + ProfHotB(100000u, s + 1ULL);
             ++calls;
         }
         std::printf("[prof] scenario=hot expected_ratio=ProfHotA:ProfHotB=3:1 calls=%llu sink=%llu\n",
