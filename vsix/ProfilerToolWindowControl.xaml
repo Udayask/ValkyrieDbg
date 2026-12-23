@@ -1,0 +1,299 @@
+<UserControl x:Class="ValkyrieDbg.ProfilerToolWindowControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:ValkyrieDbg"
+             Background="#0B0F17"
+             Foreground="#E6EDF3"
+             FontFamily="Segoe UI">
+
+  <UserControl.Resources>
+    <SolidColorBrush x:Key="BgObsidian" Color="#0B0F17"/>
+    <SolidColorBrush x:Key="BgPanel" Color="#111824"/>
+    <SolidColorBrush x:Key="BgInput" Color="#080C12"/>
+    <SolidColorBrush x:Key="BorderSubtle" Color="#233044"/>
+    <SolidColorBrush x:Key="AccentCyan" Color="#00E5FF"/>
+    <SolidColorBrush x:Key="AccentAmber" Color="#FF9100"/>
+    <SolidColorBrush x:Key="TextPrimary" Color="#E6EDF3"/>
+    <SolidColorBrush x:Key="TextMuted" Color="#8B98AD"/>
+
+    <Style x:Key="ToolBtn" TargetType="Button">
+      <Setter Property="Background" Value="#162030"/>
+      <Setter Property="Foreground" Value="#D4E2F4"/>
+      <Setter Property="BorderBrush" Value="#2A3B54"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="10,4"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="FontSize" Value="11.5"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="4" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#1E2D45"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="{StaticResource AccentCyan}"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter TargetName="Bd" Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="AccentBtn" TargetType="Button" BasedOn="{StaticResource ToolBtn}">
+      <Setter Property="Background" Value="#0E3446"/>
+      <Setter Property="BorderBrush" Value="#00E5FF"/>
+      <Setter Property="Foreground" Value="#00E5FF"/>
+    </Style>
+
+    <Style x:Key="DarkGrid" TargetType="DataGrid">
+      <Setter Property="Background" Value="#080C12"/>
+      <Setter Property="Foreground" Value="#E6EDF3"/>
+      <Setter Property="RowBackground" Value="#0D131D"/>
+      <Setter Property="AlternatingRowBackground" Value="#111824"/>
+      <Setter Property="BorderBrush" Value="#233044"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+      <Setter Property="HorizontalGridLinesBrush" Value="#1B2638"/>
+      <Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="AutoGenerateColumns" Value="False"/>
+      <Setter Property="IsReadOnly" Value="True"/>
+      <Setter Property="SelectionMode" Value="Single"/>
+      <Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="CanUserDeleteRows" Value="False"/>
+      <Setter Property="FontFamily" Value="Consolas, Segoe UI"/>
+      <Setter Property="FontSize" Value="11.5"/>
+    </Style>
+
+    <Style TargetType="DataGridColumnHeader">
+      <Setter Property="Background" Value="#141E2E"/>
+      <Setter Property="Foreground" Value="#9FB0C7"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Padding" Value="8,5"/>
+      <Setter Property="BorderBrush" Value="#233044"/>
+      <Setter Property="BorderThickness" Value="0,0,1,1"/>
+    </Style>
+
+    <Style TargetType="DataGridCell">
+      <Setter Property="Padding" Value="6,3"/>
+      <Setter Property="BorderThickness" Value="0"/>
+      <Setter Property="Foreground" Value="#E6EDF3"/>
+      <Style.Triggers>
+        <Trigger Property="IsSelected" Value="True">
+          <Setter Property="Background" Value="#1C3552"/>
+          <Setter Property="Foreground" Value="#FFFFFF"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+
+    <Style TargetType="TabItem">
+      <Setter Property="Foreground" Value="#8B98AD"/>
+      <Setter Property="Background" Value="#0D131D"/>
+      <Setter Property="FontSize" Value="12"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="14,6"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="TabItem">
+            <Border x:Name="Bd" Background="{TemplateBinding Background}"
+                    BorderBrush="#233044" BorderThickness="1,1,1,0"
+                    CornerRadius="4,4,0,0" Margin="0,0,4,0" Padding="{TemplateBinding Padding}">
+              <ContentPresenter ContentSource="Header" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#141F30"/>
+                <Setter TargetName="Bd" Property="BorderBrush" Value="#00E5FF"/>
+                <Setter Property="Foreground" Value="#00E5FF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </UserControl.Resources>
+
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="3"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="*"/>
+      <RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+
+    <!-- Top Skunkworks Accent Bar -->
+    <Border Grid.Row="0">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+          <GradientStop Color="#00E5FF" Offset="0"/>
+          <GradientStop Color="#29B6F6" Offset="0.5"/>
+          <GradientStop Color="#FF9100" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
+    </Border>
+
+    <!-- Header & Toolbar -->
+    <Border Grid.Row="1" Background="#111824" BorderBrush="#233044" BorderThickness="0,0,0,1" Padding="10,7">
+      <DockPanel LastChildFill="True">
+        <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+          <Image Source="Resources/SkunkworksLogo.png" Width="22" Height="22" Margin="0,0,8,0"/>
+          <TextBlock Text="VALKYRIEPROF" FontWeight="Bold" FontSize="13" Foreground="#00E5FF" VerticalAlignment="Center" Margin="0,0,12,0"/>
+          <Button Content="Open .valkprof..." Style="{StaticResource AccentBtn}" Click="BtnOpenProfile_Click"/>
+          <Button Content="Load Synthetic Demo" Style="{StaticResource ToolBtn}" Click="BtnLoadSynthetic_Click"/>
+          <Button Content="Clear" Style="{StaticResource ToolBtn}" Click="BtnClear_Click"/>
+          <CheckBox x:Name="ChkHeatMargin" Content="Editor Heat Margin" IsChecked="True"
+                    Foreground="#C8D6E8" VerticalAlignment="Center" Margin="6,0,12,0"
+                    Checked="ChkHeatMargin_Changed" Unchecked="ChkHeatMargin_Changed"/>
+        </StackPanel>
+
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="Filter:" Foreground="#8B98AD" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+          <TextBox x:Name="TxtSearch" Width="170" Background="#080C12" Foreground="#E6EDF3"
+                   BorderBrush="#233044" BorderThickness="1" Padding="6,3" FontFamily="Consolas" FontSize="11.5"
+                   TextChanged="TxtSearch_TextChanged"/>
+        </StackPanel>
+
+        <TextBlock x:Name="TxtMetaSummary" Text="No profile loaded" Foreground="#9FB0C7"
+                   FontSize="11.5" VerticalAlignment="Center" Margin="8,0" TextTrimming="CharacterEllipsis"/>
+      </DockPanel>
+    </Border>
+
+    <!-- EC / Emulation Breakdown Strip -->
+    <Border Grid.Row="2" Background="#0D131D" BorderBrush="#233044" BorderThickness="0,0,0,1" Padding="10,6">
+      <StackPanel>
+        <Grid x:Name="EcBarGrid" Height="10" Margin="0,0,0,5" Background="#162030"/>
+        <WrapPanel x:Name="EcLegendPanel" Orientation="Horizontal"/>
+      </StackPanel>
+    </Border>
+
+    <!-- Main Views (4 Tabs: Flame Graph, Hotspots & PMU, Call Edges & Waits, Thread Timeline) -->
+    <TabControl Grid.Row="3" Background="#0B0F17" BorderBrush="#233044" Margin="6">
+      <TabItem Header="Flame Graph">
+        <Grid Background="#080C12">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+          </Grid.RowDefinitions>
+          <Border Grid.Row="0" Background="#111824" BorderBrush="#233044" BorderThickness="0,0,0,1" Padding="8,4">
+            <DockPanel>
+              <StackPanel DockPanel.Dock="Left" Orientation="Horizontal">
+                <Button x:Name="BtnZoomOut" Content="Zoom Out" Style="{StaticResource ToolBtn}" Click="BtnZoomOut_Click" IsEnabled="False"/>
+                <Button x:Name="BtnResetZoom" Content="Reset Zoom" Style="{StaticResource ToolBtn}" Click="BtnResetZoom_Click" IsEnabled="False"/>
+                <CheckBox x:Name="ChkBottomUp" Content="Bottom-Up Flame" Foreground="#C8D6E8"
+                          VerticalAlignment="Center" Margin="6,0,0,0"
+                          Checked="ChkBottomUp_Changed" Unchecked="ChkBottomUp_Changed"/>
+              </StackPanel>
+              <TextBlock x:Name="TxtZoomScope" Text="Root" Foreground="#00E5FF" FontFamily="Consolas" FontSize="11.5"
+                         VerticalAlignment="Center" Margin="12,0,0,0" TextTrimming="CharacterEllipsis"/>
+            </DockPanel>
+          </Border>
+          <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <local:FlameGraphControl x:Name="FlameGraph"/>
+          </ScrollViewer>
+          <Border Grid.Row="2" Background="#111824" BorderBrush="#233044" BorderThickness="0,1,0,0" Padding="8,4">
+            <TextBlock x:Name="TxtSelectedFrame" Text="Click any frame to zoom; double-click a frame with source info to jump into editor."
+                       Foreground="#8B98AD" FontFamily="Consolas" FontSize="11"/>
+          </Border>
+        </Grid>
+      </TabItem>
+
+      <TabItem Header="Hotspots &amp; PMU">
+        <Grid Background="#080C12">
+          <Grid.RowDefinitions>
+            <RowDefinition Height="2*"/>
+            <RowDefinition Height="5"/>
+            <RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <DataGrid x:Name="GridHotspots" Grid.Row="0" Style="{StaticResource DarkGrid}"
+                    SelectionChanged="GridHotspots_SelectionChanged"
+                    MouseDoubleClick="GridHotspots_MouseDoubleClick">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="Self %" Binding="{Binding SelfPct, StringFormat={}{0:0.00}%}" Width="72"/>
+              <DataGridTextColumn Header="Total %" Binding="{Binding TotalPct, StringFormat={}{0:0.00}%}" Width="74"/>
+              <DataGridTextColumn Header="Self" Binding="{Binding SelfSamples}" Width="60"/>
+              <DataGridTextColumn Header="Total" Binding="{Binding TotalSamples}" Width="62"/>
+              <DataGridTextColumn Header="Bucket" Binding="{Binding Bucket}" Width="128"/>
+              <DataGridTextColumn Header="Module" Binding="{Binding Module}" Width="135"/>
+              <DataGridTextColumn Header="Function" Binding="{Binding Function}" Width="*"/>
+              <DataGridTextColumn Header="Source" Binding="{Binding SourceLocation}" Width="165"/>
+            </DataGrid.Columns>
+          </DataGrid>
+          <GridSplitter Grid.Row="1" Height="5" HorizontalAlignment="Stretch" Background="#1B2638"/>
+          <DockPanel Grid.Row="2" Background="#0D131D">
+            <TextBlock x:Name="TxtPmuHeader" DockPanel.Dock="Top" Text="Per-Cluster PMU Metrics (IPC, Cache/Branch/TLB MPKI, Stalls)"
+                       Foreground="#00E5FF" FontWeight="SemiBold" FontSize="11.5" Margin="8,5"/>
+            <DataGrid x:Name="GridPmu" Style="{StaticResource DarkGrid}">
+              <DataGrid.Columns>
+                <DataGridTextColumn Header="Scope" Binding="{Binding Scope}" Width="180"/>
+                <DataGridTextColumn Header="Cluster" Binding="{Binding Cluster}" Width="88"/>
+                <DataGridTextColumn Header="IPC" Binding="{Binding Ipc, StringFormat={}{0:0.00}}" Width="64"/>
+                <DataGridTextColumn Header="L1D MPKI" Binding="{Binding L1dMpki, StringFormat={}{0:0.00}}" Width="78"/>
+                <DataGridTextColumn Header="L2D MPKI" Binding="{Binding L2dMpki, StringFormat={}{0:0.00}}" Width="78"/>
+                <DataGridTextColumn Header="Br MPKI" Binding="{Binding BranchMpki, StringFormat={}{0:0.00}}" Width="74"/>
+                <DataGridTextColumn Header="L1dTLB" Binding="{Binding L1dTlbMpki, StringFormat={}{0:0.00}}" Width="70"/>
+                <DataGridTextColumn Header="FE Stall%" Binding="{Binding FrontendStallPct, StringFormat={}{0:0.0}%}" Width="78"/>
+                <DataGridTextColumn Header="BE Stall%" Binding="{Binding BackendStallPct, StringFormat={}{0:0.0}%}" Width="78"/>
+                <DataGridTextColumn Header="Cycles" Binding="{Binding Cycles}" Width="*"/>
+              </DataGrid.Columns>
+            </DataGrid>
+          </DockPanel>
+        </Grid>
+      </TabItem>
+
+      <TabItem Header="Call Edges &amp; Waits">
+        <Grid Background="#080C12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="2*"/>
+            <ColumnDefinition Width="5"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <DockPanel Grid.Column="0">
+            <TextBlock DockPanel.Dock="Top" Text="Top Caller → Callee Edges" Foreground="#00E5FF" FontWeight="SemiBold" FontSize="11.5" Margin="8,5"/>
+            <DataGrid x:Name="GridEdges" Style="{StaticResource DarkGrid}">
+              <DataGrid.Columns>
+                <DataGridTextColumn Header="%" Binding="{Binding Pct, StringFormat={}{0:0.00}%}" Width="72"/>
+                <DataGridTextColumn Header="Samples" Binding="{Binding Samples}" Width="70"/>
+                <DataGridTextColumn Header="Caller" Binding="{Binding Caller}" Width="*"/>
+                <DataGridTextColumn Header="Callee" Binding="{Binding Callee}" Width="*"/>
+              </DataGrid.Columns>
+            </DataGrid>
+          </DockPanel>
+          <GridSplitter Grid.Column="1" Width="5" HorizontalAlignment="Stretch" Background="#1B2638"/>
+          <DockPanel Grid.Column="2">
+            <TextBlock DockPanel.Dock="Top" Text="Off-CPU Wait Reasons" Foreground="#FF9100" FontWeight="SemiBold" FontSize="11.5" Margin="8,5"/>
+            <DataGrid x:Name="GridWaits" Style="{StaticResource DarkGrid}">
+              <DataGrid.Columns>
+                <DataGridTextColumn Header="Wait %" Binding="{Binding Pct, StringFormat={}{0:0.00}%}" Width="72"/>
+                <DataGridTextColumn Header="Samples" Binding="{Binding Samples}" Width="70"/>
+                <DataGridTextColumn Header="Reason" Binding="{Binding Reason}" Width="*"/>
+              </DataGrid.Columns>
+            </DataGrid>
+          </DockPanel>
+        </Grid>
+      </TabItem>
+
+      <TabItem Header="Thread Timeline">
+        <ScrollViewer Background="#080C12" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+          <local:ThreadTimelineControl x:Name="ThreadTimeline"/>
+        </ScrollViewer>
+      </TabItem>
+    </TabControl>
+
+    <!-- Footer Status -->
+    <Border Grid.Row="4" Background="#111824" BorderBrush="#233044" BorderThickness="0,1,0,0" Padding="10,4">
+      <TextBlock x:Name="TxtStatus" Text="Ready — native WPF visualizer (no browser)." Foreground="#8B98AD" FontSize="11"/>
+    </Border>
+  </Grid>
+</UserControl>

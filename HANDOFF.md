@@ -707,7 +707,7 @@ The bundle stays on the machine. It contains target paths, source excerpts and m
 
 ## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Step 1 (x64 core) done, v5 drafted
 
-Status: **§8.8 Step 1 implemented and verified** (`valk_symbols` static library extracted in `adapter/CMakeLists.txt`; `profiler/` core model, plug-in `ClassifierTable`, recursion-safe `AggregateProfile` with per-cluster PMU metrics & line heat, Firefox Profiler + Summary exporters, `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50 and 53–54; `90c55e6`, `7e3eb84`, and the ARM64-side fixes listed in the Step 1 review). Protocol stays at **v4** until Phase 0 spikes (§8.7) complete on the phone.
+Status: **§8.8 Step 1 + Native VS VSIX Visualizer implemented and verified** (`valk_symbols` static library extracted in `adapter/CMakeLists.txt`; `profiler/` core model, plug-in `ClassifierTable`, recursion-safe `AggregateProfile` with per-cluster PMU metrics & line heat, native `valkprof-v1` (`export_valkprof.hpp`) + Summary exporters, `valk_prof.exe` bundled in VSIX, native WPF `ProfilerToolWindow` with interactive `FlameGraphControl`, Hotspots/PMU, Call Edges/Waits, `ThreadTimelineControl`, and MEF `ProfileHeatMargin` in the VS editor — zero browser/Firefox dependencies; `--prof` workloads in `test_harness/`, unit tests 48–50 and 53–54). Protocol stays at **v4** until v5 freezes.
 
 ### 8.1 Context
 There is no VTune-class profiler for ARM64EC code:
@@ -723,7 +723,7 @@ Goal: profile an ARM64EC (or x64) DLL, such as the Adreno `d3d12.dll` layer, on 
 3. **An EC/emulation breakdown:** native ARM64EC vs FEX/xtajit-emulated x64 vs thunks vs Wine PE vs Wine unix vs GPU driver vs kernel. No existing tool offers this.
 4. **Thread timelines with wait analysis.**
 
-Results go both to a standard trace file (Firefox Profiler format) and to a VS tool window with a source-line heat margin.
+Results go directly to a native `.valkprof.json` (`valkprof-v1`) file rendered inside Visual Studio's **ValkyrieProf** WPF tool window (interactive Flame Graph, Hotspots/PMU, Call Edges/Waits, Thread Timeline) and **Editor Source-Line Heat Margin** — no browser or external viewer required.
 
 ### 8.2 Facts the design relies on (verified in the code)
 - **Symbols** (`adapter/dia_symbols.hpp`, `SymbolManager`):
@@ -841,11 +841,9 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
 - After deploying, the phone bootstrap agent must be restarted (CLAUDE.md).
 
 #### Output
-- **`.valkprof` bundle:** a zip holding the profile model, the captured PE header/`.pdata` bytes, and metadata (agent build, host, events).
-- **Exporters:**
-  - Firefox Profiler processed format: per-thread tables, EC-bucket categories, counter tracks, markers for module loads.
-  - Summary JSON + text: top-N self/total, per-line heat, the EC breakdown, top waits. The VSIX consumes it, and so could a future MCP `profile` tool (§7).
-- **Privacy:** profiles stay local. Firefox Profiler is opened with "load from file" only; nothing is uploaded unless the user shares it.
+- **`.valkprof.json` (`valkprof-v1`):** self-contained native JSON format (`profiler/export_valkprof.hpp`) with metadata, EC breakdown (hex colors), global & per-hotspot cluster PMU metrics, hotspots, caller/callee edges, off-CPU wait reasons, per-file `lineHeat`, pre-built top-down `flameGraph` trie, and coalesced per-thread timeline `spans`. Loaded directly by Visual Studio's native WPF `ProfilerToolWindow` and MEF `ProfileHeatMargin` (Firefox Profiler export removed by user decision — zero browser/web dependency).
+- **Summary JSON + text (`profiler/export_summary.hpp`):** compact top-N self/total, per-line heat, EC breakdown, call edges, top waits, and global PMU for CLI & future MCP `profile` tools (§7).
+- **Privacy:** everything stays 100% local inside Visual Studio and the CLI.
 
 ### 8.4 Phases
 **Phase 0: spikes.** Go/no-go per platform; record the findings here before writing Phase 2/3 code. See §8.7.

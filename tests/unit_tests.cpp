@@ -2,8 +2,8 @@
 #include "dap_server.hpp"
 #include "agent_status_model.hpp"
 #include "debug_session.hpp"
-#include "export_firefox.hpp"
 #include "export_summary.hpp"
+#include "export_valkprof.hpp"
 #include "mock_adapter_components.hpp"
 #include "mock_process_backend.hpp"
 
@@ -3926,45 +3926,13 @@ void TestProfiler_AggregateHotspotsRecursionAndMetrics() {
     CHECK(rep.topWaits[1].reason == "gpu" && rep.topWaits[1].samples == 3);
 }
 
-// Every cross-table index in a Firefox Profiler processed profile must be in range, or the front end throws while
-// building the call tree (stack -> frame -> func -> resource -> lib, string indices, categories).
-void CheckFirefoxIndexRanges(wdbg::Json ff) {  // by value: Json has no const operator[]
-    const int64_t nLibs = static_cast<int64_t>(ff["libs"].AsArray().size());
-    const int64_t nCats = static_cast<int64_t>(ff["meta"]["categories"].AsArray().size());
-    auto inRange = [](const wdbg::Json& v, int64_t n) { return v.IsInt() && v.AsInt() >= 0 && v.AsInt() < n; };
-    for (wdbg::Json t : ff["threads"].AsArray()) {
-        const int64_t nStr = static_cast<int64_t>(t["stringArray"].AsArray().size());
-        auto& rt = t["resourceTable"];
-        auto& ft = t["funcTable"];
-        auto& frt = t["frameTable"];
-        auto& stt = t["stackTable"];
-        const int64_t nRes = rt["length"].AsInt(), nFunc = ft["length"].AsInt();
-        const int64_t nFrame = frt["length"].AsInt(), nStack = stt["length"].AsInt();
-        for (const auto& v : rt["lib"].AsArray()) CHECK(inRange(v, nLibs));
-        for (const auto& v : rt["name"].AsArray()) CHECK(inRange(v, nStr));
-        for (const auto& v : ft["name"].AsArray()) CHECK(inRange(v, nStr));
-        for (const auto& v : ft["fileName"].AsArray()) CHECK(v.IsNull() || inRange(v, nStr));
-        for (const auto& v : ft["resource"].AsArray()) CHECK(v.AsInt() == -1 || inRange(v, nRes));
-        for (const auto& v : frt["func"].AsArray()) CHECK(inRange(v, nFunc));
-        for (const auto& v : frt["category"].AsArray()) CHECK(inRange(v, nCats));
-        const auto& prefixes = stt["prefix"].AsArray();
-        for (size_t i = 0; i < prefixes.size(); ++i) {
-            CHECK(prefixes[i].IsNull() || (prefixes[i].IsInt() && prefixes[i].AsInt() < static_cast<int64_t>(i)));
-        }
-        for (const auto& v : stt["frame"].AsArray()) CHECK(inRange(v, nFrame));
-        for (const auto& v : stt["category"].AsArray()) CHECK(inRange(v, nCats));
-        for (const auto& v : t["samples"]["stack"].AsArray()) CHECK(v.IsNull() || inRange(v, nStack));
-        for (const auto& v : t["markers"]["name"].AsArray()) CHECK(inRange(v, nStr));
-        for (const auto& v : t["markers"]["category"].AsArray()) CHECK(inRange(v, nCats));
-    }
-}
-
-void TestProfiler_ExportFirefoxAndSummaryJson() {
+void TestProfiler_ExportValkProfAndSummaryJson() {
     using namespace wdbg::prof;
     ProfileSessionData s{};
     s.targetName = "SimpleTri12.exe";
     s.agentBuild = "arm64ec";
     s.hostDesc = "Android Winlator";
+    s.nativeMachine = "arm64";
     s.sampleRateHz = 1000;
     s.startTimeNs = 1000000ULL;
     wdbg::ModuleInfo mod{};
@@ -3972,9 +3940,9 @@ void TestProfiler_ExportFirefoxAndSummaryJson() {
     mod.dllName = "d3d12.dll"; mod.pdbPath = "d3d12.pdb";
     mod.codeRanges = {{0x1000, 0x4000, wdbg::CodeKind::Arm64EC}};
     s.modules.push_back(mod);
-    s.threads.push_back(ProfThreadInfo{42, 420, 9001, 0, 0, "Main"});
+    s.threads.push_back(ProfThreadInfo{42, 420, 0, 0, 0, "Main"});
 
-    // Deliberately push out-of-order timestamps + an off-CPU wait sample to verify sorting & Wait markers!
+    // Deliberately push out-of-order timestamps + an off-CPU wait sample to verify sorting & timeline spans!
     ProfSample sLate{};
     sLate.pid = 42; sLate.tid = 420; sLate.timestampNs = 4000000ULL; sLate.weightNs = 2000000ULL;  // 2.0 ms
     sLate.frames = {
@@ -4003,123 +3971,96 @@ void TestProfiler_ExportFirefoxAndSummaryJson() {
     CHECK(txt.find("SimpleTri12.exe") != std::string::npos);
     CHECK(txt.find("d3d12.dll!Draw") != std::string::npos);
 
-    // Firefox Profiler v48 schema completeness & column consistency checks (must load in profiler.firefox.com)
-    wdbg::Json ffJson = ExportFirefoxProfilerJson(s);
-    CHECK(ffJson["meta"]["version"].AsInt() == 29);
-    CHECK(ffJson["meta"]["preprocessedProfileVersion"].AsInt() == 48);
-    CHECK(ffJson["meta"]["categories"].AsArray().size() == static_cast<size_t>(EcBucket::Count));
-    CHECK(ffJson["meta"].Find("markerSchema") && ffJson["meta"]["markerSchema"].IsArray() &&
-          !ffJson["meta"]["markerSchema"].AsArray().empty());
-    // At v48 a schema's field list is `data` (renamed to `fields` by upgrader [55], which reads `.data` unguarded).
-    for (const auto& ms : ffJson["meta"]["markerSchema"].AsArray()) {
-        CHECK(ms.Find("data") && ms.Find("data")->IsArray() && ms.Find("fields") == nullptr);
-    }
-    {
-        const wdbg::Json* f0 = ffJson["meta"]["markerSchema"].AsArray()[0].Find("data");
-        CHECK(f0 && !f0->AsArray().empty() && f0->AsArray()[0].Find("key") &&
-              f0->AsArray()[0].Find("key")->AsString() == "reason");
-    }
-    CHECK(ffJson.Find("pages") && ffJson["pages"].IsArray());
-    CHECK(ffJson.Find("counters") && ffJson["counters"].IsArray());
-    CHECK(ffJson.Find("profilerOverhead") && ffJson["profilerOverhead"].IsArray());
+    // Native valkprof-v1 JSON for Visual Studio ValkyrieProf tool window + editor heat margin
+    wdbg::Json vp = ExportValkProfJson(s);
+    CHECK(vp["schema"].AsString() == "valkprof-v1");
+    CHECK(vp["meta"]["target"].AsString() == "SimpleTri12.exe");
+    CHECK(vp["meta"]["onCpuSamples"].AsInt() == 2);
+    CHECK(vp["meta"]["offCpuSamples"].AsInt() == 1);
+    CHECK(vp["meta"]["durationMs"].AsDouble() == 5.0);
+    CHECK(vp.Find("globalPmu") == nullptr);
 
-    const auto& threads = ffJson["threads"].AsArray();
+    // EC breakdown carries hex colors for WPF rendering
+    const auto& ecArr = vp["ecBreakdown"].AsArray();
+    CHECK(ecArr.size() == 1);
+    CHECK(ecArr[0].Find("id")->AsString() == "native_arm64ec");
+    CHECK(ecArr[0].Find("color")->AsString() == "#00BFA5");
+
+    // Source-line heat table for VS Editor Heat Margin
+    const auto& heat = vp["lineHeat"].AsArray();
+    CHECK(heat.size() == 1);
+    CHECK(heat[0].Find("file")->AsString() == "d3d12_proxy.cpp");
+    const auto& hlines = heat[0].Find("lines")->AsArray();
+    CHECK(hlines.size() == 1 && hlines[0].Find("line")->AsInt() == 463 && hlines[0].Find("selfSamples")->AsInt() == 2);
+    CHECK(hlines[0].Find("selfPct")->AsDouble() == 100.0);
+
+    // Top-down Flame Graph trie: root(2) -> main(2, self=0) -> Draw(2, self=2)
+    auto& fg = vp["flameGraph"];
+    CHECK(fg["samples"].AsInt() == 2);
+    CHECK(fg["children"].AsArray().size() == 1);
+    const auto& mainNode = fg["children"].AsArray()[0];
+    CHECK(mainNode.Find("name")->AsString() == "main" && mainNode.Find("samples")->AsInt() == 2 &&
+          mainNode.Find("selfSamples")->AsInt() == 0);
+    const auto& drawNode = mainNode.Find("children")->AsArray()[0];
+    CHECK(drawNode.Find("name")->AsString() == "Draw" && drawNode.Find("samples")->AsInt() == 2 &&
+          drawNode.Find("selfSamples")->AsInt() == 2 && drawNode.Find("pct")->AsDouble() == 100.0);
+
+    // Per-thread time-sorted timeline spans: Draw [1..2ms], Wait futex [2..3ms], Draw [3..5ms]
+    const auto& threads = vp["threads"].AsArray();
     CHECK(threads.size() == 1);
-    const auto& t0 = threads[0];
-
-    // On-CPU samples: 2 (wait excluded from CPU samples!), sorted by time (1.0 ms then 3.0 ms), weights in ms (1.0, 2.0)
-    const auto* smp = t0.Find("samples");
-    CHECK(smp && smp->Find("length")->AsInt() == 2);
-    CHECK(smp->Find("weightType")->AsString() == "tracing-ms");
-    const auto& times = smp->Find("time")->AsArray();
-    const auto& weights = smp->Find("weight")->AsArray();
-    CHECK(times.size() == 2 && weights.size() == 2 && smp->Find("stack")->AsArray().size() == 2);
-    CHECK(times[0].AsDouble() == 1.0 && times[1].AsDouble() == 3.0);
-    CHECK(weights[0].AsDouble() == 1.0 && weights[1].AsDouble() == 2.0);
-
-    // Off-CPU Wait marker emitted in thread.markers
-    const auto* mks = t0.Find("markers");
-    CHECK(mks && mks->Find("length")->AsInt() == 1);
-    CHECK(mks->Find("data")->AsArray().size() == 1 && mks->Find("name")->AsArray().size() == 1);
-    CHECK(mks->Find("startTime")->AsArray().size() == 1 && mks->Find("endTime")->AsArray().size() == 1);
-    CHECK(mks->Find("phase")->AsArray().size() == 1 && mks->Find("category")->AsArray().size() == 1);
-
-    // Required v48..v58 tables & columns with consistent lengths
-    const auto* frt = t0.Find("frameTable");
-    CHECK(frt && frt->Find("length")->AsInt() == 2);
-    for (const char* col : {"address", "inlineDepth", "func", "nativeSymbol", "innerWindowID",
-                            "implementation", "category", "subcategory", "line", "column"}) {
-        CHECK(frt->Find(col) && frt->Find(col)->AsArray().size() == 2);
-    }
-    const auto* ft = t0.Find("funcTable");
-    CHECK(ft && ft->Find("length")->AsInt() == 2);
-    for (const char* col : {"name", "fileName", "lineNumber", "columnNumber", "isJS", "relevantForJS", "resource"}) {
-        CHECK(ft->Find(col) && ft->Find(col)->AsArray().size() == 2);
-    }
-    const auto* stt = t0.Find("stackTable");
-    CHECK(stt && stt->Find("length")->AsInt() == 2);
-    for (const char* col : {"prefix", "frame", "category", "subcategory"}) {
-        CHECK(stt->Find(col) && stt->Find(col)->AsArray().size() == 2);
-    }
-    const auto* rt = t0.Find("resourceTable");
-    CHECK(rt && rt->Find("length")->AsInt() == 1);
-    for (const char* col : {"lib", "name", "host", "type"}) {
-        CHECK(rt->Find(col) && rt->Find(col)->AsArray().size() == 1);
-    }
-    const auto* nst = t0.Find("nativeSymbols");
-    CHECK(nst && nst->Find("length")->AsInt() == 0);
-    for (const char* col : {"libIndex", "address", "name", "functionSize"}) {
-        CHECK(nst->Find(col) && nst->Find(col)->AsArray().size() == 0);
-    }
-    CHECK(!t0.Find("stringArray")->AsArray().empty());
-    CheckFirefoxIndexRanges(ffJson);
+    const auto& spans = threads[0].Find("spans")->AsArray();
+    CHECK(spans.size() == 3);
+    CHECK(!spans[0].Find("isOffCpu")->AsBool() && spans[0].Find("startMs")->AsDouble() == 1.0 &&
+          spans[0].Find("endMs")->AsDouble() == 2.0 && spans[0].Find("label")->AsString() == "Draw");
+    CHECK(spans[1].Find("isOffCpu")->AsBool() && spans[1].Find("startMs")->AsDouble() == 2.0 &&
+          spans[1].Find("endMs")->AsDouble() == 3.0 && spans[1].Find("label")->AsString() == "futex");
+    CHECK(!spans[2].Find("isOffCpu")->AsBool() && spans[2].Find("startMs")->AsDouble() == 3.0 &&
+          spans[2].Find("endMs")->AsDouble() == 5.0);
 }
 
-void TestProfiler_FirefoxLibsKeyedByPidAndBase() {
-    // The same DLL name in two processes at different bases: each frame must point at its own process's image.
+void TestProfiler_ValkProfFlameTrieAndTimelineCoalescing() {
     using namespace wdbg::prof;
     ProfileSessionData s{};
-    s.targetName = "test_launcher.exe";
+    s.targetName = "test_host.exe";
     s.agentBuild = "x64";
     s.nativeMachine = "x64";
-    wdbg::ModuleInfo a{};
-    a.pid = 10; a.baseAddress = 0x180000000ULL; a.imageSize = 0x10000; a.dllName = "fake_d3d12.dll";
-    wdbg::ModuleInfo b = a;
-    b.pid = 11; b.baseAddress = 0x7FF810000000ULL;
-    s.modules = {a, b};
-    ProfSample sa{};
-    sa.pid = 10; sa.tid = 100; sa.timestampNs = 1000000ULL;
-    sa.frames = {ResolvedFrame{a.baseAddress + 0x1234, 10, "fake_d3d12.dll", "Draw", "fake_d3d12.cpp", 10}};
-    ProfSample sb = sa;
-    sb.pid = 11; sb.tid = 200;
-    sb.frames = {ResolvedFrame{b.baseAddress + 0x1234, 11, "fake_d3d12.dll", "Draw", "fake_d3d12.cpp", 10}};
-    s.samples = {sa, sb};
+    s.startTimeNs = 0;
 
-    auto cls = SelectClassifier(s);
-    wdbg::Json ff = ExportFirefoxProfilerJson(s, &cls);
-    CheckFirefoxIndexRanges(ff);
-    std::vector<wdbg::Json> libs = ff["libs"].AsArray();
-    CHECK(libs.size() == 2);
-    const auto& threads = ff["threads"].AsArray();
-    CHECK(threads.size() == 2);
-    for (wdbg::Json t : threads) {
-        const int64_t pid = std::stoll(t["pid"].AsString());
-        // Only this process's modules are resources of its thread.
-        CHECK(t["resourceTable"]["length"].AsInt() == 1);
-        const int64_t res = t["funcTable"]["resource"].AsArray()[0].AsInt();
-        CHECK(res == 0);
-        const int64_t lib = t["resourceTable"]["lib"].AsArray()[static_cast<size_t>(res)].AsInt();
-        const uint64_t start = static_cast<uint64_t>(libs[static_cast<size_t>(lib)]["start"].AsInt());
-        CHECK(start == (pid == 10 ? a.baseAddress : b.baseAddress));
+    ResolvedFrame mainFr{0x140001000ULL, 10, "test_host.exe", "main", "test_host.cpp", 10, EcBucket::X64Pe};
+    ResolvedFrame hotA{0x7FF800001000ULL, 10, "fake_d3d12.dll", "ProfHotA", "fake_d3d12.cpp", 710, EcBucket::X64Pe};
+    ResolvedFrame hotB{0x7FF800002000ULL, 10, "fake_d3d12.dll", "ProfHotB", "fake_d3d12.cpp", 720, EcBucket::X64Pe};
+
+    // 3 contiguous 1ms samples in ProfHotA (coalesce into one [0..3ms] span) + 1 sample in ProfHotB ([3..4ms])
+    for (uint64_t i = 0; i < 3; ++i) {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 100; ps.timestampNs = i * 1000000ULL; ps.weightNs = 1000000ULL;
+        ps.frames = {hotA, mainFr};
+        s.samples.push_back(std::move(ps));
+    }
+    {
+        ProfSample ps{};
+        ps.pid = 10; ps.tid = 100; ps.timestampNs = 3000000ULL; ps.weightNs = 1000000ULL;
+        ps.frames = {hotB, mainFr};
+        s.samples.push_back(std::move(ps));
     }
 
-    // Per-image lib arch from the CHPE code map, not from the agent build.
-    s.modules[0].codeRanges = {{0x1000, 0x4000, wdbg::CodeKind::Arm64EC}, {0x5000, 0x1000, wdbg::CodeKind::X64}};
-    s.modules[1].codeRanges = {{0, 0x10000, wdbg::CodeKind::Arm64}};
-    wdbg::Json ff2 = ExportFirefoxProfilerJson(s, &cls);
-    std::vector<wdbg::Json> libs2 = ff2["libs"].AsArray();
-    CHECK(libs2[0]["arch"].AsString() == "arm64ec");
-    CHECK(libs2[1]["arch"].AsString() == "arm64");
+    auto cls = SelectClassifier(s);
+    wdbg::Json vp = ExportValkProfJson(s, &cls);
+    const auto& mainChildren = vp["flameGraph"]["children"].AsArray()[0].Find("children")->AsArray();
+    CHECK(mainChildren.size() == 2);
+    // Heaviest child first: ProfHotA (3 samples, 75%) before ProfHotB (1 sample, 25%)
+    CHECK(mainChildren[0].Find("name")->AsString() == "ProfHotA" && mainChildren[0].Find("samples")->AsInt() == 3 &&
+          mainChildren[0].Find("pct")->AsDouble() == 75.0);
+    CHECK(mainChildren[1].Find("name")->AsString() == "ProfHotB" && mainChildren[1].Find("samples")->AsInt() == 1 &&
+          mainChildren[1].Find("pct")->AsDouble() == 25.0);
+
+    // Adjacent ProfHotA samples coalesced into [0..3ms], followed by ProfHotB [3..4ms]
+    const auto& spans = vp["threads"].AsArray()[0].Find("spans")->AsArray();
+    CHECK(spans.size() == 2);
+    CHECK(spans[0].Find("label")->AsString() == "ProfHotA" && spans[0].Find("startMs")->AsDouble() == 0.0 &&
+          spans[0].Find("endMs")->AsDouble() == 3.0);
+    CHECK(spans[1].Find("label")->AsString() == "ProfHotB" && spans[1].Find("startMs")->AsDouble() == 3.0 &&
+          spans[1].Find("endMs")->AsDouble() == 4.0);
 }
 
 void TestProfiler_ClassifierSelectionSoNamesAndWaitReasons() {
@@ -4287,9 +4228,9 @@ int main() {
         {"Adapter: symbol engine calls serialized across DAP and event threads (B48)", TestAdapter_SymbolEngineCallsAreSerializedB48},
         {"Profiler: ClassifierTable x64 base & ARM64EC/FEX/GPU/Wine plug-in buckets (§8)", TestProfiler_ClassifierAndPlugInBuckets},
         {"Profiler: AggregateProfile hotspots, recursion guard, line heat, waits & PMU (§8)", TestProfiler_AggregateHotspotsRecursionAndMetrics},
-        {"Profiler: Firefox Profiler JSON & Summary JSON/text exporters (§8)", TestProfiler_ExportFirefoxAndSummaryJson},
+        {"Profiler: native valkprof-v1 JSON & Summary JSON/text exporters (§8)", TestProfiler_ExportValkProfAndSummaryJson},
         {"Symbols+Adapter: worktree path-suffix BP matching & DAP message (§7 P2)", TestSymbols_WorktreePathSuffixMatching},
-        {"Profiler: Firefox libs keyed by (pid, base), per-image lib arch (§8)", TestProfiler_FirefoxLibsKeyedByPidAndBase},
+        {"Profiler: valkprof-v1 flame trie ordering & timeline span coalescing (§8)", TestProfiler_ValkProfFlameTrieAndTimelineCoalescing},
         {"Profiler: classifier by host machine, .so.N/full-path names, wait reasons below the scheduler (§8)",
          TestProfiler_ClassifierSelectionSoNamesAndWaitReasons},
     };

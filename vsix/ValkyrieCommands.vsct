@@ -43,6 +43,15 @@
           <ToolTipText>Immediately launch the last ValkyrieDbg target</ToolTipText>
         </Strings>
       </Button>
+
+      <Button guid="guidValkyrieCmdSet" id="cmdidProfilerWindow" priority="0x0102" type="Button">
+        <Parent guid="guidValkyrieCmdSet" id="ValkyrieDebugMenuGroup" />
+        <Icon guid="guidValkyrieIcons" id="bmpSkunkworksIcon" />
+        <Strings>
+          <ButtonText>ValkyrieDbg: Profiler...</ButtonText>
+          <ToolTipText>Open the native ValkyrieProf Flame Graph, PMU &amp; Timeline window</ToolTipText>
+        </Strings>
+      </Button>
     </Buttons>
 
     <Bitmaps>
@@ -60,10 +69,17 @@
     <CommandPlacement guid="guidValkyrieCmdSet" id="cmdidQuickRelaunch" priority="0x0101">
       <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolbarGroup" />
     </CommandPlacement>
+    <CommandPlacement guid="guidValkyrieCmdSet" id="cmdidProfilerWindow" priority="0x0102">
+      <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolsMenuGroup" />
+    </CommandPlacement>
+    <CommandPlacement guid="guidValkyrieCmdSet" id="cmdidProfilerWindow" priority="0x0102">
+      <Parent guid="guidValkyrieCmdSet" id="ValkyrieToolbarGroup" />
+    </CommandPlacement>
   </CommandPlacements>
 
   <KeyBindings>
     <KeyBinding guid="guidValkyrieCmdSet" id="cmdidLaunchDialog" editor="guidVSStd97" key1="V" mod1="Control Shift Alt" />
+    <KeyBinding guid="guidValkyrieCmdSet" id="cmdidProfilerWindow" editor="guidVSStd97" key1="P" mod1="Control Shift Alt" />
   </KeyBindings>
 
   <Symbols>
@@ -78,6 +94,7 @@
       <IDSymbol name="ValkyrieToolbarGroup" value="0x1022" />
       <IDSymbol name="cmdidLaunchDialog" value="0x0100" />
       <IDSymbol name="cmdidQuickRelaunch" value="0x0101" />
+      <IDSymbol name="cmdidProfilerWindow" value="0x0102" />
     </GuidSymbol>
     <GuidSymbol name="guidValkyrieIcons" value="{B333AF6F-8C1E-4D9A-9F41-7E2A9D10C553}">
       <IDSymbol name="bmpSkunkworksIcon" value="1" />

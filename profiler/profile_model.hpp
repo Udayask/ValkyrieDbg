@@ -31,7 +31,6 @@ inline const char* SampleSourceName(SampleSource s) {
 }
 
 // EC/emulation classification buckets (HANDOFF §8.3).
-// Order matches Firefox Profiler category indices (0..10).
 enum class EcBucket : uint8_t {
     NativeArm64 = 0,
     NativeArm64EC = 1,
@@ -79,19 +78,19 @@ inline const char* EcBucketName(EcBucket b) {
     }
 }
 
-inline const char* EcBucketColor(EcBucket b) {
+inline const char* EcBucketHexColor(EcBucket b) {
     switch (b) {
-    case EcBucket::NativeArm64: return "green";
-    case EcBucket::NativeArm64EC: return "teal";
-    case EcBucket::X64Pe: return "blue";
-    case EcBucket::FexJit: return "orange";
-    case EcBucket::EmulatorRuntime: return "yellow";
-    case EcBucket::EcThunk: return "purple";
-    case EcBucket::WinePe: return "lightblue";
-    case EcBucket::WineUnix: return "magenta";
-    case EcBucket::GpuDriver: return "red";
-    case EcBucket::Kernel: return "brown";
-    default: return "grey";
+    case EcBucket::NativeArm64: return "#2ECC71";
+    case EcBucket::NativeArm64EC: return "#00BFA5";
+    case EcBucket::X64Pe: return "#29B6F6";
+    case EcBucket::FexJit: return "#FF9100";
+    case EcBucket::EmulatorRuntime: return "#FFD600";
+    case EcBucket::EcThunk: return "#AB47BC";
+    case EcBucket::WinePe: return "#4FC3F7";
+    case EcBucket::WineUnix: return "#EC407A";
+    case EcBucket::GpuDriver: return "#EF5350";
+    case EcBucket::Kernel: return "#8D6E63";
+    default: return "#607D8B";
     }
 }
 

@@ -1311,6 +1311,7 @@ def tc65_vsix_bundle_integrity():
         "Native/dbg_adapter.exe",
         "Native/msdia140.dll",
         "Native/dbg_agent.exe",
+        "Native/valk_prof.exe",
     }
     with zipfile.ZipFile(VSIX_PATH, "r") as zf:
         missing = required - set(zf.namelist())
@@ -1319,6 +1320,8 @@ def tc65_vsix_bundle_integrity():
         assert "ValkyrieDbg" in manifest and "[17.0,19.0)" in manifest
         assert zf.read("Native/dbg_adapter.exe") == open(ADAPTER_EXE, "rb").read()
         assert zf.read("Native/dbg_agent.exe") == open(AGENT_EXE, "rb").read()
+        prof_exe = os.path.join(REL_DIR, "valk_prof.exe")
+        assert zf.read("Native/valk_prof.exe") == open(prof_exe, "rb").read()
         # Native ARM64EC agent (tools\build_arm64ec.bat). The VSIX build only warns when it's missing, so check
         # it whenever the ARM64EC build exists here.
         ec_agent = os.path.join(ROOT, "build-arm64ec", "bin", "Release", "dbg_agent.exe")

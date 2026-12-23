@@ -9,6 +9,7 @@ namespace ValkyrieDbg
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
     [Guid(PackageGuidString)]
     [ProvideMenuResource("Menus.ctmenu", 1)]
+    [ProvideToolWindow(typeof(ProfilerToolWindow))]
     public sealed class ValkyriePackage : AsyncPackage
     {
         public const string PackageGuidString = "b333af6f-8c1e-4d9a-9f41-7e2a9d10c551";

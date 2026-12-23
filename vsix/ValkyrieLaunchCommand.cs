@@ -16,6 +16,7 @@ namespace ValkyrieDbg
     {
         public const int CmdIdLaunchDialog = 0x0100;
         public const int CmdIdQuickRelaunch = 0x0101;
+        public const int CmdIdProfilerWindow = 0x0102;
         public static readonly Guid CommandSet = new Guid("b333af6f-8c1e-4d9a-9f41-7e2a9d10c552");
 
         private readonly AsyncPackage _package;
@@ -30,6 +31,9 @@ namespace ValkyrieDbg
 
             var quickId = new CommandID(CommandSet, CmdIdQuickRelaunch);
             commandService.AddCommand(new MenuCommand(ExecuteQuickRelaunch, quickId));
+
+            var profId = new CommandID(CommandSet, CmdIdProfilerWindow);
+            commandService.AddCommand(new MenuCommand(ExecuteProfilerWindow, profId));
         }
 
         public static ValkyrieLaunchCommand Instance { get; private set; }
@@ -70,6 +74,14 @@ namespace ValkyrieDbg
                 return;
             }
             StartDebugging(config);
+        }
+
+        private void ExecuteProfilerWindow(object sender, EventArgs e)
+        {
+            _ = _package.JoinableTaskFactory.RunAsync(async () =>
+            {
+                await _package.ShowToolWindowAsync(typeof(ProfilerToolWindow), 0, true, _package.DisposalToken);
+            });
         }
 
         private void StartDebugging(LaunchConfig config)

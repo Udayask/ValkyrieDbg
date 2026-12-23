@@ -48,10 +48,18 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="FlameGraphControl.cs" />
     <Compile Include="LaunchConfig.cs" />
     <Compile Include="LaunchDialog.xaml.cs">
       <DependentUpon>LaunchDialog.xaml</DependentUpon>
     </Compile>
+    <Compile Include="ProfileHeatMargin.cs" />
+    <Compile Include="ProfilerModel.cs" />
+    <Compile Include="ProfilerToolWindow.cs" />
+    <Compile Include="ProfilerToolWindowControl.xaml.cs">
+      <DependentUpon>ProfilerToolWindowControl.xaml</DependentUpon>
+    </Compile>
+    <Compile Include="ThreadTimelineControl.cs" />
     <Compile Include="ValkyrieLaunchCommand.cs" />
     <Compile Include="ValkyriePackage.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
@@ -59,6 +67,10 @@
 
   <ItemGroup>
     <Page Include="LaunchDialog.xaml">
+      <SubType>Designer</SubType>
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="ProfilerToolWindowControl.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
     </Page>
@@ -114,6 +126,11 @@
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
       <IncludeInVSIX>true</IncludeInVSIX>
     </Content>
+    <Content Include="..\build\bin\Release\valk_prof.exe">
+      <Link>Native\valk_prof.exe</Link>
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <IncludeInVSIX>true</IncludeInVSIX>
+    </Content>
     <!-- Native ARM64EC agent for Wine ARM64EC on Android (tools\build_arm64ec.bat). Copy it into the Winlator
          container instead of the x64 agent: it runs natively instead of under FEX. -->
     <Content Include="..\build-arm64ec\bin\Release\dbg_agent.exe" Condition="Exists('..\build-arm64ec\bin\Release\dbg_agent.exe')">
@@ -152,6 +169,7 @@
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />
     <Reference Include="System" />
+    <Reference Include="System.ComponentModel.Composition" />
     <Reference Include="System.Design" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.IO.Compression" />
