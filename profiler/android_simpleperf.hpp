@@ -28,10 +28,12 @@
 
 namespace wdbg::prof {
 
-// Default 9 grouped ARMv8 PMU counters verified in Phase 0 Spike 1 (HANDOFF §8.3, §8.7 #1).
+// Default 7 grouped ARMv8 PMU counters: fits natively on 1 dedicated cycle counter + 6 programmable
+// ARMv8 PMUv3 slots with zero hardware multiplexing (avoids >100% stall skew). All 9 counters including
+// L1I/L1D TLB refills remain supported via --pmu-events and PerfDataReader.
 inline constexpr const char* kDefaultAndroidPmuGroup =
     "raw-cpu-cycles,raw-inst-retired,raw-l1d-cache-refill,raw-l2d-cache-refill,"
-    "raw-br-mis-pred,raw-stall-frontend,raw-stall-backend,raw-l1i-tlb-refill,raw-l1d-tlb-refill";
+    "raw-br-mis-pred,raw-stall-frontend,raw-stall-backend";
 
 struct PerfFileImportConfig {
     std::string perfDataPath;
@@ -513,6 +515,9 @@ public:
 
                     ImportPerfDataToSession(perf, impOpts, ks.SymbolCount() > 0 ? &ks : nullptr,
                                             resolveElf, resolvePe, agentMods, agentThreads, out);
+                    // Reconcile overlapping x64 Timer + simpleperf FEX-JIT samples (1.0x wall time,
+                    // guest function/line heat + real hardware PMU + FEX JIT bucket).
+                    ReconcileAndroidHybridSamples(out, SelectClassifier(out));
                 }
             }
             if (!m_cfg.keepRemoteFiles) {

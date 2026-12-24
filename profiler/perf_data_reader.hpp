@@ -110,6 +110,10 @@ struct PerfSampleRecord {
     uint64_t period = 0;
     uint16_t misc = 0;
     bool isOffCpu = false;
+    bool hasTimeEnabled = false;
+    bool hasTimeRunning = false;
+    uint64_t timeEnabled = 0;
+    uint64_t timeRunning = 0;
     std::vector<uint64_t> callchain; // leaf-first user/kernel IPs (PERF_CONTEXT_* stripped)
     std::vector<ProfCounterValue> counters; // Normalized CounterKind deltas for this sample
     std::vector<uint8_t> stackBytes;
@@ -294,18 +298,15 @@ public:
         }
 
         // 3. Walk data section records
-        // Track previous cumulative counter values per (tid, eventId) to turn PERF_SAMPLE_READ into per-sample deltas.
-        struct TidEvtKey {
-            uint32_t tid;
-            uint64_t eventId;
-            bool operator==(const TidEvtKey& o) const { return tid == o.tid && eventId == o.eventId; }
+        // Collect raw PERF_RECORD_SAMPLE entries first so we can sort chronologically by timeNs BEFORE
+        // computing cumulative PERF_SAMPLE_READ deltas. Linux perf.data per-CPU ring buffers are not strictly
+        // time-ordered across CPUs, and out-of-order cumulative reads would otherwise trigger wrap-around spikes.
+        struct RawSample {
+            PerfSampleRecord rec{};
+            uint16_t attrCounterKind = 0;
+            std::vector<PerfReadEntry> readEntries;
         };
-        struct TidEvtHash {
-            size_t operator()(const TidEvtKey& k) const {
-                return std::hash<uint64_t>{}(k.eventId) ^ (std::hash<uint32_t>{}(k.tid) * 2654435761u);
-            }
-        };
-        std::unordered_map<TidEvtKey, uint64_t, TidEvtHash> prevReadVal;
+        std::vector<RawSample> rawSamples;
 
         size_t pos = static_cast<size_t>(dataOff);
         const size_t dataEnd = static_cast<size_t>(dataOff + dataLen);
@@ -344,10 +345,76 @@ public:
                 c.comm = RdCString(rec + 8, recPayload - 8);
                 out.comms.push_back(std::move(c));
             } else if (recType == perf_uapi::kRecSample && !out.attrs.empty()) {
-                ParseSampleRecord(rec, recPayload, recMisc, out, prevReadVal);
+                RawSample rs{};
+                if (ParseSampleRecord(rec, recPayload, recMisc, out, rs.rec, rs.attrCounterKind, rs.readEntries)) {
+                    rawSamples.push_back(std::move(rs));
+                }
             }
 
             pos += recSize;
+        }
+
+        // Chronological sort (preserving record order on equal/zero timestamps) before delta computation
+        std::stable_sort(rawSamples.begin(), rawSamples.end(), [](const RawSample& a, const RawSample& b) {
+            if (a.rec.timeNs == 0 || b.rec.timeNs == 0) return false;
+            return a.rec.timeNs < b.rec.timeNs;
+        });
+
+        struct TidEvtKey {
+            uint32_t tid;
+            uint64_t eventId;
+            bool operator==(const TidEvtKey& o) const { return tid == o.tid && eventId == o.eventId; }
+        };
+        struct TidEvtHash {
+            size_t operator()(const TidEvtKey& k) const {
+                return std::hash<uint64_t>{}(k.eventId) ^ (std::hash<uint32_t>{}(k.tid) * 2654435761u);
+            }
+        };
+        struct PrevReadState {
+            uint64_t value = 0;
+            uint64_t timeRunning = 0;
+            bool hasTimeRunning = false;
+        };
+        std::unordered_map<TidEvtKey, PrevReadState, TidEvtHash> prevReadVal;
+
+        out.samples.reserve(rawSamples.size());
+        for (auto& rs : rawSamples) {
+            auto& s = rs.rec;
+            if (!rs.readEntries.empty()) {
+                for (const auto& re : rs.readEntries) {
+                    uint16_t ck = 0;
+                    if (auto it = out.attrIndexByEventId.find(re.eventId); it != out.attrIndexByEventId.end()) {
+                        ck = out.attrs[it->second].counterKind;
+                    } else {
+                        ck = rs.attrCounterKind;
+                    }
+                    if (ck == 0) continue;
+
+                    const TidEvtKey key{s.tid, re.eventId};
+                    uint64_t delta = re.value;
+                    bool groupRan = true;
+                    auto pit = prevReadVal.find(key);
+                    if (pit != prevReadVal.end()) {
+                        if (s.hasTimeRunning && pit->second.hasTimeRunning &&
+                            s.timeRunning <= pit->second.timeRunning) {
+                            // Counter group wasn't scheduled during this interval (multiplexed out)
+                            groupRan = false;
+                        }
+                        delta = (re.value >= pit->second.value) ? (re.value - pit->second.value) : 0;
+                        pit->second = PrevReadState{re.value, s.timeRunning, s.hasTimeRunning};
+                    } else {
+                        if (s.hasTimeRunning && s.timeRunning == 0) groupRan = false;
+                        prevReadVal[key] = PrevReadState{re.value, s.timeRunning, s.hasTimeRunning};
+                    }
+                    if (groupRan && delta > 0) {
+                        s.counters.push_back(ProfCounterValue{ck, delta});
+                    }
+                }
+            } else if (rs.attrCounterKind != 0 && s.period > 0) {
+                // Single-event sampling without PERF_SAMPLE_READ: attribute sample period to this event's counter
+                s.counters.push_back(ProfCounterValue{rs.attrCounterKind, s.period});
+            }
+            out.samples.push_back(std::move(s));
         }
 
         return true;
@@ -455,16 +522,16 @@ private:
         }
     }
 
-    template <typename PrevMap>
-    static void ParseSampleRecord(const uint8_t* rec, size_t len, uint16_t misc, PerfDataFile& out,
-                                  PrevMap& prevReadVal) {
+    static bool ParseSampleRecord(const uint8_t* rec, size_t len, uint16_t misc, PerfDataFile& out,
+                                  PerfSampleRecord& s, uint16_t& outAttrCounterKind,
+                                  std::vector<PerfReadEntry>& readEntries) {
         size_t pos = 0;
         const PerfAttrDesc* attr = &out.attrs[0];
         uint64_t eventId = attr->ids.empty() ? 0 : attr->ids[0];
 
         // If PERF_SAMPLE_IDENTIFIER is set on attrs[0], read leading u64 id first to resolve the exact attr.
         if ((attr->sampleType & perf_uapi::kSampleIdentifier) != 0) {
-            if (pos + 8 > len) return;
+            if (pos + 8 > len) return false;
             eventId = RdU64(rec + pos);
             pos += 8;
             if (auto it = out.attrIndexByEventId.find(eventId); it != out.attrIndexByEventId.end()) {
@@ -473,9 +540,10 @@ private:
         }
 
         const uint64_t st = attr->sampleType;
-        PerfSampleRecord s{};
+        s = PerfSampleRecord{};
         s.eventId = eventId;
         s.misc = misc;
+        readEntries.clear();
 
         auto readU64 = [&](uint64_t& dst) -> bool {
             if (pos + 8 > len) return false;
@@ -491,78 +559,89 @@ private:
         };
 
         if (st & perf_uapi::kSampleIp) {
-            if (!readU64(s.ip)) return;
+            if (!readU64(s.ip)) return false;
         }
         if (st & perf_uapi::kSampleTid) {
-            if (!readU32(s.pid) || !readU32(s.tid)) return;
+            if (!readU32(s.pid) || !readU32(s.tid)) return false;
         }
         if (st & perf_uapi::kSampleTime) {
-            if (!readU64(s.timeNs)) return;
+            if (!readU64(s.timeNs)) return false;
         }
         if (st & perf_uapi::kSampleAddr) {
             uint64_t dummy = 0;
-            if (!readU64(dummy)) return;
+            if (!readU64(dummy)) return false;
         }
         if (st & perf_uapi::kSampleId) {
-            if (!readU64(s.eventId)) return;
+            if (!readU64(s.eventId)) return false;
             if (auto it = out.attrIndexByEventId.find(s.eventId); it != out.attrIndexByEventId.end()) {
                 attr = &out.attrs[it->second];
             }
         }
         if (st & perf_uapi::kSampleStreamId) {
             uint64_t dummy = 0;
-            if (!readU64(dummy)) return;
+            if (!readU64(dummy)) return false;
         }
         if (st & perf_uapi::kSampleCpu) {
             uint32_t res = 0;
-            if (!readU32(s.cpu) || !readU32(res)) return;
+            if (!readU32(s.cpu) || !readU32(res)) return false;
         }
         if (st & perf_uapi::kSamplePeriod) {
-            if (!readU64(s.period)) return;
+            if (!readU64(s.period)) return false;
         } else {
             s.period = attr->samplePeriod;
         }
 
         // PERF_SAMPLE_READ: single counter or grouped PMU counters (simpleperf --group)
-        std::vector<PerfReadEntry> readEntries;
         if (st & perf_uapi::kSampleRead) {
             const uint64_t rf = attr->readFormat;
             if (rf & perf_uapi::kFormatGroup) {
                 uint64_t nr = 0;
-                if (!readU64(nr) || nr > 64) return;
-                if (rf & perf_uapi::kFormatTotalTimeEnabled) { uint64_t t = 0; if (!readU64(t)) return; }
-                if (rf & perf_uapi::kFormatTotalTimeRunning) { uint64_t t = 0; if (!readU64(t)) return; }
+                if (!readU64(nr) || nr > 64) return false;
+                if (rf & perf_uapi::kFormatTotalTimeEnabled) {
+                    if (!readU64(s.timeEnabled)) return false;
+                    s.hasTimeEnabled = true;
+                }
+                if (rf & perf_uapi::kFormatTotalTimeRunning) {
+                    if (!readU64(s.timeRunning)) return false;
+                    s.hasTimeRunning = true;
+                }
                 readEntries.reserve(static_cast<size_t>(nr));
                 for (uint64_t i = 0; i < nr; ++i) {
                     PerfReadEntry re{};
-                    if (!readU64(re.value)) return;
+                    if (!readU64(re.value)) return false;
                     if (rf & perf_uapi::kFormatId) {
-                        if (!readU64(re.eventId)) return;
+                        if (!readU64(re.eventId)) return false;
                     } else if (i < out.attrs.size() && !out.attrs[static_cast<size_t>(i)].ids.empty()) {
                         re.eventId = out.attrs[static_cast<size_t>(i)].ids[0];
                     }
-                    if (rf & perf_uapi::kFormatLost) { uint64_t l = 0; if (!readU64(l)) return; }
+                    if (rf & perf_uapi::kFormatLost) { uint64_t l = 0; if (!readU64(l)) return false; }
                     readEntries.push_back(re);
                 }
             } else {
                 PerfReadEntry re{};
                 re.eventId = s.eventId;
-                if (!readU64(re.value)) return;
-                if (rf & perf_uapi::kFormatTotalTimeEnabled) { uint64_t t = 0; if (!readU64(t)) return; }
-                if (rf & perf_uapi::kFormatTotalTimeRunning) { uint64_t t = 0; if (!readU64(t)) return; }
-                if (rf & perf_uapi::kFormatId) { if (!readU64(re.eventId)) return; }
-                if (rf & perf_uapi::kFormatLost) { uint64_t l = 0; if (!readU64(l)) return; }
+                if (!readU64(re.value)) return false;
+                if (rf & perf_uapi::kFormatTotalTimeEnabled) {
+                    if (!readU64(s.timeEnabled)) return false;
+                    s.hasTimeEnabled = true;
+                }
+                if (rf & perf_uapi::kFormatTotalTimeRunning) {
+                    if (!readU64(s.timeRunning)) return false;
+                    s.hasTimeRunning = true;
+                }
+                if (rf & perf_uapi::kFormatId) { if (!readU64(re.eventId)) return false; }
+                if (rf & perf_uapi::kFormatLost) { uint64_t l = 0; if (!readU64(l)) return false; }
                 readEntries.push_back(re);
             }
         }
 
         if (st & perf_uapi::kSampleCallchain) {
             uint64_t nr = 0;
-            if (!readU64(nr) || nr > 1024) return;
+            if (!readU64(nr) || nr > 1024) return false;
             s.callchain.reserve(static_cast<size_t>(nr));
             for (uint64_t i = 0; i < nr; ++i) {
                 uint64_t ip = 0;
-                if (!readU64(ip)) return;
+                if (!readU64(ip)) return false;
                 if (ip >= perf_uapi::kPerfContextMax || ip == 0) continue; // Strip PERF_CONTEXT_* sentinels
                 s.callchain.push_back(ip);
             }
@@ -570,30 +649,30 @@ private:
 
         if (st & perf_uapi::kSampleRaw) {
             uint32_t rawSize = 0;
-            if (!readU32(rawSize) || pos + rawSize > len) return;
+            if (!readU32(rawSize) || pos + rawSize > len) return false;
             pos += rawSize;
         }
         if (st & perf_uapi::kSampleBranchStack) {
             uint64_t bnr = 0;
-            if (!readU64(bnr) || bnr > 4096 || pos + static_cast<size_t>(bnr) * 24 > len) return;
+            if (!readU64(bnr) || bnr > 4096 || pos + static_cast<size_t>(bnr) * 24 > len) return false;
             pos += static_cast<size_t>(bnr) * 24;
         }
         if (st & perf_uapi::kSampleRegsUser) {
             uint64_t abi = 0;
-            if (!readU64(abi)) return;
+            if (!readU64(abi)) return false;
             if (abi != 0) {
                 const uint32_t nRegs = PopCount64(attr->sampleRegsUser);
                 s.userRegs.reserve(nRegs);
                 for (uint32_t i = 0; i < nRegs; ++i) {
                     uint64_t r = 0;
-                    if (!readU64(r)) return;
+                    if (!readU64(r)) return false;
                     s.userRegs.push_back(r);
                 }
             }
         }
         if (st & perf_uapi::kSampleStackUser) {
             uint64_t stkSize = 0;
-            if (!readU64(stkSize) || stkSize > 65536 || pos + stkSize > len) return;
+            if (!readU64(stkSize) || stkSize > 65536 || pos + stkSize > len) return false;
             if (stkSize > 0) {
                 const uint8_t* stkPtr = rec + pos;
                 pos += static_cast<size_t>(stkSize);
@@ -607,36 +686,8 @@ private:
         }
 
         s.isOffCpu = attr->isOffCpuEvent;
-
-        // Convert cumulative PERF_SAMPLE_READ values into per-sample counter deltas keyed by (tid, eventId)
-        if (!readEntries.empty()) {
-            for (const auto& re : readEntries) {
-                uint16_t ck = 0;
-                if (auto it = out.attrIndexByEventId.find(re.eventId); it != out.attrIndexByEventId.end()) {
-                    ck = out.attrs[it->second].counterKind;
-                } else {
-                    ck = attr->counterKind;
-                }
-                if (ck == 0) continue;
-                typename PrevMap::key_type key{s.tid, re.eventId};
-                uint64_t delta = re.value;
-                auto pit = prevReadVal.find(key);
-                if (pit != prevReadVal.end()) {
-                    delta = (re.value >= pit->second) ? (re.value - pit->second) : re.value;
-                    pit->second = re.value;
-                } else {
-                    prevReadVal[key] = re.value;
-                }
-                if (delta > 0) {
-                    s.counters.push_back(ProfCounterValue{ck, delta});
-                }
-            }
-        } else if (attr->counterKind != 0 && s.period > 0) {
-            // Single-event sampling without PERF_SAMPLE_READ: attribute sample period to this event's counter
-            s.counters.push_back(ProfCounterValue{attr->counterKind, s.period});
-        }
-
-        out.samples.push_back(std::move(s));
+        outAttrCounterKind = attr->counterKind;
+        return true;
     }
 };
 
@@ -686,7 +737,7 @@ public:
     void AddSample(uint64_t sampleType, uint64_t readFormat, uint64_t eventId, uint64_t ip,
                    uint32_t pid, uint32_t tid, uint64_t timeNs, uint32_t cpu, uint64_t period,
                    const std::vector<PerfReadEntry>& readGroup, const std::vector<uint64_t>& callchain,
-                   uint16_t misc = 2) {
+                   uint16_t misc = 2, uint64_t timeEnabledOverride = 0, uint64_t timeRunningOverride = 0) {
         std::vector<uint8_t> p;
         if (sampleType & perf_uapi::kSampleIdentifier) PushU64(p, eventId);
         if (sampleType & perf_uapi::kSampleIp) PushU64(p, ip);
@@ -696,18 +747,20 @@ public:
         if (sampleType & perf_uapi::kSampleCpu) { PushU32(p, cpu); PushU32(p, 0); }
         if (sampleType & perf_uapi::kSamplePeriod) PushU64(p, period);
         if (sampleType & perf_uapi::kSampleRead) {
+            const uint64_t tEn = timeEnabledOverride ? timeEnabledOverride : (timeNs ? timeNs : 1000ULL);
+            const uint64_t tRun = timeRunningOverride ? timeRunningOverride : tEn;
             if (readFormat & perf_uapi::kFormatGroup) {
                 PushU64(p, static_cast<uint64_t>(readGroup.size()));
-                if (readFormat & perf_uapi::kFormatTotalTimeEnabled) PushU64(p, 1000);
-                if (readFormat & perf_uapi::kFormatTotalTimeRunning) PushU64(p, 1000);
+                if (readFormat & perf_uapi::kFormatTotalTimeEnabled) PushU64(p, tEn);
+                if (readFormat & perf_uapi::kFormatTotalTimeRunning) PushU64(p, tRun);
                 for (const auto& re : readGroup) {
                     PushU64(p, re.value);
                     if (readFormat & perf_uapi::kFormatId) PushU64(p, re.eventId);
                 }
             } else if (!readGroup.empty()) {
                 PushU64(p, readGroup[0].value);
-                if (readFormat & perf_uapi::kFormatTotalTimeEnabled) PushU64(p, 1000);
-                if (readFormat & perf_uapi::kFormatTotalTimeRunning) PushU64(p, 1000);
+                if (readFormat & perf_uapi::kFormatTotalTimeEnabled) PushU64(p, tEn);
+                if (readFormat & perf_uapi::kFormatTotalTimeRunning) PushU64(p, tRun);
                 if (readFormat & perf_uapi::kFormatId) PushU64(p, readGroup[0].eventId);
             }
         }

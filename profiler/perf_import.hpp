@@ -12,10 +12,12 @@
 #include "profile_model.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -117,6 +119,11 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
     };
 
     // 2. Thread names from PERF_RECORD_COMM + agentThreads (§8.7 #4)
+    // Fold Linux perf tids onto agent Windows tids so both sources share one timeline track:
+    //   (a) exact ProfThreadInfo::unixTid match,
+    //   (b) unique 15-char Linux comm prefix match against agent thread name (Wine forwards SetThreadDescription
+    //       to /proc/<pid>/task/<tid>/comm truncated to 15 chars, e.g. "MainRenderThrea" <-> "MainRenderThread"),
+    //   (c) Linux thread-group leader (tid == filterPid) -> first unclaimed agent thread (main thread).
     std::unordered_map<uint32_t, std::string> commByTid;
     for (const auto& c : perf.comms) {
         if (opts.filterPid != 0 && c.pid != 0 && c.pid != opts.filterPid) continue;
@@ -129,9 +136,76 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
         return false;
     };
     std::unordered_map<uint32_t, uint32_t> winTidByUnixTid;
+    std::unordered_set<uint32_t> claimedWinTids;
     for (const auto& t : agentThreads) {
         if (!hasThread(t.tid)) out.threads.push_back(t);
-        if (opts.agentPid != 0 && t.pid == opts.agentPid && t.unixTid != 0) winTidByUnixTid[t.unixTid] = t.tid;
+        if (opts.agentPid != 0 && t.pid == opts.agentPid && t.unixTid != 0) {
+            winTidByUnixTid[t.unixTid] = t.tid;
+            claimedWinTids.insert(t.tid);
+        }
+    }
+
+    if (opts.agentPid != 0) {
+        // Collect all Linux tids present in comms or samples for filterPid
+        std::vector<uint32_t> linuxTids;
+        std::unordered_set<uint32_t> seenLinuxTids;
+        auto noteLinuxTid = [&](uint32_t ltid) {
+            if (ltid != 0 && seenLinuxTids.insert(ltid).second) linuxTids.push_back(ltid);
+        };
+        if (opts.filterPid != 0) noteLinuxTid(opts.filterPid);
+        for (const auto& [ltid, _] : commByTid) noteLinuxTid(ltid);
+        for (const auto& s : perf.samples) {
+            if (opts.filterPid != 0 && s.pid != 0 && s.pid != opts.filterPid) continue;
+            noteLinuxTid(s.tid);
+        }
+
+        // (b) Unique case-insensitive comm <-> agentThread.name match (exact or 15-char Linux comm truncation)
+        for (uint32_t ltid : linuxTids) {
+            if (winTidByUnixTid.count(ltid)) continue;
+            auto cit = commByTid.find(ltid);
+            if (cit == commByTid.end() || cit->second.size() < 4) continue;
+            const std::string commLow = detail::ToLowerAscii(cit->second);
+            uint32_t matchWinTid = 0;
+            int matches = 0;
+            for (const auto& t : out.threads) {
+                if (t.pid != opts.agentPid || claimedWinTids.count(t.tid) || t.name.empty()) continue;
+                const std::string nameLow = detail::ToLowerAscii(t.name);
+                const bool eq = (nameLow == commLow);
+                const bool truncPrefix = (commLow.size() == 15 && nameLow.size() > 15 &&
+                                          nameLow.compare(0, 15, commLow) == 0);
+                if (eq || truncPrefix) {
+                    matchWinTid = t.tid;
+                    ++matches;
+                }
+            }
+            if (matches == 1 && matchWinTid != 0) {
+                winTidByUnixTid[ltid] = matchWinTid;
+                claimedWinTids.insert(matchWinTid);
+                for (auto& t : out.threads) {
+                    if (t.pid == opts.agentPid && t.tid == matchWinTid) {
+                        if (t.unixTid == 0) t.unixTid = ltid;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // (c) Main thread: Linux thread-group leader (tid == filterPid) -> first unclaimed agent thread
+        if (opts.filterPid != 0 && !winTidByUnixTid.count(opts.filterPid)) {
+            for (auto& t : out.threads) {
+                if (t.pid == opts.agentPid && !claimedWinTids.count(t.tid)) {
+                    winTidByUnixTid[opts.filterPid] = t.tid;
+                    claimedWinTids.insert(t.tid);
+                    if (t.unixTid == 0) t.unixTid = opts.filterPid;
+                    if (t.name.empty()) {
+                        if (auto cit = commByTid.find(opts.filterPid); cit != commByTid.end()) {
+                            t.name = cit->second;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     // 3. Convert PerfSampleRecord -> ProfSample with hybrid PE + ELF + kallsyms symbolization
@@ -233,6 +307,24 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
         ps.isOffCpu = s.isOffCpu;
         ps.counters = s.counters;
 
+        // B57: Guard against impossible per-sample stall ratios (>100% due to sequential register reads
+        // across PMU overflow or multiplexing skew on low-cycle cells): cap frontend/backend stalls at cycles.
+        if (!ps.counters.empty()) {
+            uint64_t cyc = 0;
+            for (const auto& c : ps.counters) {
+                if (c.counterId == static_cast<uint16_t>(CounterKind::CpuCycles)) cyc += c.value;
+            }
+            if (cyc > 0) {
+                for (auto& c : ps.counters) {
+                    if ((c.counterId == static_cast<uint16_t>(CounterKind::StallFrontend) ||
+                         c.counterId == static_cast<uint16_t>(CounterKind::StallBackend)) &&
+                        c.value > cyc) {
+                        c.value = cyc;
+                    }
+                }
+            }
+        }
+
         // Weight: elapsed time since thread's previous sample (clamped) or default period
         uint64_t weightNs = defaultWeightNs;
         if (ps.timestampNs > 0) {
@@ -284,6 +376,136 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
         if (out.startTimeNs == 0 || minTime < out.startTimeNs) out.startTimeNs = minTime;
         if (maxTime + defaultWeightNs > out.endTimeNs) out.endTimeNs = maxTime + defaultWeightNs;
     }
+}
+
+// Reconciles hybrid --android captures where both SampleSource::Perf (simpleperf PMU) and
+// SampleSource::Timer (ValkAgent guest x64 RIPs) sampled the same emulated x64 thread simultaneously:
+//   - Pairs anonymous FEX-JIT perf samples with the nearest on-CPU Timer x64 sample (same tid, +/- 50 ms),
+//     grafting the guest x64 callstack (function, source file, line) onto the perf sample while tagging
+//     frame 0 as EcBucket::FexJit so hardware PMU metrics, source-line heat, and the FEX JIT bucket all
+//     survive with 1.0x wall time instead of 2.0x double-counting.
+//   - For EmulatorRuntime (libarm64ecfex.dll) perf samples, appends the paired guest x64 frames as callers
+//     below the runtime frame so inclusive function attribution is preserved.
+//   - Drops redundant on-CPU Timer x64 samples whose timestamp is already covered by a Perf sample on the
+//     same thread (within +/- 25 ms), while keeping all off-CPU Timer samples (B54) and any Timer samples
+//     captured outside simpleperf's active window (e.g. startup before attach).
+inline void ReconcileAndroidHybridSamples(ProfileSessionData& sess, const ClassifierTable& cls) {
+    bool hasPerf = false;
+    bool hasOnCpuTimer = false;
+    for (const auto& s : sess.samples) {
+        if (s.source == SampleSource::Perf && !s.isOffCpu) hasPerf = true;
+        if (s.source == SampleSource::Timer && !s.isOffCpu) hasOnCpuTimer = true;
+    }
+    if (!hasPerf || !hasOnCpuTimer) return;
+
+    struct TimedIdx {
+        uint64_t ts = 0;
+        size_t idx = 0;
+    };
+    std::unordered_map<uint32_t, std::vector<TimedIdx>> timerByTid;
+    std::vector<TimedIdx> allTimers;
+    std::unordered_map<uint32_t, std::vector<uint64_t>> perfTsByTid;
+    std::vector<uint64_t> allPerfTs;
+
+    for (size_t i = 0; i < sess.samples.size(); ++i) {
+        const auto& s = sess.samples[i];
+        if (s.isOffCpu) continue;
+        if (s.source == SampleSource::Timer && !s.frames.empty()) {
+            timerByTid[s.tid].push_back(TimedIdx{s.timestampNs, i});
+            allTimers.push_back(TimedIdx{s.timestampNs, i});
+        } else if (s.source == SampleSource::Perf) {
+            perfTsByTid[s.tid].push_back(s.timestampNs);
+            allPerfTs.push_back(s.timestampNs);
+        }
+    }
+
+    auto cmpTimed = [](const TimedIdx& a, const TimedIdx& b) { return a.ts < b.ts; };
+    for (auto& [tid, vec] : timerByTid) std::sort(vec.begin(), vec.end(), cmpTimed);
+    std::sort(allTimers.begin(), allTimers.end(), cmpTimed);
+    for (auto& [tid, vec] : perfTsByTid) std::sort(vec.begin(), vec.end());
+    std::sort(allPerfTs.begin(), allPerfTs.end());
+
+    auto findNearestTimer = [&](const std::vector<TimedIdx>& vec, uint64_t ts, uint64_t maxDiffNs) -> const ProfSample* {
+        if (vec.empty()) return nullptr;
+        auto it = std::lower_bound(vec.begin(), vec.end(), ts,
+                                   [](const TimedIdx& e, uint64_t v) { return e.ts < v; });
+        const TimedIdx* best = nullptr;
+        uint64_t bestDiff = UINT64_MAX;
+        if (it != vec.end()) {
+            uint64_t d = (it->ts >= ts) ? (it->ts - ts) : (ts - it->ts);
+            if (d < bestDiff) { bestDiff = d; best = &(*it); }
+        }
+        if (it != vec.begin()) {
+            auto prev = std::prev(it);
+            uint64_t d = (ts >= prev->ts) ? (ts - prev->ts) : (prev->ts - ts);
+            if (d < bestDiff) { bestDiff = d; best = &(*prev); }
+        }
+        return (best && bestDiff <= maxDiffNs) ? &sess.samples[best->idx] : nullptr;
+    };
+
+    auto hasNearbyPerf = [&](const std::vector<uint64_t>& vec, uint64_t ts, uint64_t maxDiffNs) -> bool {
+        if (vec.empty()) return false;
+        auto it = std::lower_bound(vec.begin(), vec.end(), ts);
+        if (it != vec.end() && (*it - ts) <= maxDiffNs) return true;
+        if (it != vec.begin() && (ts - *std::prev(it)) <= maxDiffNs) return true;
+        return false;
+    };
+
+    constexpr uint64_t kPairWindowNs = 50000000ULL;    // +/- 50 ms for guest-RIP stack grafting
+    constexpr uint64_t kDedupWindowNs = 25000000ULL;   // +/- 25 ms for overlapping timer sample dedup
+    const bool singleTimerThread = (timerByTid.size() == 1);
+
+    // 1. Graft guest x64 callstacks onto FEX JIT / EmulatorRuntime perf samples
+    for (auto& s : sess.samples) {
+        if (s.source != SampleSource::Perf || s.isOffCpu || s.frames.empty()) continue;
+        EcBucket leafBucket = s.frames[0].bucket;
+        if (leafBucket == EcBucket::Unknown) {
+            leafBucket = cls.ClassifyFrame(s.frames[0], s.pid, sess.modules);
+        }
+        if (leafBucket != EcBucket::FexJit && leafBucket != EcBucket::EmulatorRuntime) continue;
+
+        const ProfSample* paired = nullptr;
+        if (auto tit = timerByTid.find(s.tid); tit != timerByTid.end()) {
+            paired = findNearestTimer(tit->second, s.timestampNs, kPairWindowNs);
+        }
+        if (!paired && singleTimerThread) {
+            paired = findNearestTimer(allTimers, s.timestampNs, kPairWindowNs);
+        }
+        if (!paired || paired->frames.empty()) continue;
+
+        if (leafBucket == EcBucket::FexJit) {
+            // Replace anonymous FEX JIT leaf with the paired guest x64 callstack, preserving EcBucket::FexJit
+            // on frame 0 so EC breakdown still reports FEX JIT while hotspots/lineHeat/PMU credit the guest fn.
+            std::vector<ResolvedFrame> grafted = paired->frames;
+            grafted[0].bucket = EcBucket::FexJit;
+            s.frames = std::move(grafted);
+        } else {
+            // EmulatorRuntime (libarm64ecfex.dll): keep runtime leaf for self %, append guest x64 callers
+            s.frames[0].bucket = EcBucket::EmulatorRuntime;
+            for (const auto& gf : paired->frames) {
+                s.frames.push_back(gf);
+            }
+        }
+    }
+
+    // 2. Drop redundant on-CPU Timer samples whose window is already covered by simpleperf
+    const bool singlePerfThread = (perfTsByTid.size() == 1);
+    std::vector<ProfSample> merged;
+    merged.reserve(sess.samples.size());
+    for (auto& s : sess.samples) {
+        if (s.source == SampleSource::Timer && !s.isOffCpu) {
+            bool covered = false;
+            if (auto pit = perfTsByTid.find(s.tid); pit != perfTsByTid.end()) {
+                covered = hasNearbyPerf(pit->second, s.timestampNs, kDedupWindowNs);
+            }
+            if (!covered && singlePerfThread && singleTimerThread) {
+                covered = hasNearbyPerf(allPerfTs, s.timestampNs, kDedupWindowNs);
+            }
+            if (covered) continue;
+        }
+        merged.push_back(std::move(s));
+    }
+    sess.samples = std::move(merged);
 }
 
 } // namespace wdbg::prof

@@ -34,12 +34,14 @@ B54  --android: simpleperf rejected the PMU + off-CPU options and exited, so the
 B55  --android: simpleperf attached to the wrong Linux process; PE code showed
      as unnamed "FEX JIT" addresses; the timeline was off by hours; kernel
      frames were unnamed. All fixed.
-
-Known issues
-------------
-- --android with emulated x64 code counts the same time twice (guest-RIP view
-  and FEX JIT view).
-- Backend-stall percentages can exceed 100% for cells with very few cycles.
+B56  --android: folded Linux perf main thread (tid == pid) and 15-char comm
+     worker names onto the agent's Windows threads on the timeline.
+B57  --android: sorted perf.data samples chronologically before PMU delta
+     computation, checked time_running for multiplexing, trimmed default PMU
+     group to 7 hardware slots (zero multiplexing), and bounded stalls <= 100%.
+B58  --android: reconciled overlapping x64 guest-RIP timer samples with FEX JIT
+     simpleperf samples (1.0x wall time, guest line heat + hardware PMU + FEX
+     JIT bucket without double-counting).
 
 
 Previous release

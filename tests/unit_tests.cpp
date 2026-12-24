@@ -4744,6 +4744,171 @@ void TestProfiler_PerfImportMapsLinuxPidAndClockB55() {
     CHECK(sess.threads.size() == 1); // perf's main thread folds into the agent's thread, no "Thread 13088" duplicate
 }
 
+// B56: Fold Linux perf threads onto agent Windows threads without a TEB unix_tid:
+//   - Linux thread-group leader (tid == filterPid) folds into the agent's main thread
+//   - 15-char truncated Linux comm ("MainRenderThrea") folds into the matching named agent thread ("MainRenderThread")
+void TestProfiler_PerfThreadFoldingMainAndCommPrefixB56() {
+    using namespace wdbg;
+    using namespace wdbg::prof;
+    constexpr uint32_t kLinuxPid = 20000, kLinuxWorker = 20005;
+    constexpr uint32_t kWinPid = 400, kWinMainTid = 404, kWinWorkerTid = 408;
+
+    PerfDataFile perf{};
+    perf.comms.push_back(PerfCommRecord{kLinuxPid, kLinuxPid, "test_host.exe"});
+    perf.comms.push_back(PerfCommRecord{kLinuxPid, kLinuxWorker, "MainRenderThrea"}); // 15-char Linux comm truncation
+
+    PerfSampleRecord sMain{};
+    sMain.pid = kLinuxPid; sMain.tid = kLinuxPid; sMain.ip = 0x7FF800002000ULL; sMain.timeNs = 1000000ULL;
+    PerfSampleRecord sWork{};
+    sWork.pid = kLinuxPid; sWork.tid = kLinuxWorker; sWork.ip = 0x7FF800003000ULL; sWork.timeNs = 2000000ULL;
+    perf.samples = {sMain, sWork};
+
+    // Agent threads have unixTid == 0 (Wine exposes no TEB unix_tid, §8.7 #4)
+    std::vector<ProfThreadInfo> agentThreads = {
+        ProfThreadInfo{kWinPid, kWinMainTid, 0, 0, 0, ""},
+        ProfThreadInfo{kWinPid, kWinWorkerTid, 0, 0, 0, "MainRenderThread"},
+    };
+
+    PerfImportOptions opts{};
+    opts.filterPid = kLinuxPid;
+    opts.agentPid = kWinPid;
+
+    ProfileSessionData sess{};
+    ImportPerfDataToSession(perf, opts, nullptr, {}, nullptr, {}, agentThreads, sess);
+    CHECK(sess.threads.size() == 2); // No duplicate Linux thread entries created!
+    CHECK(sess.samples.size() == 2);
+    CHECK(sess.samples[0].pid == kWinPid && sess.samples[0].tid == kWinMainTid);
+    CHECK(sess.samples[1].pid == kWinPid && sess.samples[1].tid == kWinWorkerTid);
+    CHECK(sess.threads[0].unixTid == kLinuxPid && sess.threads[0].name == "test_host.exe");
+    CHECK(sess.threads[1].unixTid == kLinuxWorker && sess.threads[1].name == "MainRenderThread");
+}
+
+// B57: Out-of-order per-CPU perf.data ring buffer samples are chronologically sorted before delta computation,
+// multiplexed-out intervals (delta time_running == 0) skip stale counters, and stall % is bounded <= 100%.
+void TestProfiler_PerfPmuChronoSortMultiplexAndStallBoundB57() {
+    using namespace wdbg::prof;
+    using namespace wdbg::prof::perf_uapi;
+
+    const uint64_t st = kSampleIdentifier | kSampleIp | kSampleTid | kSampleTime | kSampleCpu |
+                        kSamplePeriod | kSampleRead;
+    const uint64_t rf = kFormatGroup | kFormatId | kFormatTotalTimeEnabled | kFormatTotalTimeRunning;
+
+    PerfDataBuilder b;
+    b.AddAttr(kTypeRaw, 0x11, 1000, st, rf, "raw-cpu-cycles", {1});
+    b.AddAttr(kTypeRaw, 0x08, 0, st, rf, "raw-inst-retired", {2});
+    b.AddAttr(kTypeRaw, 0x24, 0, st, rf, "raw-stall-backend", {3});
+
+    // Deliberately write t=2ms BEFORE t=1ms (simulating out-of-order per-CPU ring-buffer flush!)
+    b.AddSample(st, rf, 1, 0x1000ULL, 500, 501, 2000000ULL, 7, 1000,
+                {{1, 4000}, {2, 8000}, {3, 3000}}, {}, 2, 2000000ULL, 2000000ULL);
+    b.AddSample(st, rf, 1, 0x1000ULL, 500, 501, 1000000ULL, 7, 1000,
+                {{1, 2000}, {2, 4000}, {3, 500}}, {}, 2, 1000000ULL, 1000000ULL);
+    // Sample 3 at t=3ms: group was multiplexed out (timeRunning unchanged at 2000000ULL!) -> counters skipped
+    b.AddSample(st, rf, 1, 0x1000ULL, 500, 501, 3000000ULL, 7, 1000,
+                {{1, 4000}, {2, 8000}, {3, 3000}}, {}, 2, 3000000ULL, 2000000ULL);
+
+    auto blob = b.Build();
+    PerfDataFile parsed{};
+    std::string err;
+    CHECK(PerfDataReader::ParseBuffer(blob.data(), blob.size(), parsed, err));
+    CHECK(parsed.samples.size() == 3);
+    // Must be sorted chronologically: t=1ms, t=2ms, t=3ms
+    CHECK(parsed.samples[0].timeNs == 1000000ULL);
+    CHECK(parsed.samples[1].timeNs == 2000000ULL);
+    CHECK(parsed.samples[2].timeNs == 3000000ULL);
+    // Sample 2 delta: cycles = 4000-2000 = 2000 (NOT wrap-around!), stall_backend raw delta = 2500
+    // Sample 3 multiplexed out -> empty counters
+    CHECK(parsed.samples[2].counters.empty());
+
+    PerfImportOptions opts{};
+    opts.cpuToCluster = {{7, 2}};
+    ProfileSessionData sess{};
+    ImportPerfDataToSession(parsed, opts, nullptr, {}, nullptr, {}, {}, sess);
+    auto cls = SelectClassifier(sess);
+    auto rep = AggregateProfile(sess, &cls);
+    CHECK(rep.globalPmuByCluster.count(2) == 1);
+    const auto& pmu = rep.globalPmuByCluster.at(2);
+    CHECK(pmu.cycles == 4000);
+    // Sample 2's 2500 stall on 2000 cycles was capped at 2000 -> total stall = 500 + 2000 = 2500 / 4000 = 62.5% <= 100%
+    CHECK(pmu.BackendStallPct() <= 100.0 && pmu.BackendStallPct() > 60.0);
+}
+
+// B58: Hybrid --android x64 reconciliation eliminates 2x double-counting while preserving guest ProfHotA
+// self %, source-line heat, hardware PMU metrics, non-zero FEX JIT bucket, and off-CPU / startup samples.
+void TestProfiler_AndroidHybridReconcileNoDoubleCountB58() {
+    using namespace wdbg;
+    using namespace wdbg::prof;
+
+    ProfileSessionData sess{};
+    sess.targetName = "test_host.exe";
+    sess.nativeMachine = "arm64";
+    sess.sampleRateHz = 1000;
+
+    ModuleInfo dll{};
+    dll.pid = 400; dll.baseAddress = 0x7FF800000000ULL; dll.imageSize = 0x40000; dll.dllName = "fake_d3d12.dll";
+    sess.modules.push_back(dll);
+
+    ResolvedFrame guestHotA{0x7FF800002000ULL, 400, "fake_d3d12.dll", "ProfHotA", "fake_d3d12.cpp", 751,
+                            EcBucket::Unknown, CodeKind::X64};
+    ResolvedFrame guestRun{0x7FF800001000ULL, 400, "fake_d3d12.dll", "FakeD3D12ProfRun", "fake_d3d12.cpp", 811,
+                           EcBucket::Unknown, CodeKind::X64};
+
+    // 1. Startup Timer x64 sample at t=10ms (outside simpleperf's window t=100..103ms) -> MUST survive!
+    {
+        ProfSample t0{};
+        t0.timestampNs = 10000000ULL; t0.weightNs = 1000000ULL; t0.pid = 400; t0.tid = 404;
+        t0.source = SampleSource::Timer; t0.codeKind = CodeKind::X64;
+        t0.frames = {guestHotA, guestRun};
+        sess.samples.push_back(std::move(t0));
+    }
+    // 2. Three overlapping Timer x64 + Perf FEX-JIT samples at t=100, 101, 102 ms -> MUST reconcile to 3 (not 6)!
+    for (uint64_t i = 0; i < 3; ++i) {
+        const uint64_t ts = (100 + i) * 1000000ULL;
+        ProfSample tsTimer{};
+        tsTimer.timestampNs = ts; tsTimer.weightNs = 1000000ULL; tsTimer.pid = 400; tsTimer.tid = 404;
+        tsTimer.source = SampleSource::Timer; tsTimer.codeKind = CodeKind::X64;
+        tsTimer.frames = {guestHotA, guestRun};
+        sess.samples.push_back(std::move(tsTimer));
+
+        ProfSample tsPerf{};
+        tsPerf.timestampNs = ts + 200000ULL; tsPerf.weightNs = 1000000ULL; tsPerf.pid = 400; tsPerf.tid = 404;
+        tsPerf.cpuCluster = 2; tsPerf.source = SampleSource::Perf; tsPerf.codeKind = CodeKind::Arm64;
+        tsPerf.counters = {{static_cast<uint16_t>(CounterKind::CpuCycles), 2000},
+                           {static_cast<uint16_t>(CounterKind::Instructions), 4000}};
+        tsPerf.frames = {ResolvedFrame{0x000050001234ULL, 400, "", "0x50001234", "", 0, EcBucket::Unknown, CodeKind::Arm64}};
+        sess.samples.push_back(std::move(tsPerf));
+    }
+    // 3. Off-CPU Timer sample at t=101.5ms -> MUST survive (B54)!
+    {
+        ProfSample off{};
+        off.timestampNs = 101500000ULL; off.weightNs = 1000000ULL; off.pid = 400; off.tid = 404;
+        off.source = SampleSource::Timer; off.isOffCpu = true; off.waitReason = "event";
+        sess.samples.push_back(std::move(off));
+    }
+
+    auto cls = SelectClassifier(sess);
+    ReconcileAndroidHybridSamples(sess, cls);
+
+    // 1 startup Timer + 3 reconciled Perf + 1 off-CPU Timer = 5 samples (NOT 8!)
+    CHECK(sess.samples.size() == 5);
+    auto rep = AggregateProfile(sess, &cls);
+    CHECK(rep.onCpuSamples == 4 && rep.offCpuSamples == 1);
+
+    // ProfHotA gets all 4 on-CPU samples (100% self), source-line heat at 751, AND hardware PMU IPC = 2.00!
+    CHECK(!rep.hotspots.empty() && rep.hotspots[0].functionName == "ProfHotA");
+    CHECK(rep.hotspots[0].selfSamples == 4);
+    CHECK(rep.hotspots[0].pmuByCluster.count(2) == 1);
+    CHECK(rep.hotspots[0].pmuByCluster.at(2).Ipc() > 1.99 && rep.hotspots[0].pmuByCluster.at(2).Ipc() < 2.01);
+    CHECK(rep.fileLineHeatPct["fake_d3d12.cpp"][751] > 99.0);
+
+    // Non-zero FexJit bucket preserved for the 3 reconciled FEX JIT samples!
+    bool sawFexJit = false;
+    for (const auto& bk : rep.buckets) {
+        if (bk.bucket == EcBucket::FexJit && bk.samples == 3) sawFexJit = true;
+    }
+    CHECK(sawFexJit);
+}
+
 
 int main() {
     struct TestCase {
@@ -4816,6 +4981,12 @@ int main() {
          TestProfiler_PerfDataReaderPmuGroupsCallchainsAndClusters},
         {"Profiler: ELF64 .dynsym, /proc/kallsyms, libarm64ecfex & Android simpleperf pipeline (§8 Phase 2)",
          TestProfiler_Elf64SymtabKallsymsAndAndroidPipeline},
+        {"Profiler: fold Linux main & 15-char comm threads onto agent Windows threads (B56)",
+         TestProfiler_PerfThreadFoldingMainAndCommPrefixB56},
+        {"Profiler: perf.data chrono sort, time_running multiplex check & <=100% stall bound (B57)",
+         TestProfiler_PerfPmuChronoSortMultiplexAndStallBoundB57},
+        {"Profiler: --android hybrid x64 reconciliation eliminates double-counting (B58)",
+         TestProfiler_AndroidHybridReconcileNoDoubleCountB58},
     };
 
     int passed = 0;
