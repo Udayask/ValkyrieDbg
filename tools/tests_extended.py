@@ -31,7 +31,7 @@ REL_DIR = os.path.join(ROOT, "build", "bin", "Release")
 OPT_DIR = os.path.join(ROOT, "build", "bin", "RelWithDebInfo")
 ADAPTER_EXE = os.path.join(REL_DIR, "dbg_adapter.exe")
 AGENT_EXE = os.path.join(REL_DIR, "ValkAgent.exe")
-VALK_PROF_EXE = os.path.join(REL_DIR, "valk_prof.exe")
+VALK_PROF_EXE = os.path.join(REL_DIR, "ValkProf.exe")
 
 TEST_HOST_EXE = os.path.join(DBG_DIR, "test_host.exe")
 TEST_LAUNCHER_EXE = os.path.join(DBG_DIR, "test_launcher.exe")
@@ -3073,10 +3073,10 @@ def tc195_mcp_fault_reporting_run_to_line_and_replay(fastmcp=False):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def _tc196_run_valk_prof_live(wine=False):
+def _tc196_run_valkprof_live(wine=False):
     """§8.6: Live Protocol v5 monitor-mode profiling (hot 3:1 ratio + line heat + flame graph, wait >=80% off-CPU,
     and clean --stop-file early stop on local Windows)."""
-    tmp_dir = tempfile.mkdtemp(prefix="valk_prof_e2e_")
+    tmp_dir = tempfile.mkdtemp(prefix="ValkProf_e2e_")
     wine_proc = None
     try:
         if wine:
@@ -3107,7 +3107,7 @@ def _tc196_run_valk_prof_live(wine=False):
             "--quiet",
         ]
         res = subprocess.run(cmd_hot, capture_output=True, text=True, timeout=45)
-        assert res.returncode == 0, f"valk_prof hot failed ({res.returncode}): {res.stderr}\n{res.stdout}"
+        assert res.returncode == 0, f"ValkProf hot failed ({res.returncode}): {res.stderr}\n{res.stdout}"
         assert os.path.isfile(hot_out), "hot.valkprof.json not written"
 
         doc = json.load(open(hot_out, encoding="utf-8"))
@@ -3148,7 +3148,7 @@ def _tc196_run_valk_prof_live(wine=False):
             "--quiet",
         ]
         res_w = subprocess.run(cmd_wait, capture_output=True, text=True, timeout=45)
-        assert res_w.returncode == 0, f"valk_prof wait failed ({res_w.returncode}): {res_w.stderr}\n{res_w.stdout}"
+        assert res_w.returncode == 0, f"ValkProf wait failed ({res_w.returncode}): {res_w.stderr}\n{res_w.stdout}"
         wdoc = json.load(open(wait_out, encoding="utf-8"))
         wmeta = wdoc["meta"]
         assert wmeta["totalSamples"] >= 30, f"Too few wait samples: {wmeta}"
@@ -3187,19 +3187,19 @@ def _tc196_run_valk_prof_live(wine=False):
 
 
 def tc196_prof_live_windows():
-    _tc196_run_valk_prof_live(wine=False)
+    _tc196_run_valkprof_live(wine=False)
 
 
 def tc197_prof_live_wine():
-    _tc196_run_valk_prof_live(wine=True)
+    _tc196_run_valkprof_live(wine=True)
 
 
 def tc198_prof_import_perf_android_offline():
     """§8.4 Phase 2: independently packed binary PERFILE2 perf.data + ELF64 .so + /proc/kallsyms ->
-    valk_prof.exe import-perf -> validates valkprof-v1 JSON (per-cluster PMU IPC/MPKI, EC buckets, gpu wait)."""
+    ValkProf.exe import-perf -> validates valkprof-v1 JSON (per-cluster PMU IPC/MPKI, EC buckets, gpu wait)."""
     import struct
 
-    tmp_dir = tempfile.mkdtemp(prefix="valk_prof_perf_")
+    tmp_dir = tempfile.mkdtemp(prefix="ValkProf_perf_")
     try:
         so_dir = os.path.join(tmp_dir, "so")
         os.makedirs(so_dir, exist_ok=True)
@@ -3502,10 +3502,10 @@ EXTENDED_TESTS = [
      lambda: tc193_mcp_agent_drives_session(wine=True)),
     ("195. [MCP §7.8 + P2] Auto-reports (adapter crash, B47 agent kill), env non-filing, run_to_line & replay_dap.py",
      tc195_mcp_fault_reporting_both_servers),
-    ("196. [Prof] valk_prof record hot (3:1 + line heat), wait (>=80% off-CPU) & --stop-file",
+    ("196. [Prof] ValkProf record hot (3:1 + line heat), wait (>=80% off-CPU) & --stop-file",
      tc196_prof_live_windows),
-    ("197. [Wine 9.0] [Prof] valk_prof record hot (3:1 + line heat) & wait (off-CPU) on Wine",
+    ("197. [Wine 9.0] [Prof] ValkProf record hot (3:1 + line heat) & wait (off-CPU) on Wine",
      tc197_prof_live_wine),
-    ("198. [Prof] valk_prof import-perf (PERFILE2 + ELF64 + kallsyms -> PMU clusters, EC buckets & gpu wait)",
+    ("198. [Prof] ValkProf import-perf (PERFILE2 + ELF64 + kallsyms -> PMU clusters, EC buckets & gpu wait)",
      tc198_prof_import_perf_android_offline),
 ]

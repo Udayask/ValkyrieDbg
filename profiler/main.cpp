@@ -155,7 +155,7 @@ wdbg::prof::ProfileSessionData MakeSyntheticDemoSession() {
 
 void PrintUsage() {
     std::printf(
-        "Usage: valk_prof.exe <command> [options]\n"
+        "Usage: ValkProf.exe <command> [options]\n"
         "Commands:\n"
         "  record [options]                              Live monitor-mode capture via ValkAgent (Protocol v5)\n"
         "    --program <exe>                             Launch executable in monitor mode (no debugger)\n"
@@ -358,7 +358,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (!cap.quiet) {
-                std::fprintf(stderr, "[valk_prof] wrote %zu samples (%llu on-CPU, %llu off-CPU) -> %s (%zu bytes)\n",
+                std::fprintf(stderr, "[ValkProf] wrote %zu samples (%llu on-CPU, %llu off-CPU) -> %s (%zu bytes)\n",
                              sess.samples.size(),
                              static_cast<unsigned long long>(rep.onCpuSamples),
                              static_cast<unsigned long long>(rep.offCpuSamples),
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
             ok = importer.Import(sess, err);
         }
         if (!ok) {
-            std::fprintf(stderr, "valk_prof record failed: %s\n", err.c_str());
+            std::fprintf(stderr, "ValkProf record failed: %s\n", err.c_str());
             return 1;
         }
         return emitSessionOutputs(sess);
@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
         std::string err;
         wdbg::prof::PerfFileImporter importer(perfFileCfg);
         if (!importer.Import(sess, err)) {
-            std::fprintf(stderr, "valk_prof import-perf failed: %s\n", err.c_str());
+            std::fprintf(stderr, "ValkProf import-perf failed: %s\n", err.c_str());
             return 1;
         }
         return emitSessionOutputs(sess);

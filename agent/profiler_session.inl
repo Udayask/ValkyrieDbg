@@ -419,7 +419,30 @@ void ProfilerSessionT<Traits>::SamplerLoop() {
     bool targetExited = false;
     uint32_t exitCode = 0;
 
-    RefreshThreads(threads);
+    // B52: thread/module discovery must not eat the sample budget. A Toolhelp thread snapshot walks every thread on
+    // the system (~43 ms with ~5,600 threads on a dev PC), and the module refresh re-reads every PE header, so the
+    // fixed 50 ms / 150 ms / 25 ms cadences left 1 kHz capture at 60-190 Hz. Each refresh is timed, and the next one
+    // waits at least kRefreshCostFactor x its cost (the old cadences stay the minimum).
+    constexpr uint64_t kRefreshCostFactor = 20;
+    uint64_t threadRefreshIntervalNs = 50000000ULL;
+    uint64_t moduleRefreshIntervalNs = 150000000ULL;
+    uint64_t unknownPcRescanIntervalNs = 25000000ULL;
+    auto timedThreadRefresh = [&] {
+        const uint64_t t0 = elapsedNs();
+        RefreshThreads(threads);
+        const uint64_t cost = elapsedNs() - t0;
+        threadRefreshIntervalNs = (std::max)(uint64_t(50000000ULL), cost * kRefreshCostFactor);
+    };
+    auto timedModuleRefreshLocked = [&](std::vector<ModuleInfo>& found) {
+        const uint64_t t0 = elapsedNs();
+        const bool any = RefreshModulesLocked(found);
+        const uint64_t cost = elapsedNs() - t0;
+        moduleRefreshIntervalNs = (std::max)(uint64_t(150000000ULL), cost * kRefreshCostFactor);
+        unknownPcRescanIntervalNs = (std::max)(uint64_t(25000000ULL), cost * kRefreshCostFactor);
+        return any;
+    };
+
+    timedThreadRefresh();
 
     auto nextTick = std::chrono::steady_clock::now();
 
@@ -448,17 +471,17 @@ void ProfilerSessionT<Traits>::SamplerLoop() {
             }
         }
 
-        if (nowNs - lastThreadRefreshNs >= 50000000ULL || threads.empty()) {
+        if (nowNs - lastThreadRefreshNs >= threadRefreshIntervalNs || threads.empty()) {
             lastThreadRefreshNs = nowNs;
-            RefreshThreads(threads);
+            timedThreadRefresh();
         }
 
-        if (nowNs - lastModuleRefreshNs >= 150000000ULL) {
+        if (nowNs - lastModuleRefreshNs >= moduleRefreshIntervalNs) {
             lastModuleRefreshNs = nowNs;
             std::vector<ModuleInfo> newlyFound;
             {
                 std::lock_guard<std::mutex> lk(m_stateMtx);
-                RefreshModulesLocked(newlyFound);
+                timedModuleRefreshLocked(newlyFound);
             }
             if (!newlyFound.empty()) {
                 EmitModules(pid, newlyFound);
@@ -534,7 +557,12 @@ void ProfilerSessionT<Traits>::SamplerLoop() {
                         tt.cyclesWork = true;
                     }
                     if (tt.cyclesWork && tt.hasPrevCycles) {
-                        if (cycles == tt.prevCycles) {
+                        // B51: "no cycles since the last sample" is not exact. Suspending a thread that waits
+                        // alertably (an idle thread-pool worker in NtWaitForWorkViaWorkerFactory) wakes it to run the
+                        // suspend APC: ~10k cycles per sample (max ~40k measured), while a running thread uses tens of
+                        // millions per interval. Below kIdleCycleDelta (well under 0.1 ms of CPU) it was waiting.
+                        constexpr uint64_t kIdleCycleDelta = 200000;
+                        if (cycles >= tt.prevCycles && cycles - tt.prevCycles < kIdleCycleDelta) {
                             isOffCpu = true;
                         }
                     } else if (!tt.cyclesWork && tt.hasPrevCycles) {
@@ -556,9 +584,10 @@ void ProfilerSessionT<Traits>::SamplerLoop() {
                 {
                     std::lock_guard<std::mutex> lk(m_stateMtx);
                     known = FindModuleForPcLocked(regs.rip, codeKind);
-                    if (!known && (sampleNs - lastModuleRefreshNs >= 25000000ULL || m_knownModules.empty())) {
+                    if (!known && (sampleNs - lastModuleRefreshNs >= unknownPcRescanIntervalNs ||
+                                   m_knownModules.empty())) {
                         lastModuleRefreshNs = sampleNs;
-                        if (RefreshModulesLocked(newlyFound)) {
+                        if (timedModuleRefreshLocked(newlyFound)) {
                             known = FindModuleForPcLocked(regs.rip, codeKind);
                         }
                     }

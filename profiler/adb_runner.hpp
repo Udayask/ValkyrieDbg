@@ -171,21 +171,28 @@ public:
     bool FindWineLinuxPid(const std::string& exeBaseName, uint32_t& outLinuxPid) const {
         outLinuxPid = 0;
         if (exeBaseName.empty()) return false;
-        std::string low = exeBaseName;
-        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
         std::string out, err;
-        const std::string cmd =
-            "for p in /proc/[0-9]*; do "
-            "c=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null); "
-            "case \"$c\" in *'" + exeBaseName + "'*|*'" + low + "'*) echo \"${p#/proc/}\";; esac; "
-            "done";
+        // B54/B55: Wine sets argv[0] to the exe's Windows path ("C:\\...\\test_host.exe"). One grep over every
+        // cmdline file, anchored on a drive-letter argv[0], finds it without matching the scanning shell or grep
+        // itself (their argv[0] is a unix path). The earlier per-process tr|head loop took seconds on a phone with
+        // ~1000 processes, and its quoting didn't survive the Windows -> adb -> sh hops, so it matched short-lived
+        // helpers and simpleperf got "no process with pid N".
+        std::string rx;
+        for (char c : exeBaseName) {
+            if (std::strchr(".[]()*+?{}|^$\\", c)) rx.push_back('\\');
+            if (c == '\'' || c == '"') continue;
+            rx.push_back(c);
+        }
+        const std::string cmd = "grep -aliE '^[A-Za-z]:.*[\\\\/]" + rx + "' /proc/[0-9]*/cmdline 2>/dev/null";
         if (!Shell(cmd, out, err, 8000)) return false;
 
         std::istringstream iss(out);
-        uint32_t pid = 0;
+        std::string line;
         uint32_t best = 0;
-        while (iss >> pid) {
+        while (std::getline(iss, line)) {
+            // "/proc/<pid>/cmdline"
+            if (line.rfind("/proc/", 0) != 0) continue;
+            const uint32_t pid = static_cast<uint32_t>(std::strtoul(line.c_str() + 6, nullptr, 10));
             if (pid > best) best = pid;
         }
         if (best == 0) return false;

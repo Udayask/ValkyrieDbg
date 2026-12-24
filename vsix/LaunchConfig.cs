@@ -114,24 +114,24 @@ namespace ValkyrieDbg
         }
 
         /// <summary>
-        /// Resolves valk_prof.exe in priority order: DevBinariesDir -> VALKYRIEDBG_ROOT\build\bin\Release -> bundled Native\.
+        /// Resolves ValkProf.exe in priority order: DevBinariesDir -> VALKYRIEDBG_ROOT\build\bin\Release -> bundled Native\.
         /// </summary>
         public static string ResolveProfilerPath(string extDir, string devBinariesDir, out string source)
         {
             string explicitDir = (devBinariesDir ?? string.Empty).Trim();
             if (!string.IsNullOrEmpty(explicitDir))
             {
-                string cand = Path.Combine(explicitDir, "valk_prof.exe");
+                string cand = Path.Combine(explicitDir, "ValkProf.exe");
                 if (File.Exists(cand)) { source = "DevBinariesDir"; return cand; }
             }
-            string devProf = DevBuildPath("Release", "valk_prof.exe");
+            string devProf = DevBuildPath("Release", "ValkProf.exe");
             if (!string.IsNullOrEmpty(devProf) && File.Exists(devProf))
             {
                 source = "VALKYRIEDBG_ROOT";
                 return devProf;
             }
             source = "bundled VSIX";
-            return Path.Combine(extDir ?? string.Empty, "Native", "valk_prof.exe");
+            return Path.Combine(extDir ?? string.Empty, "Native", "ValkProf.exe");
         }
 
         public static string SettingsDir => Path.Combine(

@@ -1,4 +1,4 @@
-add_executable(valk_prof
+add_executable(ValkProf
     main.cpp
     profile_model.hpp
     classify.hpp
@@ -14,6 +14,6 @@ add_executable(valk_prof
     export_valkprof.hpp
 )
 
-target_link_libraries(valk_prof PRIVATE
+target_link_libraries(ValkProf PRIVATE
     valk_symbols
 )

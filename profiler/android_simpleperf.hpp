@@ -17,6 +17,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -218,6 +219,10 @@ public:
         if (!client.ProfStart(wireCfg, winPid, outErr)) {
             return false;
         }
+        // B55: the agent stamps samples with ns since ProfStart; this host time approximates that origin.
+        const auto hostProfStart = std::chrono::steady_clock::now();
+        bool haveDevClock = false;
+        int64_t perfTimeOffsetNs = 0;
 
         std::string targetExeBase = !m_cfg.agentCfg.program.empty()
             ? std::filesystem::path(m_cfg.agentCfg.program).filename().string()
@@ -236,23 +241,69 @@ public:
         const std::string remotePerf = "/data/local/tmp/valk_perf_" + std::to_string(GetCurrentProcessId()) + ".data";
         const std::string remotePidFile = "/data/local/tmp/valk_sp_" + std::to_string(GetCurrentProcessId()) + ".pid";
         bool simpleperfStarted = false;
-        if (m_cfg.enablePmu && linuxPid != 0) {
+        // B55: right after ProfStart the pid lookup can pick a process that is gone a moment later (simpleperf: "no
+        // process with pid N"), so look the pid up again and retry once in that case.
+        for (int spAttempt = 0; spAttempt < 2 && m_cfg.enablePmu && linuxPid != 0 && !simpleperfStarted; ++spAttempt) {
             std::string spCmd = "/system/bin/simpleperf record -p " + std::to_string(linuxPid) +
                                 " -f " + std::to_string(wireCfg.sampleRateHz) +
                                 " --call-graph fp";
-            if (m_cfg.traceOffCpu) spCmd += " --trace-offcpu";
+            // B54: simpleperf only accepts --trace-offcpu with cpu-clock/task-clock ("--trace-offcpu option only
+            // works with one of events cpu-clock task-clock"), so PMU events + off-CPU made it exit at once and the
+            // capture silently lost every native sample. With PMU events, off-CPU comes from the agent's timer
+            // samples (kept below); without them, record cpu-clock with --trace-offcpu.
             if (!m_cfg.pmuEvents.empty()) {
                 spCmd += " --group " + m_cfg.pmuEvents;
+            } else if (m_cfg.traceOffCpu) {
+                spCmd += " -e cpu-clock --trace-offcpu";
             }
             if (wireCfg.maxDurationMs > 0) {
                 const uint32_t sec = (wireCfg.maxDurationMs + 999u) / 1000u;
                 spCmd += " --duration " + std::to_string(sec);
             }
-            spCmd += " -o " + remotePerf + " >/dev/null 2>&1 & echo $! > " + remotePidFile;
+            const std::string remoteLog = remotePerf + ".log";
+            spCmd += " -o " + remotePerf + " >" + remoteLog + " 2>&1 & echo $! > " + remotePidFile;
+            // B55: read the device CLOCK_MONOTONIC (simpleperf's sample clock) in the same shell, so perf times can
+            // be mapped onto the agent's ProfStart-relative axis (error ~ half the adb round trip).
+            spCmd = "grep -m1 'now at' /proc/timer_list 2>/dev/null; " + spCmd;
             std::string sOut, sErr;
+            const auto hostBeforeSp = std::chrono::steady_clock::now();
             simpleperfStarted = adb.Shell(spCmd, sOut, sErr, 8000);
+            const auto hostAfterSp = std::chrono::steady_clock::now();
+            if (const size_t at = sOut.find("now at "); at != std::string::npos) {
+                const unsigned long long devNowNs = std::strtoull(sOut.c_str() + at + 7, nullptr, 10);
+                if (devNowNs != 0) {
+                    const auto hostMid = hostBeforeSp + (hostAfterSp - hostBeforeSp) / 2;
+                    const int64_t agentNowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        hostMid - hostProfStart).count();
+                    perfTimeOffsetNs = agentNowNs - static_cast<int64_t>(devNowNs);
+                    haveDevClock = true;
+                }
+            }
+            // B54: an option simpleperf rejects ends it at once; check it is still running before relying on it.
+            if (simpleperfStarted) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(400));
+                std::string aOut, aErr;
+                adb.Shell("P=$(cat " + remotePidFile + " 2>/dev/null); if [ -n \"$P\" ] && kill -0 $P 2>/dev/null; then "
+                          "echo VALK_SP_ALIVE; else tail -3 " + remoteLog + "; fi",
+                          aOut, aErr, 8000);
+                if (aOut.find("VALK_SP_ALIVE") == std::string::npos) {
+                    simpleperfStarted = false;
+                    if (spAttempt == 0 && aOut.find("no process with pid") != std::string::npos) {
+                        const uint32_t stalePid = linuxPid;
+                        linuxPid = 0;
+                        if (adb.FindWineLinuxPid(targetExeBase, linuxPid) && linuxPid != 0 && linuxPid != stalePid) {
+                            continue;
+                        }
+                        linuxPid = 0;
+                        aOut += " (no other process matched)";
+                    }
+                    std::fprintf(stderr, "[ValkProf] warning: simpleperf exited at start; using agent timer samples only. %s\n",
+                                 aOut.c_str());
+                    std::fflush(stderr);
+                }
+            }
             if (!m_cfg.agentCfg.quiet && simpleperfStarted) {
-                std::fprintf(stderr, "[valk_prof] simpleperf attached to Linux pid=%u (Win pid=%u) @ %u Hz\n",
+                std::fprintf(stderr, "[ValkProf] simpleperf attached to Linux pid=%u (Win pid=%u) @ %u Hz\n",
                              linuxPid, winPid, wireCfg.sampleRateHz);
                 std::fflush(stderr);
             }
@@ -310,8 +361,9 @@ public:
                         symbolizer.SymbolizeSample(ps, liveReadMem);
                         ps.stackBytes.clear();
                         ps.stackBytes.shrink_to_fit();
-                        // Keep timer samples when simpleperf is disabled or for emulated x64 code (guest RIPs)
-                        if (!simpleperfStarted || ps.codeKind == CodeKind::X64) {
+                        // Keep timer samples when simpleperf is disabled, for emulated x64 code (guest RIPs) and (B54)
+                        // for off-CPU samples: simpleperf records no off-CPU time when it samples PMU events.
+                        if (!simpleperfStarted || ps.codeKind == CodeKind::X64 || ps.isOffCpu) {
                             out.samples.push_back(std::move(ps));
                         }
                     }
@@ -396,14 +448,30 @@ public:
             const std::string localKs = (tmpDir / "kallsyms.txt").string();
 
             std::string pullErr;
-            if (adb.Pull(remotePerf, localPerf, pullErr, 60000)) {
+            const bool pulled = adb.Pull(remotePerf, localPerf, pullErr, 60000);
+            if (!pulled) {
+                std::fprintf(stderr, "[ValkProf] warning: couldn't pull %s: %s\n", remotePerf.c_str(), pullErr.c_str());
+                std::fflush(stderr);
+            }
+            if (pulled) {
                 PerfDataFile perf{};
                 std::string parseErr;
-                if (PerfDataReader::ParseFile(localPerf, perf, parseErr)) {
+                const bool parsed = PerfDataReader::ParseFile(localPerf, perf, parseErr);
+                if (!parsed) {
+                    std::fprintf(stderr, "[ValkProf] warning: couldn't parse %s: %s\n", localPerf.c_str(), parseErr.c_str());
+                    std::fflush(stderr);
+                }
+                if (parsed) {
                     // Pull /proc/kallsyms once into cache if needed
                     KallsymsTable ks;
                     std::string ksOut, ksErr;
-                    if (adb.Shell("cat /proc/kallsyms", ksOut, ksErr, 15000)) {
+                    // B55: with kptr_restrict >= 1 (2 on the test phone) kallsyms reads back all-zero addresses, so
+                    // every kernel frame stayed an unnamed vmlinux hex address. As root, lower it for the read only
+                    // (as simpleperf does) and restore the previous value in the same shell.
+                    if (adb.Shell("K=/proc/sys/kernel/kptr_restrict; O=$(cat $K 2>/dev/null); "
+                                  "[ -n \"$O\" ] && [ \"$O\" != 0 ] && echo 0 > $K 2>/dev/null; "
+                                  "cat /proc/kallsyms; [ -n \"$O\" ] && echo $O > $K 2>/dev/null; true",
+                                  ksOut, ksErr, 15000)) {
                         ks.ParseText(ksOut);
                     }
 
@@ -438,6 +506,9 @@ public:
                     impOpts.hostDesc = out.hostDesc.empty() ? "Android (ARM64 simpleperf + ValkAgent)" : out.hostDesc;
                     impOpts.sampleRateHz = wireCfg.sampleRateHz;
                     impOpts.filterPid = linuxPid;
+                    impOpts.agentPid = winPid;
+                    impOpts.hasTimeOffset = haveDevClock;
+                    impOpts.timeOffsetNs = perfTimeOffsetNs;
                     impOpts.cpuToCluster = cpuToCluster;
 
                     ImportPerfDataToSession(perf, impOpts, ks.SymbolCount() > 0 ? &ks : nullptr,
@@ -446,7 +517,7 @@ public:
             }
             if (!m_cfg.keepRemoteFiles) {
                 std::string rmOut, rmErr;
-                adb.Shell("rm -f " + remotePerf + " " + remotePidFile, rmOut, rmErr, 5000);
+                adb.Shell("rm -f " + remotePerf + " " + remotePerf + ".log " + remotePidFile, rmOut, rmErr, 5000);
             }
         } else {
             out.modules = std::move(agentMods);

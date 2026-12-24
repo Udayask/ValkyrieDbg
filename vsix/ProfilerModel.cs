@@ -242,12 +242,12 @@ namespace ValkyrieDbg
         }
 
         /// <summary>
-        /// Runs bundled/dev valk_prof.exe export --synthetic --out &lt;temp&gt; and loads it directly.
+        /// Runs bundled/dev ValkProf.exe export --synthetic --out &lt;temp&gt; and loads it directly.
         /// </summary>
         public static ValkProfDocument GenerateAndLoadSynthetic(string valkProfExe)
         {
             if (string.IsNullOrWhiteSpace(valkProfExe) || !File.Exists(valkProfExe))
-                throw new FileNotFoundException("Could not find valk_prof.exe.", valkProfExe);
+                throw new FileNotFoundException("Could not find ValkProf.exe.", valkProfExe);
 
             Directory.CreateDirectory(LaunchConfig.SettingsDir);
             string outPath = Path.Combine(LaunchConfig.SettingsDir, "synthetic_demo.valkprof.json");
@@ -263,11 +263,11 @@ namespace ValkyrieDbg
             };
             using (var proc = Process.Start(psi))
             {
-                if (proc == null) throw new InvalidOperationException("Failed to start valk_prof.exe.");
+                if (proc == null) throw new InvalidOperationException("Failed to start ValkProf.exe.");
                 string stderr = proc.StandardError.ReadToEnd();
                 proc.WaitForExit(15000);
                 if (proc.ExitCode != 0)
-                    throw new InvalidOperationException($"valk_prof.exe exited with code {proc.ExitCode}: {stderr}");
+                    throw new InvalidOperationException($"ValkProf.exe exited with code {proc.ExitCode}: {stderr}");
             }
             return LoadFromFile(outPath);
         }

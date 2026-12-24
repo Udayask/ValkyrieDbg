@@ -89,6 +89,15 @@ public:
                 rf.codeKind = sample.codeKind;
             }
 
+            // B53: Wine's ARM64 syscall stubs aren't exported, so a thread blocked in a syscall shows as ntdll+0x...
+            // and the wait-frame fallback below can't see it. Name the stub by its syscall number.
+            if (mod && (rf.functionName.empty() || IsSyntheticOffsetName(rf.functionName))) {
+                std::string sysName = LookupWineArm64SyscallStub(*mod, uf.rip, MakeCachedReadFn(uf.pid, liveReadMem));
+                if (!sysName.empty()) {
+                    rf.functionName = std::move(sysName);
+                }
+            }
+
             // Fallback to PE export table when no PDB symbol resolved (turns ntdll+0x... into NtWaitForSingleObject)
             if (mod && (rf.functionName.empty() || IsSyntheticOffsetName(rf.functionName))) {
                 std::string expName = LookupPeExport(mod->pid, mod->baseAddress,
@@ -161,6 +170,10 @@ public:
             if (fn.find("ntremoveiocompletion") != std::string::npos ||
                 fn.find("getqueuedcompletionstatus") != std::string::npos) {
                 return "io";
+            }
+            // B51: an idle thread-pool worker parks in the worker factory.
+            if (fn.find("waitforworkviaworkerfactory") != std::string::npos) {
+                return "threadpool_idle";
             }
             if (fn.find("ntusergetmessage") != std::string::npos ||
                 fn.find("ntusermsgwaitformultipleobjects") != std::string::npos) {
@@ -360,7 +373,59 @@ private:
             return a.second < b.second;
         });
 
+        // B53: a thread blocked in a Wine syscall sits in a native ARM64 stub `movz x8, #n; mov x9, x30; ...;
+        // blr x16; ret` that isn't exported. The exported Nt*/Zw* stubs carry the same numbers: native ARM64 ones
+        // (`movz x8, #n`), or in an ARM64EC process (ARM64X ntdll, EC export table) x64 ones (`mov r10, rcx;
+        // mov eax, n` = 4C 8B D1 B8 imm32). They give the number -> name map.
+        std::unordered_map<uint32_t, std::string> sysNames;
+        for (const auto& [fnRva, name] : entries) {
+            if (name.size() < 3 || !(name.rfind("Nt", 0) == 0 || name.rfind("Zw", 0) == 0)) continue;
+            std::vector<uint8_t> insn;
+            if (!readMem(mod.baseAddress + fnRva, 8, insn) || insn.size() < 8) continue;
+            uint32_t w = 0;
+            std::memcpy(&w, insn.data(), 4);
+            uint32_t num = 0;
+            if ((w & 0xFFE0001Fu) == 0xD2800008u) {  // movz x8, #imm16
+                num = (w >> 5) & 0xFFFFu;
+            } else if (insn[0] == 0x4C && insn[1] == 0x8B && insn[2] == 0xD1 && insn[3] == 0xB8) {  // mov r10,rcx; mov eax
+                std::memcpy(&num, insn.data() + 4, 4);
+                if (num > 0xFFFFu) continue;
+            } else {
+                continue;
+            }
+            auto [it, inserted] = sysNames.emplace(num, name);
+            if (!inserted && it->second.rfind("Zw", 0) == 0 && name.rfind("Nt", 0) == 0) it->second = name;
+        }
+        if (!sysNames.empty()) {
+            m_wineSyscalls[ModKey{mod.pid, mod.baseAddress}] = std::move(sysNames);
+        }
+
         m_exports[ModKey{mod.pid, mod.baseAddress}] = std::move(entries);
+    }
+
+    // B53: `pc` is just after `blr x16` in a Wine ARM64 syscall stub (the saved context of a thread inside the
+    // syscall, or a return address): find `movz x8, #n` up to 8 instructions back and name the stub by n.
+    std::string LookupWineArm64SyscallStub(const ModuleInfo& mod, uint64_t pc, const ReadMemFn& readMem) const {
+        auto it = m_wineSyscalls.find(ModKey{mod.pid, mod.baseAddress});
+        if (it == m_wineSyscalls.end() || !readMem || pc < mod.baseAddress + 36 || (pc & 3) != 0) return {};
+        constexpr uint32_t kBack = 8;
+        std::vector<uint8_t> code;
+        if (!readMem(pc - 4 * kBack, 4 * kBack, code) || code.size() < 4 * kBack) return {};
+        auto word = [&](uint32_t i) {
+            uint32_t w = 0;
+            std::memcpy(&w, code.data() + 4 * i, 4);
+            return w;
+        };
+        if (word(kBack - 1) != 0xD63F0200u) return {};  // blr x16 right before pc
+        for (uint32_t i = kBack - 1; i-- > 0;) {
+            const uint32_t w = word(i);
+            if ((w & 0xFFE0001Fu) == 0xD2800008u) {
+                auto n = it->second.find((w >> 5) & 0xFFFFu);
+                return n != it->second.end() ? n->second : std::string();
+            }
+            if (w == 0xD65F03C0u) break;  // ret: the previous stub
+        }
+        return {};
     }
 
     std::string LookupPeExport(uint32_t pid, uint64_t base, uint32_t rva) const {
@@ -380,6 +445,7 @@ private:
     std::unordered_map<ModKey, ModuleInfo, ModKeyHash> m_loadedMods;
     std::unordered_map<PageKey, std::vector<uint8_t>, PageKeyHash> m_pageCache;
     std::unordered_map<ModKey, std::vector<std::pair<uint32_t, std::string>>, ModKeyHash> m_exports;
+    std::unordered_map<ModKey, std::unordered_map<uint32_t, std::string>, ModKeyHash> m_wineSyscalls;  // B53
 };
 
 } // namespace wdbg::prof

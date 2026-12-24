@@ -381,7 +381,11 @@ public:
         return !outModules.empty();
     }
 
+    // B52: a system-wide thread snapshot is slow (~43 ms on a dev PC); simulate its cost.
+    void SetEnumThreadsDelayMs(uint32_t ms) { m_enumThreadsDelayMs.store(ms); }
+
     bool EnumThreadIds(uint32_t pid, std::vector<uint32_t>& outTids) {
+        if (const uint32_t d = m_enumThreadsDelayMs.load()) std::this_thread::sleep_for(std::chrono::milliseconds(d));
         std::lock_guard<std::mutex> lk(m_mtx);
         auto it = m_profThreads.find(pid);
         if (it == m_profThreads.end()) {
@@ -456,6 +460,7 @@ private:
     std::unordered_map<uint32_t, std::vector<uint32_t>> m_profThreads;
     std::unordered_map<uint32_t, ProfThreadWire> m_profThreadMeta;
     std::unordered_map<ThreadHandle, uint64_t> m_threadCyclesStep;
+    std::atomic<uint32_t> m_enumThreadsDelayMs{0};
     std::unordered_map<ThreadHandle, uint64_t> m_threadCyclesAccum;
 };
 

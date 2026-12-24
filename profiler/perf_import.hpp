@@ -27,6 +27,13 @@ struct PerfImportOptions {
     uint32_t sampleRateHz = 1000;
     uint32_t filterPid = 0; // 0 = keep all PIDs in perf.data
     std::unordered_map<uint32_t, uint8_t> cpuToCluster;
+    // B55: live --android merge. perf.data carries Linux pids/tids and CLOCK_MONOTONIC times, while the agent's
+    // modules, threads and timer samples carry Windows pids/tids and ns since ProfStart. When agentPid is set,
+    // samples of filterPid are matched against agent modules of agentPid and re-keyed to the Windows ids, and
+    // timeOffsetNs (if hasTimeOffset) is added to every perf timestamp so both sources share one time axis.
+    uint32_t agentPid = 0;
+    bool hasTimeOffset = false;
+    int64_t timeOffsetNs = 0;
 };
 
 // Optional callbacks for resolving ELF file offsets and PE addresses (with DIA PDBs).
@@ -88,8 +95,9 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
     }
 
     auto findAgentMod = [&](uint32_t pid, uint64_t va) -> const ModuleInfo* {
+        const uint32_t winPid = (opts.agentPid != 0 && pid == opts.filterPid) ? opts.agentPid : pid;
         for (const auto& m : agentModules) {
-            if ((m.pid == pid || m.pid == 0 || pid == 0) &&
+            if ((m.pid == winPid || m.pid == pid || m.pid == 0 || pid == 0) &&
                 va >= m.baseAddress && va - m.baseAddress < static_cast<uint64_t>(m.imageSize)) {
                 return &m;
             }
@@ -120,8 +128,10 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
         }
         return false;
     };
+    std::unordered_map<uint32_t, uint32_t> winTidByUnixTid;
     for (const auto& t : agentThreads) {
         if (!hasThread(t.tid)) out.threads.push_back(t);
+        if (opts.agentPid != 0 && t.pid == opts.agentPid && t.unixTid != 0) winTidByUnixTid[t.unixTid] = t.tid;
     }
 
     // 3. Convert PerfSampleRecord -> ProfSample with hybrid PE + ELF + kallsyms symbolization
@@ -203,9 +213,17 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
 
         ProfSample ps{};
         ps.timestampNs = s.timeNs;
+        if (opts.hasTimeOffset && s.timeNs > 0) {
+            const int64_t t = static_cast<int64_t>(s.timeNs) + opts.timeOffsetNs;
+            ps.timestampNs = t > 0 ? static_cast<uint64_t>(t) : 0;
+        }
         ps.pid = s.pid;
         ps.tid = s.tid;
         ps.unixTid = s.tid;
+        if (opts.agentPid != 0 && s.pid == opts.filterPid) {
+            ps.pid = opts.agentPid;
+            if (auto it = winTidByUnixTid.find(s.tid); it != winTidByUnixTid.end()) ps.tid = it->second;
+        }
         ps.cpu = static_cast<uint16_t>(s.cpu);
         if (auto cit = opts.cpuToCluster.find(s.cpu); cit != opts.cpuToCluster.end()) {
             ps.cpuCluster = cit->second;
@@ -217,19 +235,19 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
 
         // Weight: elapsed time since thread's previous sample (clamped) or default period
         uint64_t weightNs = defaultWeightNs;
-        if (s.timeNs > 0) {
-            if (s.timeNs < minTime) minTime = s.timeNs;
-            if (s.timeNs > maxTime) maxTime = s.timeNs;
+        if (ps.timestampNs > 0) {
+            if (ps.timestampNs < minTime) minTime = ps.timestampNs;
+            if (ps.timestampNs > maxTime) maxTime = ps.timestampNs;
             auto it = lastTimeByTid.find(s.tid);
-            if (it != lastTimeByTid.end() && s.timeNs > it->second) {
-                const uint64_t dt = s.timeNs - it->second;
+            if (it != lastTimeByTid.end() && ps.timestampNs > it->second) {
+                const uint64_t dt = ps.timestampNs - it->second;
                 if (s.isOffCpu) {
                     weightNs = (std::min)(dt, uint64_t(1000000000ULL));
                 } else {
                     weightNs = (std::min)(defaultWeightNs * 10ULL, (std::max)(defaultWeightNs / 2, dt));
                 }
             }
-            lastTimeByTid[s.tid] = s.timeNs;
+            lastTimeByTid[s.tid] = ps.timestampNs;
         }
         ps.weightNs = weightNs;
 
@@ -249,14 +267,14 @@ inline void ImportPerfDataToSession(const PerfDataFile& perf,
             ps.waitReason = detail::ClassifyWaitReason(ps);
         }
 
-        if (!hasThread(s.tid)) {
+        if (!hasThread(ps.tid)) {
             std::string name;
             if (auto it = commByTid.find(s.tid); it != commByTid.end()) {
                 name = it->second;
             } else {
                 name = "Thread " + std::to_string(s.tid);
             }
-            out.threads.push_back(ProfThreadInfo{s.pid, s.tid, s.tid, 0, 0, std::move(name)});
+            out.threads.push_back(ProfThreadInfo{ps.pid, ps.tid, s.tid, 0, 0, std::move(name)});
         }
 
         out.samples.push_back(std::move(ps));

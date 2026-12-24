@@ -224,7 +224,7 @@ namespace ValkyrieDbg
                 string extDir = Path.GetDirectoryName(typeof(ValkyriePackage).Assembly.Location) ?? string.Empty;
                 string profExe = LaunchConfig.ResolveProfilerPath(extDir, cfg.DevBinariesDir, out string source);
                 ValkyrieProfileStore.GenerateAndLoadSynthetic(profExe);
-                TxtStatus.Text = $"Loaded synthetic ARM64EC demo via valk_prof.exe ({source}).";
+                TxtStatus.Text = $"Loaded synthetic ARM64EC demo via ValkProf.exe ({source}).";
             }
             catch (Exception ex)
             {
@@ -252,7 +252,7 @@ namespace ValkyrieDbg
 
             if (!File.Exists(profExe))
             {
-                MessageBox.Show($"Could not locate valk_prof.exe ({profExe}).", "ValkyrieProf", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show($"Could not locate ValkProf.exe ({profExe}).", "ValkyrieProf", MessageBoxButton.OK, MessageBoxImage.Error);
                 return;
             }
 
@@ -306,7 +306,7 @@ namespace ValkyrieDbg
             BtnRecordTarget.IsEnabled = false;
             BtnStopRecord.IsEnabled = true;
             BtnStopRecord.Visibility = Visibility.Visible;
-            TxtStatus.Text = $"Recording live profile via valk_prof.exe ({profSource})...";
+            TxtStatus.Text = $"Recording live profile via ValkProf.exe ({profSource})...";
 
             try
             {
@@ -324,7 +324,7 @@ namespace ValkyrieDbg
                     var sbErr = new StringBuilder();
                     using (var proc = System.Diagnostics.Process.Start(psi))
                     {
-                        if (proc == null) return (-1, "Failed to start valk_prof.exe.");
+                        if (proc == null) return (-1, "Failed to start ValkProf.exe.");
                         _activeRecordProc = proc;
                         proc.ErrorDataReceived += (s, ev) =>
                         {

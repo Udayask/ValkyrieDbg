@@ -4281,7 +4281,7 @@ void TestProfiler_SessionSamplingSuspendBalanceAndBatching() {
     regsActive.rsp = 0xA00000ULL;
     regsActive.x87Low[0] = 0xCAFEBABE11223344ULL;
     backend.AddMockProfileThread(555, 101, ProfThreadWire{555, 101, 0, 0xA01000ULL, 0x9FF000ULL, "RenderThread"},
-                                 regsActive, /*cyclesPerQuery=*/50000);
+                                 regsActive, /*cyclesPerQuery=*/5000000);  // a running thread: millions/interval
 
     X64Regs regsWait{};
     regsWait.rip = 0x7FF800003000ULL;
@@ -4313,7 +4313,9 @@ void TestProfiler_SessionSamplingSuspendBalanceAndBatching() {
     CHECK(launchedPid == 555);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    backend.SetMockThreadCyclesStep(102, 0); // WaitThread now blocks (0 cycles delta)
+    // WaitThread now blocks. B51: each suspend still costs a waiting thread a few thousand cycles (the suspend APC;
+    // ~10k measured for an idle thread-pool worker), so "unchanged cycles" alone misses it.
+    backend.SetMockThreadCyclesStep(102, 10000);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     // Monitor-mode GetModules, GetThreads, ReadMemory all work without DEBUG_PROCESS
@@ -4336,6 +4338,7 @@ void TestProfiler_SessionSamplingSuspendBalanceAndBatching() {
     CHECK(seenSamples.size() == total);
 
     bool sawActiveOnCpu = false;
+    bool sawActiveOffCpu = false;
     bool sawWaitOffCpu = false;
     bool sawArm64EcRegsAndStack = false;
     for (const auto& s : seenSamples) {
@@ -4347,16 +4350,54 @@ void TestProfiler_SessionSamplingSuspendBalanceAndBatching() {
                 sawArm64EcRegsAndStack = true;
             }
         }
+        if (s.tid == 101 && (s.flags & kProfSampleOffCpu) != 0) {
+            sawActiveOffCpu = true;
+        }
         if (s.tid == 102 && (s.flags & kProfSampleOffCpu) != 0) {
             sawWaitOffCpu = true;
         }
     }
     CHECK(sawActiveOnCpu);
+    CHECK(!sawActiveOffCpu);
     CHECK(sawArm64EcRegsAndStack);
     CHECK(sawWaitOffCpu);
     CHECK(seenStatuses.size() >= 2);
     CHECK(seenStatuses.front().state == ProfStatusState::Running);
     CHECK(seenStatuses.back().state == ProfStatusState::Stopped);
+}
+
+// B52: thread discovery (a system-wide Toolhelp snapshot, ~43 ms on a dev PC) ran every 50 ms and starved the sampler
+// (1 kHz capture got 60-190 Hz). Refreshes are now paced by their measured cost, so most ticks still sample.
+void TestProfiler_SlowThreadDiscoveryDoesNotStarveSamplingB52() {
+    using namespace wdbg;
+    ProfilerSessionT<TestX64AgentTraits> prof([](MsgType, const std::vector<uint8_t>&) {});
+    auto& backend = prof.GetBackend();
+    backend.SetNextLaunchPid(556);
+    ModuleInfo mod{};
+    mod.pid = 556;
+    mod.baseAddress = 0x7FF800000000ULL;
+    mod.imageSize = 0x10000;
+    mod.dllName = "fake_d3d12.dll";
+    backend.RegisterModule(556, mod);
+    X64Regs regs{};
+    regs.rip = 0x7FF800002000ULL;
+    regs.rsp = 0xA00000ULL;
+    backend.AddMockProfileThread(556, 201, ProfThreadWire{556, 201, 0, 0xA01000ULL, 0x9FF000ULL, "Hot"}, regs, 5000000);
+    backend.SetEnumThreadsDelayMs(100);  // slower than the old fixed 50 ms cadence: it refreshed on every tick
+
+    ProfConfigWire cfg{};
+    cfg.pid = 0;
+    cfg.exePath = "test_host.exe";
+    cfg.sampleRateHz = 50;  // the mock's WaitMicros is a coarse sleep_for; 50 Hz keeps the test timer-independent
+    cfg.sourceFlags = kProfSourceTimer;
+    uint32_t pid = 0;
+    std::string err;
+    CHECK(prof.Start(cfg, pid, err));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    uint64_t total = 0, dropped = 0;
+    CHECK(prof.Stop(556, true, total, dropped));
+    // Old cadence: one 100 ms enumeration per sample, <= ~12 samples. Paced: one enumeration, then ~1 sample per tick.
+    CHECK(total >= 22);
 }
 
 // Helper: builds a minimal valid 64-bit little-endian ELF64 shared object with a PT_LOAD PF_X segment
@@ -4642,6 +4683,68 @@ void TestProfiler_Elf64SymtabKallsymsAndAndroidPipeline() {
 }
 
 
+// B55: live --android merge. perf.data has the Linux pid/tid and CLOCK_MONOTONIC times; the agent's modules and threads
+// carry the Windows pid/tid. Samples of the target must hit the agent's (anonymously mapped) PE module, be re-keyed to
+// the Windows ids, and be shifted onto the agent's ProfStart-relative time axis.
+void TestProfiler_PerfImportMapsLinuxPidAndClockB55() {
+    using namespace wdbg;
+    using namespace wdbg::prof;
+    constexpr uint32_t kLinuxPid = 13088, kWinPid = 1596, kWinTid = 1600;
+    constexpr uint64_t kBase = 0x4FFCFB0000ULL;
+    constexpr uint64_t kMono = 165000000000000ULL; // device CLOCK_MONOTONIC ns (~45 h uptime)
+
+    PerfDataFile perf{};
+    for (int i = 0; i < 3; ++i) {
+        PerfSampleRecord r{};
+        r.ip = kBase + 0x27B40 + i * 4;
+        r.pid = kLinuxPid;
+        r.tid = kLinuxPid;
+        r.timeNs = kMono + 200000000ULL + i * 1000000ULL;
+        perf.samples.push_back(r);
+    }
+    PerfSampleRecord other{}; // a different Linux process must stay filtered out
+    other.ip = kBase + 0x27B40; other.pid = 999; other.tid = 999; other.timeNs = kMono;
+    perf.samples.push_back(other);
+
+    ModuleInfo d3d{};
+    d3d.pid = kWinPid;
+    d3d.baseAddress = kBase;
+    d3d.imageSize = 0x200000;
+    d3d.dllName = "fake_d3d12.dll";
+    d3d.codeRanges = {{0x1000, 0x100000, CodeKind::Arm64EC}};
+
+    ProfThreadInfo mainThread{kWinPid, kWinTid, kLinuxPid, 0, 0, "main"};
+
+    uint32_t resolvedPid = 0;
+    auto resolvePe = [&](uint32_t pid, uint64_t va, ResolvedFrame& rf) -> bool {
+        resolvedPid = pid;
+        rf.pid = pid; rf.va = va; rf.moduleName = "fake_d3d12.dll"; rf.functionName = "ProfHotA";
+        return true;
+    };
+
+    PerfImportOptions opts{};
+    opts.filterPid = kLinuxPid;
+    opts.agentPid = kWinPid;
+    opts.hasTimeOffset = true;
+    opts.timeOffsetNs = -static_cast<int64_t>(kMono); // agent t=0 == device kMono
+
+    ProfileSessionData sess{};
+    ImportPerfDataToSession(perf, opts, nullptr, {}, resolvePe, {d3d}, {mainThread}, sess);
+    CHECK(sess.samples.size() == 3);
+    CHECK(resolvedPid == kWinPid);
+    bool allNamed = true, allRekeyed = true, timesRebased = true;
+    for (const auto& ps : sess.samples) {
+        if (ps.frames.empty() || ps.frames[0].functionName != "ProfHotA") allNamed = false;
+        if (ps.pid != kWinPid || ps.tid != kWinTid) allRekeyed = false;
+        if (ps.timestampNs < 200000000ULL || ps.timestampNs > 203000000ULL) timesRebased = false;
+    }
+    CHECK(allNamed);
+    CHECK(allRekeyed);
+    CHECK(timesRebased);
+    CHECK(sess.threads.size() == 1); // perf's main thread folds into the agent's thread, no "Thread 13088" duplicate
+}
+
+
 int main() {
     struct TestCase {
         const char* name;
@@ -4705,7 +4808,9 @@ int main() {
         {"Profiler: valkprof-v1 flame trie ordering & timeline span coalescing (§8)", TestProfiler_ValkProfFlameTrieAndTimelineCoalescing},
         {"Profiler: classifier by host machine, .so.N/full-path names, wait reasons below the scheduler (§8)",
          TestProfiler_ClassifierSelectionSoNamesAndWaitReasons},
-        {"Profiler: Protocol v5 wire round-trip, ProfilerSessionT sampling, suspend balance & off-CPU (§8)",
+        {"Profiler: slow thread discovery doesn't starve the sampler (B52)", TestProfiler_SlowThreadDiscoveryDoesNotStarveSamplingB52},
+        {"Profiler: perf import maps Linux pid/tid & clock onto the agent session (B55)", TestProfiler_PerfImportMapsLinuxPidAndClockB55},
+        {"Profiler: Protocol v5 wire round-trip, ProfilerSessionT sampling, suspend balance & off-CPU incl. suspend-APC noise B51 (§8)",
          TestProfiler_SessionSamplingSuspendBalanceAndBatching},
         {"Profiler: perf.data PERFILE2 reader, ARMv8 PMU group deltas, callchain sentinels & off-CPU (§8 Phase 2)",
          TestProfiler_PerfDataReaderPmuGroupsCallchainsAndClusters},

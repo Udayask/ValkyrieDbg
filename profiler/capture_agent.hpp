@@ -162,8 +162,8 @@ public:
         }
         if (protoVer != kProtocolVersion) {
             outErr = "ValkAgent speaks protocol v" + std::to_string(protoVer) +
-                     " but valk_prof expects v" + std::to_string(kProtocolVersion) +
-                     " (deploy ValkAgent.exe and valk_prof.exe from the same build)";
+                     " but ValkProf expects v" + std::to_string(kProtocolVersion) +
+                     " (deploy ValkAgent.exe and ValkProf.exe from the same build)";
             return false;
         }
 
@@ -189,7 +189,7 @@ public:
         }
 
         if (!m_cfg.quiet) {
-            std::fprintf(stderr, "[valk_prof] profiling pid=%u @ %u Hz (monitor mode, no debugger)...\n",
+            std::fprintf(stderr, "[ValkProf] profiling pid=%u @ %u Hz (monitor mode, no debugger)...\n",
                          targetPid, wireCfg.sampleRateHz);
             std::fflush(stderr);
         }

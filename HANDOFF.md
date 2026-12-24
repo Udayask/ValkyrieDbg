@@ -219,7 +219,7 @@ State at v1.0.8 (`def1339` on `main`): B35–B38 were found by debugging a real 
 7. ~~Agent GUI~~ done after v1.0.8: msvsmon-style agent window by default (§4 item 29). Verified on the phone: started inside Winlator, the process panel and Kill process during a `test_host` session, and `--tier wine-ec` with the window agent as bootstrap (v1.0.10). Not yet watched during a SimpleTri12 session.
 8. ~~The §5.2 items~~ Done (icall `X11` step-into shortcut, STL pretty-printers, `ListProcesses` RPC + Attach-to-PID tab + `adb forward` button); only the OS-imposed `x13/x14/x23/x24/x28` pure-ARM64 register gap remains.
 9. ~~**Agentic debugging (MCP server):**~~ **P0 + P1 + P2 + §7.8 implemented** (`90c55e6`, `b2eb01d`, `e721a0c`, `7e3eb84`, and the ARM64-side review fixes; verified locally (cases 193 and 195 through both servers) and on the phone (case 194), with open items listed in §7; `tools/valkyrie_mcp.py`, `tools/replay_dap.py`, DAP `readMemory`/`modules`, worktree path-suffix BP binding, `run_to_line`, evaluator `*`/`&`/casts, Claude Code plugin `plugin/valkyrie-debug/`, cases 193–195, unit tests 47 & 52). The Wine case 194 passes on the phone in all three `wine-ec` combinations.
-10. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** **§8.8 Step 1 (x64 core) done** (`valk_symbols` static library, `profiler/` core + Firefox/summary exporters + `valk_prof.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50 and 53–54, draft Protocol v5 spec below). Waiting on Phase 0 phone spikes (§8.7) before freezing Protocol v5 (`kProtocolVersion` remains `4`).
+10. **ValkyrieProf (VTune-style CPU profiler for ARM64EC):** **§8.8 Step 1 (x64 core) done** (`valk_symbols` static library, `profiler/` core + Firefox/summary exporters + `ValkProf.exe`, `--prof` workloads in `test_harness/`, unit tests 48–50 and 53–54, draft Protocol v5 spec below). Waiting on Phase 0 phone spikes (§8.7) before freezing Protocol v5 (`kProtocolVersion` remains `4`).
 11. ~~**B47: the DAP session doesn't end when the agent connection is lost**~~ Done (§9, §4 item 39). The phone repro (Break All → `adb reboot`) hasn't been run yet.
 12. ~~**Hexadecimal Display, data tips on constants/enumerators/`#define`s, conditional breakpoints.**~~ Done (§10). Wine cases 188–192 pass on the phone in all three `--tier wine-ec` combinations (2026-12-21, after `90c55e6`). Still to try in VS on the real Adreno `d3d12.dll`.
 
@@ -707,7 +707,7 @@ The bundle stays on the machine. It contains target paths, source excerpts and m
 
 ## 8. Next: ValkyrieProf — VTune-style profiler for ARM64EC — Phase 1 & Phase 2 (Android simpleperf PMU) done
 
-Status: **Protocol v5 frozen (`kProtocolVersion = 5`), Phase 1 (Monitor Mode + `ProfilerSessionT` + `valk_prof record` + Native VS VSIX UI), AND Phase 2 (Android `simpleperf` PMU + Off-CPU + ELF64 `.symtab`/`.dynsym` + `/proc/kallsyms` + big.LITTLE cluster split) implemented and verified** (`valk_symbols` static library; `agent/profiler_session.{hpp,inl}`; `profiler/perf_data_reader.hpp` `PERFILE2` reader with ARMv8 grouped PMU counter deltas; `profiler/elf_symbols.hpp` ELF64 + kallsyms; `profiler/perf_import.hpp`; `profiler/adb_runner.hpp` with `%LocalAppData%\ValkyrieDbg\prof-cache`; `profiler/android_simpleperf.hpp` hybrid `valk_prof record --android` + offline `valk_prof import-perf`; `libarm64ecfex` classified as `EmulatorRuntime`; native WPF `ProfilerToolWindow` + `ProfileTargetDialog` Android PMU toggle; unit tests 56–58 & E2E cases 196–198 in `--tier prof`). Next remaining platform phase: Windows / WoA ETW PMC collector (Phase 3) and phone `wine-ec` validation of `--android`.
+Status: **Protocol v5 frozen (`kProtocolVersion = 5`), Phase 1 (Monitor Mode + `ProfilerSessionT` + `ValkProf record` + Native VS VSIX UI), AND Phase 2 (Android `simpleperf` PMU + Off-CPU + ELF64 `.symtab`/`.dynsym` + `/proc/kallsyms` + big.LITTLE cluster split) implemented and verified** (`valk_symbols` static library; `agent/profiler_session.{hpp,inl}`; `profiler/perf_data_reader.hpp` `PERFILE2` reader with ARMv8 grouped PMU counter deltas; `profiler/elf_symbols.hpp` ELF64 + kallsyms; `profiler/perf_import.hpp`; `profiler/adb_runner.hpp` with `%LocalAppData%\ValkyrieDbg\prof-cache`; `profiler/android_simpleperf.hpp` hybrid `ValkProf record --android` + offline `ValkProf import-perf`; `libarm64ecfex` classified as `EmulatorRuntime`; native WPF `ProfilerToolWindow` + `ProfileTargetDialog` Android PMU toggle; unit tests 56–58 & E2E cases 196–198 in `--tier prof`). Next remaining platform phase: Windows / WoA ETW PMC collector (Phase 3) and phone `wine-ec` validation of `--android`.
 
 ### 8.1 Context
 There is no VTune-class profiler for ARM64EC code:
@@ -750,7 +750,7 @@ Results go directly to a native `.valkprof.json` (`valkprof-v1`) file rendered i
 
 ```
                          ┌──────────── device (phone or WoA box) ─────────────┐
-valk_prof.exe (x64 host) │ ValkAgent.exe (v5)         PMU source               │
+ValkProf.exe (x64 host) │ ValkAgent.exe (v5)         PMU source               │
  ├ capture orchestrator ─┼─ TCP 47110: module/thread  ├ Android: simpleperf    │
  │                       │   maps, timer sampler,     │   (adb shell, root)    │
  │                       │   ETW collector (WoA)      └ WoA: ETW kernel session│
@@ -852,8 +852,8 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
 - Protocol v5 as above.
 - `ProfilerSessionT<Traits>`: OS-free, like `debug_session.inl`, with its own sampler thread.
 - New `ProcessBackendConcept` members: `OpenForProfiling`, `EnumModules`, `ThreadStackRange`, `ThreadUnixTid`.
-- Move `dia_symbols.cpp` and `tcp_client.cpp` into a static library `valk_symbols` that both `dbg_adapter` and `valk_prof` link.
-- `valk_prof.exe record|report|export`, with the summary and Firefox exporters.
+- Move `dia_symbols.cpp` and `tcp_client.cpp` into a static library `valk_symbols` that both `dbg_adapter` and `ValkProf` link.
+- `ValkProf.exe record|report|export`, with the summary and Firefox exporters.
 
 **Phase 2: Android PMU backend.**
 - Run simpleperf over adb and pull `perf.data`, the mapped `.so` files (cached in `%LocalAppData%\ValkyrieDbg\prof-cache`) and `/proc/kallsyms`.
@@ -869,8 +869,8 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
 **Phase 4: VSIX.**
 - A Profiler tool window: hotspot grid (self/total, IPC, MPKI, EC bucket), caller/callee pane, EC breakdown bar, wait table, "Open in Firefox Profiler".
 - A source heat margin (`IWpfTextViewMarginProvider`, per-line percentages from the summary JSON).
-- A "Profile…" command that reuses the Launch Dialog's target, agent and adb fields and resolves `valk_prof.exe` like `dbg_adapter.exe` (`LaunchConfig.ResolveNativePaths`).
-- `valk_prof.exe` bundled in the VSIX.
+- A "Profile…" command that reuses the Launch Dialog's target, agent and adb fields and resolves `ValkProf.exe` like `dbg_adapter.exe` (`LaunchConfig.ResolveNativePaths`).
+- `ValkProf.exe` bundled in the VSIX.
 
 **Phase 5: later.**
 - Wine `syscall_frame` stack stitching.
@@ -892,7 +892,7 @@ The leaf PC (and each frame, for inclusive numbers) is classified by `CodeRange`
   - `agent/agent_traits.hpp`, `agent/win32_process_backend.hpp`, `agent/tcp_server.cpp`
   - `adapter/CMakeLists.txt` (`valk_symbols` library) and `adapter/tcp_client.*` (profiling calls)
   - root `CMakeLists.txt` (`add_subdirectory(profiler)`)
-  - `vsix/ValkyrieCommands.vsct` and `vsix/ValkyrieDbg.csproj` (bundle `valk_prof.exe`)
+  - `vsix/ValkyrieCommands.vsct` and `vsix/ValkyrieDbg.csproj` (bundle `ValkProf.exe`)
   - `test_harness/` (`--prof` workloads)
   - `tests/unit_tests.cpp`
   - `tools/tests_extended.py` and `tools/run_all_tests.py` (a `prof` tier)
@@ -958,6 +958,30 @@ Phone: Android 17, kernel 6.18, 8 Qualcomm cores (MIDR implementer 0x51, part 0x
    - **Cost:** Suspend→Resume p50 ≈ 95–125 µs for every thread; p95 ≈ 3.3–4.2 ms (max 5.9 ms) while the thread runs emulated x64, ≈ 150–170 µs for native or blocked threads. Suspending emulated code waits for FEX to reach a safe point, so a 1 kHz per-thread rate over many emulated threads won't hold; budget the sampler by the measured cost, and it stalls the sampled thread for that long.
 6. **WoA ETW:** needs a WoA device. 7. **Monitor mode:** a Windows-side check.
 
+#### Phase 1/2 validation on the phone (2026-12-24, ARM64 side)
+Fixes found while running the `prof` cases and live `ValkProf record --android` on the phone (and case 196 locally):
+- **`B51`, off-CPU under suspend noise** (`agent/profiler_session.inl`, `profiler/symbolize.hpp`): suspending a waiting thread costs it CPU cycles of its own (the suspend APC: a plain event wait ~0, an idle thread-pool worker ~10k cycles, p95 17k, max 38k; a busy thread ~46M per 4 ms). The sampler compared `cycles == prevCycles`, so alertable waits counted as on-CPU (case 196: 48% instead of ≥80%). Now a delta below 200k cycles is off-CPU, and `NtWaitForWorkViaWorkerFactory` is classified as `threadpool_idle`. Regression: the off-CPU checks in the `ProfilerSessionT` unit test (suspend-APC noise on the waiter, no off-CPU on the active thread).
+- **`B52`, thread/module discovery starved the sampler:** a Toolhelp thread snapshot is system-wide (~43 ms on the dev PC with 5,647 threads) and ran every 50 ms, so a 1 kHz capture got 60–190 Hz. Each refresh is now timed and its interval is `max(default, 20 × cost)`; case 196 captures at ~965 Hz. Regression: `TestProfiler_SlowThreadDiscoveryDoesNotStarveSamplingB52` (mock `SetEnumThreadsDelayMs`).
+- **`B53`, Wine syscall stubs unnamed:** a thread blocked in Wine sits on the `ret` after `blr x16` in an ARM64 syscall stub (`movz x8,#n; mov x9,x30; adrp/ldr x16; blr x16; ret`) that the PE export table doesn't name. In an ARM64EC process `ntdll` is ARM64X and its EC export table points `Nt*` at x64 stubs (`4C 8B D1 B8 imm32`). `LoadPeExports` reads both stub forms of every `Nt*`/`Zw*` export into a syscall number → name map, and `LookupWineArm64SyscallStub` names the native stub from its `movz x8` (case 197 `wait`: 0% → ≥80% off-CPU, e.g. 1,111 of 1,174 samples).
+- **`B54`, `--android` lost simpleperf silently:** simpleperf only allows `--trace-offcpu` with `cpu-clock`/`task-clock`, so PMU groups + off-CPU made it exit at once. Now PMU groups record without it (off-CPU comes from the agent's timer samples, which are kept) and `cpu-clock --trace-offcpu` is used without PMU events. After launch, the pid in the pidfile is checked with `kill -0` and the log tail is printed on failure; failed pulls and parses print warnings.
+- **`B55`, the merge itself** (`profiler/perf_import.hpp`, `profiler/adb_runner.hpp`, `profiler/android_simpleperf.hpp`):
+  - `FindWineLinuxPid` matched its own scanning shell or short-lived helpers (its quoting didn't survive Windows → adb → sh, and the per-process `tr|head` loop took seconds), so simpleperf got "no process with pid N". It is now one `grep -aliE '^[A-Za-z]:.*[\\/]<exe>' /proc/[0-9]*/cmdline` (Wine's argv[0] is the Windows path), with one re-lookup and retry if simpleperf still reports a missing pid.
+  - Agent modules carry the Windows pid and perf samples the Linux pid, so no PE module matched: the anonymously mapped `fake_d3d12.dll` code became "FEX JIT" hex addresses. `PerfImportOptions::agentPid` maps `filterPid` to it, and samples are re-keyed to the Windows pid (and tid via `ProfThreadInfo::unixTid` when known).
+  - perf times are `CLOCK_MONOTONIC`, agent times are ns since ProfStart (`durationMs` came out as 165M). The launch shell reads `now at` from `/proc/timer_list`, and `timeOffsetNs` puts perf samples on the agent axis (error ≈ half an adb round trip).
+  - With `kptr_restrict = 2`, kallsyms reads back zero addresses; it is lowered for the read only and restored in the same shell.
+  - Regression: `TestProfiler_PerfImportMapsLinuxPidAndClockB55`.
+
+Results (arm64ec agent unless noted):
+- Case 197 passes in all three `wine-ec` combinations (x64/x64, arm64ec/x64, arm64ec/arm64ec).
+- Live `--android`, ARM64EC harness, `hot` 3 s: simpleperf attached, 3,621 samples; `ProfHotA`/`ProfHotB` 72% / 23% (agent only: 71 / 26); Native ARM64EC 95%, kernel 3.7% (named: `local_daif_restore`, `__arch_copy_from_user`, …), Wine unix 0.6%; cluster 2 IPC 1.54. `wait`: 2,149 of 2,324 samples off-CPU, reason `event`.
+- Live `--android`, x64 harness: `ProfHotA`/`ProfHotB` through the guest RIP (x64 PE 51.5%) plus a FEX JIT bucket (47%).
+
+Open:
+- **x64 code is counted twice under `--android`:** the agent's guest-RIP sample and simpleperf's JIT sample of the same instant both count (6,511 samples for 3 s of one hot thread). §8.6 asks for both views; percentages should probably be computed per source, or the JIT samples shown as an overlay.
+- **Backend stall > 100%** in some cells (cluster 1 with only ~23k cycles: 163%; once 102.9% on a hot function). Probably multiplexing of the 9-event group or per-sample delta attribution; not clamped, needs a look at the raw group values.
+- **Perf threads aren't folded into agent threads:** there is no `unix_tid` (§8.7 #4), so the perf main thread shows next to the agent's "Thread <tid>". The main thread could be matched as Linux tid == pid.
+- Live `--android` has no automated case yet (197 covers the timer sampler only).
+
 ### 8.8 Work split and ordering
 Two implementers work in parallel:
 - **x64 implementer:** builds the shared core and everything that can be tested on Windows x64 and WSL Wine on the dev PC.
@@ -972,7 +996,7 @@ The x64 side starts first. **The phone isn't available for Phase 0 yet**, so the
 | Protocol v5. One owner and one version bump; reserve the ARM64 fields listed under the contracts below. | Phase 0 spikes (§8.7); results written back into §8.7. |
 | The `valk_symbols` static library refactor (`adapter/CMakeLists.txt`). | ARM64EC classification buckets (CHPE kinds, thunks, FEX JIT, emulator runtime, Wine PE/unix, GPU driver). |
 | Agent timer sampler: `ProfilerSessionT`, backend additions, monitor mode. | Validating the timer sampler under Wine ARM64EC/FEX (guest RIP, case-64 `SuspendThread` risk). |
-| `valk_prof` core: model, symbolize, aggregate, Firefox + summary exporters, `.valkprof` bundle. | The simpleperf backend: adb runner, perf.data reader, ELF/kallsyms, PMU metrics per cluster, off-CPU. |
+| `ValkProf` core: model, symbolize, aggregate, Firefox + summary exporters, `.valkprof` bundle. | The simpleperf backend: adb runner, perf.data reader, ELF/kallsyms, PMU metrics per cluster, off-CPU. |
 | The ETW collector, built and tested on **x64 Windows** (SampledProfile, PMC and CSwitch/ReadyThread all exist there). | Porting and validating the ETW collector on WoA (PMC source list, stacks through EC/xtajit64 code). |
 | VSIX tool window, heat margin and the Profile… command. | Linux↔Windows tid mapping (`unix_tid`, SP-range fallback) and Wine unix-call stitching. |
 | `--prof` workloads and the `prof` tier on Windows x64 / WSL Wine; unit tests for the core. | `prof` cases in `--tier wine-ec` on the phone, and the SimpleTri12 + Adreno `d3d12.dll` real-world check. |
@@ -1001,8 +1025,8 @@ These keep the ARM64 layers additive, so the core doesn't have to be rewritten:
 Each hand-off point (end of step 1, the v5 freeze, end of step 4) is a commit that the other side verifies before building on it.
 
 #### Step 1 review (x64 hand-off `90c55e6`, verified by the ARM64 side)
-Builds in all configs and ARM64EC; `valk_prof report|export --synthetic` runs; unit tests 48–50 pass; `--tier core` shows no regressions from the `valk_symbols` split. The Debug `unit_tests` build needed `/bigobj` (C1128, fixed in `tests/CMakeLists.txt`). `7e3eb84` fixed 9 of the 12 items fully; re-verifying it found the Firefox export still unloadable and items 6, 8 and 11 partial, which the ARM64 side then fixed (list after the items):
-1. ~~**Confirmed: profiler.firefox.com cannot load the Firefox export.**~~ Fixed (`profiler/export_firefox.hpp`): emits complete v48 processed profile shape (`meta.markerSchema`, `pages`, `counters`, `profilerOverhead`, per-thread `markers`, `resourceTable`, `nativeSymbols`, `frameTable.implementation`/full columns, `funcTable.relevantForJS`/`columnNumber`, `stackTable.category`/`subcategory`). Still unloadable after `7e3eb84`: the marker schema's field list was written as `fields`, but at v48 the key is `data` (upgrader [55] renames it and calls `markerSchema.data.filter` unguarded). Fixed by the ARM64 side; the reviewer walked upgraders 49–79 against everything else the export writes and found nothing else missing. Acceptance check done (2026-12-21): `valk_prof export --synthetic --firefox out.json` loads in profiler.firefox.com (the file is read locally in the browser).
+Builds in all configs and ARM64EC; `ValkProf report|export --synthetic` runs; unit tests 48–50 pass; `--tier core` shows no regressions from the `valk_symbols` split. The Debug `unit_tests` build needed `/bigobj` (C1128, fixed in `tests/CMakeLists.txt`). `7e3eb84` fixed 9 of the 12 items fully; re-verifying it found the Firefox export still unloadable and items 6, 8 and 11 partial, which the ARM64 side then fixed (list after the items):
+1. ~~**Confirmed: profiler.firefox.com cannot load the Firefox export.**~~ Fixed (`profiler/export_firefox.hpp`): emits complete v48 processed profile shape (`meta.markerSchema`, `pages`, `counters`, `profilerOverhead`, per-thread `markers`, `resourceTable`, `nativeSymbols`, `frameTable.implementation`/full columns, `funcTable.relevantForJS`/`columnNumber`, `stackTable.category`/`subcategory`). Still unloadable after `7e3eb84`: the marker schema's field list was written as `fields`, but at v48 the key is `data` (upgrader [55] renames it and calls `markerSchema.data.filter` unguarded). Fixed by the ARM64 side; the reviewer walked upgraders 49–79 against everything else the export writes and found nothing else missing. Acceptance check done (2026-12-21): `ValkProf export --synthetic --firefox out.json` loads in profiler.firefox.com (the file is read locally in the browser).
 2. ~~**Confirmed: sample weights are 10⁶× too large.**~~ Fixed: `weightType: "tracing-ms"` now writes milliseconds (`weightNs / 1e6`, i.e. `1.0` for 1 ms).
 3. ~~**Confirmed: empty PMU blocks.**~~ Fixed (`profiler/aggregate.hpp`): `pmuByCluster` and `globalPmuByCluster` are only populated when a sample carries counters.
 4. ~~Line heat keyed by line number only.~~ Fixed: keyed by `(sourceFile, line)` so inlined headers never merge into caller source files.
@@ -1041,7 +1065,7 @@ All frames use the existing single-`send()` 16-byte `FrameHeader` (`kWireMagic`,
 - **`ProfStop = 21`:**
   - Request: `u32 pid` (`0 = active`), `u8 terminateTarget` (optional, default `0`)
   - Response: `u32 status`, `u64 totalSamples`, `u64 droppedSamples`
-- **`ReadMemory = 10`** also falls back to `ProfilerSessionT::ReadMemory` when `DebugSessionT` does not own `pid` (so `valk_prof` reads `.pdata`/`UNWIND_INFO`/PE exports during live monitor-mode capture).
+- **`ReadMemory = 10`** also falls back to `ProfilerSessionT::ReadMemory` when `DebugSessionT` does not own `pid` (so `ValkProf` reads `.pdata`/`UNWIND_INFO`/PE exports during live monitor-mode capture).
 - **`EvtProfSamples = 108` (Agent → Host, batched, one `send()` per batch):**
   - Payload: `u32 sampleCount`, `sampleCount × ProfSampleWire`:
     - `u64 timestampNs`, `u64 weightNs`, `u32 pid`, `u32 tid`, `u32 unixTid`

@@ -1,5 +1,5 @@
 # Reusable DIA symbolization, ARM64/x64 unwinding, and WDBG TCP client library
-# shared by dbg_adapter and valk_prof (HANDOFF §8.8).
+# shared by dbg_adapter and ValkProf (HANDOFF §8.8).
 add_library(valk_symbols STATIC
     symbol_types.hpp
     arm64_unwind.hpp
