@@ -1,6 +1,6 @@
 {
   "name": "valkyrie-debug",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "description": "Live agentic C++ debugging for Windows, WSL2 Wine, and Android Winlator (ARM64EC / x64) via ValkyrieDbg MCP.",
   "author": {
     "name": "ValkyrieDbg"

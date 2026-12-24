@@ -1386,7 +1386,7 @@ def tc66_jsonl_flight_recorder_and_interleaved_agent_logs():
         assert required_comp in comps, f"Missing component {required_comp!r} in {comps}"
 
     hdrs = [r for r in records if r["comp"] == "session" and r["msg"] == "session_start"]
-    assert hdrs and hdrs[0]["data"]["diaOk"] is True and hdrs[0]["data"]["version"] == "1.0.14"
+    assert hdrs and hdrs[0]["data"]["diaOk"] is True and hdrs[0]["data"]["version"] == "1.0.15"
 
     pdb_recs = [r for r in records if r["comp"] == "pdb" and r["data"].get("dll", "").lower() == "fake_d3d12.dll"]
     assert pdb_recs and pdb_recs[0]["data"]["pdbLoaded"] is True and pdb_recs[0]["data"]["guidMatched"] is True

@@ -597,7 +597,7 @@ namespace ValkyrieDbg
                 }
 
                 string envJson = $@"{{
-  ""vsixVersion"": ""1.0.14"",
+  ""vsixVersion"": ""1.0.15"",
   ""exportedAtUtc"": ""{DateTime.UtcNow:O}"",
   ""osVersion"": ""{JsonEscape(Environment.OSVersion.ToString())}"",
   ""is64BitProcess"": {(Environment.Is64BitProcess ? "true" : "false")},

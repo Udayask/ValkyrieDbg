@@ -11,7 +11,7 @@ namespace wdbg {
 
 constexpr uint32_t kWireMagic = 0x57444247u; // "WDBG"
 constexpr uint32_t kProtocolVersion = 5;  // v5: ValkyrieProf monitor-mode RPCs & batched sample events
-constexpr const char* kValkyrieVersion = "1.0.14";
+constexpr const char* kValkyrieVersion = "1.0.15";
 
 enum class DiagLevel : uint8_t {
     Info = 0,

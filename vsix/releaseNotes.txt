@@ -1,3 +1,50 @@
+ValkyrieDbg 1.0.15 - release notes
+===================================
+
+Upgrade note
+------------
+Protocol v5: update ValkAgent.exe on every target (Windows, Wine, the phone)
+together with the extension. The adapter refuses an older agent. The agent is
+now called ValkAgent.exe (was dbg_agent.exe); update any scripts that start or
+kill it by name.
+
+ValkyrieProf (new)
+------------------
+- Debug > ValkyrieDbg: Profiler... opens the "ValkyrieProf" tool window: flame
+  graph, hotspots, thread timeline, ARM64EC/emulation breakdown and per-cluster
+  PMU metrics. Double-click a function to open its source; the editor margin
+  shows per-line heat.
+- Record Live Profile samples a process in monitor mode (launch or attach, no
+  debugger) through ValkAgent. ValkProf.exe (bundled) does the same from the
+  command line: record, import-perf, report, export.
+- On Android (Winlator), --android adds root simpleperf PMU counters and kernel
+  and Wine unix frames to the agent's samples.
+
+Profiler fixes
+--------------
+B51  Threads waiting in the thread pool or other alertable waits were counted
+     as running (suspending them to sample costs a few thousand cycles).
+B52  On a busy machine, thread and module discovery slowed 1 kHz sampling to
+     60-190 Hz. Discovery is now paced by its own cost.
+B53  Threads blocked in Wine showed an unnamed ntdll address; they now show the
+     wait call (NtWaitForSingleObject, ...).
+B54  --android: simpleperf rejected the PMU + off-CPU options and exited, so the
+     capture silently lost its native samples. It now starts correctly and
+     warns if it doesn't.
+B55  --android: simpleperf attached to the wrong Linux process; PE code showed
+     as unnamed "FEX JIT" addresses; the timeline was off by hours; kernel
+     frames were unnamed. All fixed.
+
+Known issues
+------------
+- --android with emulated x64 code counts the same time twice (guest-RIP view
+  and FEX JIT view).
+- Backend-stall percentages can exceed 100% for cells with very few cycles.
+
+
+Previous release
+================
+
 ValkyrieDbg 1.0.14 - release notes
 ===================================
 
