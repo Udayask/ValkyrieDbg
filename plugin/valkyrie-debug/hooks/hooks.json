@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "mcp__valkyrie__debug_launch|mcp__valkyrie__debug_attach",
+        "matcher": "mcp__valkyrie__debug_launch|mcp__valkyrie__debug_attach|mcp__valkyrie__profile_record",
         "hooks": [
           {
             "type": "command",

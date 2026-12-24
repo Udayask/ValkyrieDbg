@@ -2544,7 +2544,7 @@ def tc187_step_over_call_with_false_condition_bp(wine=False):
 class _StdioMcpClient:
     """Minimal MCP JSON-RPC 2.0 stdio client driving tools/valkyrie_mcp.py as a real subprocess."""
 
-    def __init__(self, issues_dir, log_dir, fastmcp=False):
+    def __init__(self, issues_dir, log_dir, fastmcp=False, profiles_dir=None):
         mcp_script = os.path.join(ROOT, "tools", "valkyrie_mcp.py")
         cmd = [
             sys.executable,
@@ -2554,6 +2554,8 @@ class _StdioMcpClient:
             "--issues-dir", issues_dir,
             "--log-dir", log_dir,
         ]
+        if profiles_dir:
+            cmd.extend(["--profiles-dir", profiles_dir])
         if not fastmcp:
             cmd.append("--stdlib-stdio")
         self.proc = subprocess.Popen(
@@ -3194,132 +3196,138 @@ def tc197_prof_live_wine():
     _tc196_run_valkprof_live(wine=True)
 
 
+def _build_synthetic_android_perf_fixture(tmp_dir):
+    """Build synthetic ELF64 vulkan.adreno.so + /proc/kallsyms + PERFILE2 perf.data with ARMv8 PMU groups & off-CPU."""
+    import struct
+
+    so_dir = os.path.join(tmp_dir, "so")
+    os.makedirs(so_dir, exist_ok=True)
+
+    # 1. Independently build a minimal ELF64 .so (vulkan.adreno.so) with vkQueueSubmit @ 0x1200 & vkWaitForFences @ 0x2200
+    dynstr = b"\x00vkQueueSubmit\x00vkWaitForFences\x00"
+    off_q = 1
+    off_w = 1 + len("vkQueueSubmit") + 1
+    dynsym = (b"\x00" * 24 +
+              struct.pack("<IBBHQQ", off_q, 0x12, 0, 1, 0x1200, 0x200) +
+              struct.pack("<IBBHQQ", off_w, 0x12, 0, 1, 0x2200, 0x100))
+    ehdr_and_phdr = bytearray(64 + 56)
+    ehdr_and_phdr[0:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQ", ehdr_and_phdr, 16, 3, 183, 1, 0, 64, 0)
+    struct.pack_into("<HHHHHH", ehdr_and_phdr, 52, 64, 56, 1, 64, 3, 0)
+    struct.pack_into("<IIQQQQQQ", ehdr_and_phdr, 64, 1, 5, 0x1000, 0x1000, 0x1000, 0x10000, 0x10000, 0x1000)
+    elf = bytearray(ehdr_and_phdr)
+    dynsym_off = len(elf)
+    elf += dynsym
+    dynstr_off = len(elf)
+    elf += dynstr
+    while len(elf) % 8:
+        elf.append(0)
+    shoff = len(elf)
+    struct.pack_into("<Q", elf, 40, shoff)
+    elf += b"\x00" * 64
+    elf += struct.pack("<IIQQQQIIQQ", 0, 11, 0, 0, dynsym_off, len(dynsym), 2, 0, 8, 24)
+    elf += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)
+    with open(os.path.join(so_dir, "vulkan.adreno.so"), "wb") as f:
+        f.write(elf)
+
+    # 2. Write synthetic /proc/kallsyms
+    ks_path = os.path.join(tmp_dir, "kallsyms.txt")
+    with open(ks_path, "w", encoding="utf-8") as f:
+        f.write("ffff800010001000 T __schedule\n")
+        f.write("ffff800010002000 t kgsl_ioctl_wait [msm_kgsl]\n")
+
+    # 3. Independently pack a binary PERFILE2 perf.data with grouped ARMv8 PMU counters + MMAP2 + COMM + off-CPU
+    st_pmu = (1 << 16) | (1 << 0) | (1 << 1) | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 4) | (1 << 5)
+    rf_grp = (1 << 3) | (1 << 2)  # PERF_FORMAT_GROUP | PERF_FORMAT_ID
+    st_off = (1 << 16) | (1 << 0) | (1 << 1) | (1 << 2) | (1 << 7) | (1 << 5)
+    attrs_spec = [
+        (4, 0x11, 1000, st_pmu, rf_grp, b"raw-cpu-cycles\x00", [10]),
+        (4, 0x08, 0, st_pmu, rf_grp, b"raw-inst-retired\x00", [11]),
+        (4, 0x03, 0, st_pmu, rf_grp, b"raw-l1d-cache-refill\x00", [12]),
+        (4, 0x24, 0, st_pmu, rf_grp, b"raw-stall-backend\x00", [13]),
+        (2, 99, 1, st_off, 0, b"sched:sched_switch\x00", [20]),
+    ]
+
+    def pack_attr(ty, cfg, per, st, rf):
+        buf = bytearray(112)
+        struct.pack_into("<IIQQQQ", buf, 0, ty, 112, cfg, per, st, rf)
+        return bytes(buf)
+
+    def rec(rtype, misc, payload):
+        return struct.pack("<IHH", rtype, misc, 8 + len(payload)) + payload
+
+    def cstr8(s):
+        b = s.encode("utf-8") + b"\x00"
+        return b + b"\x00" * ((8 - len(b) % 8) % 8)
+
+    data_sec = bytearray()
+    # MMAP2: vulkan.adreno.so & libarm64ecfex.dll
+    data_sec += rec(10, 2, struct.pack("<IIQQQIIQQII", 700, 700, 0x7F10000000, 0x20000, 0, 0, 0, 0, 0, 5, 0)
+                    + cstr8("/vendor/lib64/hw/vulkan.adreno.so"))
+    data_sec += rec(10, 2, struct.pack("<IIQQQIIQQII", 700, 700, 0x7F20000000, 0x40000, 0, 0, 0, 0, 0, 5, 0)
+                    + cstr8("/data/wine/libarm64ecfex.dll"))
+    data_sec += rec(3, 0, struct.pack("<II", 700, 701) + cstr8("MainRenderThrea"))
+
+    # Sample 1 (big core cpu=7 -> cluster 2, vkQueueSubmit, IPC=2.5, L1D MPKI=4.0, BE Stall=20%)
+    data_sec += rec(9, 2, struct.pack("<QQIIQIIQQQQQQQQQQQQ",
+        10, 0x7F10001204, 700, 701, 1000000, 7, 0, 1000,
+        4, 2000, 10, 5000, 11, 20, 12, 400, 13,
+        1, 0x7F10001204))
+    # Sample 2 (little core cpu=0 -> cluster 0, libarm64ecfex.dll, cumulative +2000 cyc, +1600 inst, +40 l1d, +900 stall)
+    data_sec += rec(9, 2, struct.pack("<QQIIQIIQQQQQQQQQQQQ",
+        10, 0x7F20005000, 700, 701, 2000000, 0, 0, 1000,
+        4, 4000, 10, 6600, 11, 60, 12, 1300, 13,
+        1, 0x7F20005000))
+    # Sample 3 (anonymous FEX JIT address)
+    data_sec += rec(9, 2, struct.pack("<QQIIQIIQQQQQQQQQQQQ",
+        10, 0x000050001234, 700, 701, 3000000, 7, 0, 1000,
+        4, 6000, 10, 9600, 11, 70, 12, 1700, 13,
+        1, 0x000050001234))
+    # Sample 4 (off-CPU sched:sched_switch -> __schedule -> kgsl_ioctl_wait -> vkWaitForFences)
+    data_sec += rec(9, 1, struct.pack("<QQIIQIIQQQQ",
+        20, 0xFFFF800010001008, 700, 701, 4000000, 0, 0,
+        3, 0xFFFF800010001008, 0xFFFF800010002010, 0x7F10002204))
+
+    blob = bytearray(104)
+    blob[0:8] = b"PERFILE2"
+    id_secs = []
+    for *_, ids in attrs_spec:
+        off = len(blob)
+        for eid in ids:
+            blob += struct.pack("<Q", eid)
+        id_secs.append((off, len(ids) * 8))
+    attrs_off = len(blob)
+    for idx, (ty, cfg, per, st, rf, _nm, _ids) in enumerate(attrs_spec):
+        blob += pack_attr(ty, cfg, per, st, rf)
+        blob += struct.pack("<QQ", id_secs[idx][0], id_secs[idx][1])
+    attrs_len = len(blob) - attrs_off
+    data_off = len(blob)
+    blob += data_sec
+    data_len = len(data_sec)
+
+    ev_desc = bytearray(struct.pack("<II", len(attrs_spec), 112))
+    for ty, cfg, per, st, rf, nm, ids in attrs_spec:
+        ev_desc += pack_attr(ty, cfg, per, st, rf)
+        ev_desc += struct.pack("<II", len(ids), len(nm)) + nm
+        for eid in ids:
+            ev_desc += struct.pack("<Q", eid)
+    ev_desc_off = len(blob) + 16
+    blob += struct.pack("<QQ", ev_desc_off, len(ev_desc)) + ev_desc
+    struct.pack_into("<QQQQQQ", blob, 8, 104, 128, attrs_off, attrs_len, data_off, data_len)
+    struct.pack_into("<Q", blob, 72, 1 << 12)  # HEADER_EVENT_DESC
+
+    perf_path = os.path.join(tmp_dir, "android_sample.perf.data")
+    with open(perf_path, "wb") as f:
+        f.write(blob)
+    return perf_path, ks_path, so_dir
+
+
 def tc198_prof_import_perf_android_offline():
     """§8.4 Phase 2: independently packed binary PERFILE2 perf.data + ELF64 .so + /proc/kallsyms ->
     ValkProf.exe import-perf -> validates valkprof-v1 JSON (per-cluster PMU IPC/MPKI, EC buckets, gpu wait)."""
-    import struct
-
     tmp_dir = tempfile.mkdtemp(prefix="ValkProf_perf_")
     try:
-        so_dir = os.path.join(tmp_dir, "so")
-        os.makedirs(so_dir, exist_ok=True)
-
-        # 1. Independently build a minimal ELF64 .so (vulkan.adreno.so) with vkQueueSubmit @ 0x1200 & vkWaitForFences @ 0x2200
-        dynstr = b"\x00vkQueueSubmit\x00vkWaitForFences\x00"
-        off_q = 1
-        off_w = 1 + len("vkQueueSubmit") + 1
-        dynsym = (b"\x00" * 24 +
-                  struct.pack("<IBBHQQ", off_q, 0x12, 0, 1, 0x1200, 0x200) +
-                  struct.pack("<IBBHQQ", off_w, 0x12, 0, 1, 0x2200, 0x100))
-        ehdr_and_phdr = bytearray(64 + 56)
-        ehdr_and_phdr[0:7] = b"\x7fELF\x02\x01\x01"
-        struct.pack_into("<HHIQQQ", ehdr_and_phdr, 16, 3, 183, 1, 0, 64, 0)
-        struct.pack_into("<HHHHHH", ehdr_and_phdr, 52, 64, 56, 1, 64, 3, 0)
-        struct.pack_into("<IIQQQQQQ", ehdr_and_phdr, 64, 1, 5, 0x1000, 0x1000, 0x1000, 0x10000, 0x10000, 0x1000)
-        elf = bytearray(ehdr_and_phdr)
-        dynsym_off = len(elf)
-        elf += dynsym
-        dynstr_off = len(elf)
-        elf += dynstr
-        while len(elf) % 8:
-            elf.append(0)
-        shoff = len(elf)
-        struct.pack_into("<Q", elf, 40, shoff)
-        elf += b"\x00" * 64
-        elf += struct.pack("<IIQQQQIIQQ", 0, 11, 0, 0, dynsym_off, len(dynsym), 2, 0, 8, 24)
-        elf += struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)
-        with open(os.path.join(so_dir, "vulkan.adreno.so"), "wb") as f:
-            f.write(elf)
-
-        # 2. Write synthetic /proc/kallsyms
-        ks_path = os.path.join(tmp_dir, "kallsyms.txt")
-        with open(ks_path, "w", encoding="utf-8") as f:
-            f.write("ffff800010001000 T __schedule\n")
-            f.write("ffff800010002000 t kgsl_ioctl_wait [msm_kgsl]\n")
-
-        # 3. Independently pack a binary PERFILE2 perf.data with grouped ARMv8 PMU counters + MMAP2 + COMM + off-CPU
-        st_pmu = (1 << 16) | (1 << 0) | (1 << 1) | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 4) | (1 << 5)
-        rf_grp = (1 << 3) | (1 << 2)  # PERF_FORMAT_GROUP | PERF_FORMAT_ID
-        st_off = (1 << 16) | (1 << 0) | (1 << 1) | (1 << 2) | (1 << 7) | (1 << 5)
-        attrs_spec = [
-            (4, 0x11, 1000, st_pmu, rf_grp, b"raw-cpu-cycles\x00", [10]),
-            (4, 0x08, 0, st_pmu, rf_grp, b"raw-inst-retired\x00", [11]),
-            (4, 0x03, 0, st_pmu, rf_grp, b"raw-l1d-cache-refill\x00", [12]),
-            (4, 0x24, 0, st_pmu, rf_grp, b"raw-stall-backend\x00", [13]),
-            (2, 99, 1, st_off, 0, b"sched:sched_switch\x00", [20]),
-        ]
-
-        def pack_attr(ty, cfg, per, st, rf):
-            buf = bytearray(112)
-            struct.pack_into("<IIQQQQ", buf, 0, ty, 112, cfg, per, st, rf)
-            return bytes(buf)
-
-        def rec(rtype, misc, payload):
-            return struct.pack("<IHH", rtype, misc, 8 + len(payload)) + payload
-
-        def cstr8(s):
-            b = s.encode("utf-8") + b"\x00"
-            return b + b"\x00" * ((8 - len(b) % 8) % 8)
-
-        data_sec = bytearray()
-        # MMAP2: vulkan.adreno.so & libarm64ecfex.dll
-        data_sec += rec(10, 2, struct.pack("<IIQQQIIQQII", 700, 700, 0x7F10000000, 0x20000, 0, 0, 0, 0, 0, 5, 0)
-                        + cstr8("/vendor/lib64/hw/vulkan.adreno.so"))
-        data_sec += rec(10, 2, struct.pack("<IIQQQIIQQII", 700, 700, 0x7F20000000, 0x40000, 0, 0, 0, 0, 0, 5, 0)
-                        + cstr8("/data/wine/libarm64ecfex.dll"))
-        data_sec += rec(3, 0, struct.pack("<II", 700, 701) + cstr8("MainRenderThrea"))
-
-        # Sample 1 (big core cpu=7 -> cluster 2, vkQueueSubmit, IPC=2.5, L1D MPKI=4.0, BE Stall=20%)
-        data_sec += rec(9, 2, struct.pack("<QQIIQIIQQQQQQQQQQQQ",
-            10, 0x7F10001204, 700, 701, 1000000, 7, 0, 1000,
-            4, 2000, 10, 5000, 11, 20, 12, 400, 13,
-            1, 0x7F10001204))
-        # Sample 2 (little core cpu=0 -> cluster 0, libarm64ecfex.dll, cumulative +2000 cyc, +1600 inst, +40 l1d, +900 stall)
-        data_sec += rec(9, 2, struct.pack("<QQIIQIIQQQQQQQQQQQQ",
-            10, 0x7F20005000, 700, 701, 2000000, 0, 0, 1000,
-            4, 4000, 10, 6600, 11, 60, 12, 1300, 13,
-            1, 0x7F20005000))
-        # Sample 3 (anonymous FEX JIT address)
-        data_sec += rec(9, 2, struct.pack("<QQIIQIIQQQQQQQQQQQQ",
-            10, 0x000050001234, 700, 701, 3000000, 7, 0, 1000,
-            4, 6000, 10, 9600, 11, 70, 12, 1700, 13,
-            1, 0x000050001234))
-        # Sample 4 (off-CPU sched:sched_switch -> __schedule -> kgsl_ioctl_wait -> vkWaitForFences)
-        data_sec += rec(9, 1, struct.pack("<QQIIQIIQQQQ",
-            20, 0xFFFF800010001008, 700, 701, 4000000, 0, 0,
-            3, 0xFFFF800010001008, 0xFFFF800010002010, 0x7F10002204))
-
-        blob = bytearray(104)
-        blob[0:8] = b"PERFILE2"
-        id_secs = []
-        for *_, ids in attrs_spec:
-            off = len(blob)
-            for eid in ids:
-                blob += struct.pack("<Q", eid)
-            id_secs.append((off, len(ids) * 8))
-        attrs_off = len(blob)
-        for idx, (ty, cfg, per, st, rf, _nm, _ids) in enumerate(attrs_spec):
-            blob += pack_attr(ty, cfg, per, st, rf)
-            blob += struct.pack("<QQ", id_secs[idx][0], id_secs[idx][1])
-        attrs_len = len(blob) - attrs_off
-        data_off = len(blob)
-        blob += data_sec
-        data_len = len(data_sec)
-
-        ev_desc = bytearray(struct.pack("<II", len(attrs_spec), 112))
-        for ty, cfg, per, st, rf, nm, ids in attrs_spec:
-            ev_desc += pack_attr(ty, cfg, per, st, rf)
-            ev_desc += struct.pack("<II", len(ids), len(nm)) + nm
-            for eid in ids:
-                ev_desc += struct.pack("<Q", eid)
-        ev_desc_off = len(blob) + 16
-        blob += struct.pack("<QQ", ev_desc_off, len(ev_desc)) + ev_desc
-        struct.pack_into("<QQQQQQ", blob, 8, 104, 128, attrs_off, attrs_len, data_off, data_len)
-        struct.pack_into("<Q", blob, 72, 1 << 12)  # HEADER_EVENT_DESC
-
-        perf_path = os.path.join(tmp_dir, "android_sample.perf.data")
-        with open(perf_path, "wb") as f:
-            f.write(blob)
+        perf_path, ks_path, so_dir = _build_synthetic_android_perf_fixture(tmp_dir)
 
         out_valkprof = os.path.join(tmp_dir, "android.valkprof.json")
         out_sum = os.path.join(tmp_dir, "android_sum.json")
@@ -3355,6 +3363,111 @@ def tc198_prof_import_perf_android_offline():
         assert waits and waits[0]["reason"] == "gpu", waits
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _tc199_mcp_profiler(fastmcp=False):
+    """§8.6 MCP profiler tools: profile_record, profile_inspect, profile_line_heat, profile_import_perf & env errors."""
+    tmp_dir = tempfile.mkdtemp(prefix="valk_mcp_prof_")
+    issues_dir = os.path.join(tmp_dir, "issues")
+    log_dir = os.path.join(tmp_dir, "logs")
+    profiles_dir = os.path.join(tmp_dir, "profiles")
+    client = _StdioMcpClient(issues_dir, log_dir, fastmcp=fastmcp, profiles_dir=profiles_dir)
+    try:
+        tools = client.rpc("tools/list")["tools"]
+        tool_names = {t["name"] for t in tools}
+        for req in ("profile_record", "profile_import_perf", "profile_inspect", "profile_line_heat"):
+            assert req in tool_names, tool_names
+
+        # 1. Unreachable agent -> class='environment', no auto issue bundle
+        env_err = client.call_tool("profile_record", {
+            "program": TEST_HOST_EXE,
+            "auto_start_agent": False,
+            "port": _port(),
+            "duration_ms": 1000,
+        })
+        assert env_err.get("error") and env_err.get("class") == "environment", env_err
+        assert not _auto_issue_bundles(issues_dir), _auto_issue_bundles(issues_dir)
+
+        # 2. Live profile_record on hot workload -> 3:1 ProfHotA:ProfHotB + auto-saved profile under profiles_dir
+        rec = client.call_tool("profile_record", {
+            "program": TEST_HOST_EXE,
+            "args": ["--prof", "hot", "--prof-ms", "1500"],
+            "cwd": DBG_DIR,
+            "symbol_paths": [DBG_DIR],
+            "auto_start_agent": True,
+            "rate_hz": 1000,
+            "top_n": 10,
+        })
+        assert not rec.get("error"), rec
+        assert rec["schema"] == "valkprof-v1", rec
+        assert rec["meta"]["onCpuSamples"] >= 30, rec["meta"]
+        prof_path = rec["profile_path"]
+        assert os.path.isfile(prof_path) and os.path.commonpath([os.path.abspath(prof_path), os.path.abspath(profiles_dir)]) == os.path.abspath(profiles_dir), prof_path
+
+        hot_a = next((h for h in rec["top_hotspots"] if "ProfHotA" in h["function"]), None)
+        hot_b = next((h for h in rec["top_hotspots"] if "ProfHotB" in h["function"]), None)
+        assert hot_a is not None and hot_b is not None, rec["top_hotspots"]
+        ratio_a = hot_a["self_pct"] / max(1e-6, hot_a["self_pct"] + hot_b["self_pct"])
+        assert 0.58 <= ratio_a <= 0.90, (ratio_a, hot_a, hot_b)
+
+        sstat = client.call_tool("session_status")
+        assert sstat.get("last_profile_path") == prof_path, sstat
+
+        # 3. profile_inspect (defaulting to last_profile_path) with function filter
+        insp = client.call_tool("profile_inspect", {"filter": "ProfHotA", "top_n": 5})
+        assert not insp.get("error"), insp
+        assert insp["top_hotspots"] and all("profhota" in (h["function"] + h["module"] + h["file"]).lower() for h in insp["top_hotspots"]), insp["top_hotspots"]
+        assert not any("ProfHotB" in h["function"] for h in insp["top_hotspots"]), insp["top_hotspots"]
+
+        # 4. profile_line_heat (defaulting to last_profile_path) -> PROF_HOT_A_LINE with source excerpt
+        expected_hot_a_line = find_line(FAKE_D3D12_CPP, "PROF_HOT_A_LINE")
+        lh = client.call_tool("profile_line_heat", {
+            "file_filter": "fake_d3d12.cpp",
+            "include_source": True,
+            "context_lines": 2,
+            "top_lines": 15,
+        })
+        assert not lh.get("error"), lh
+        assert any(f.lower().endswith("fake_d3d12.cpp") for f in lh["matched_files"]), lh["matched_files"]
+        near_hits = [r for r in lh["lines"] if abs(r["line"] - expected_hot_a_line) <= 3]
+        assert near_hits, (expected_hot_a_line, lh["lines"])
+        assert near_hits[0].get("excerpt"), near_hits[0]
+
+        # 5. profile_import_perf -> ARM64EC buckets, per-cluster PMU, gpu wait + bucket-filtered inspect
+        perf_path, ks_path, so_dir = _build_synthetic_android_perf_fixture(tmp_dir)
+        imp = client.call_tool("profile_import_perf", {
+            "perf_data_path": perf_path,
+            "kallsyms_path": ks_path,
+            "so_dirs": [so_dir],
+            "cluster_map": "0:0,7:2",
+            "target_name": "SimpleTri12.exe",
+        })
+        assert not imp.get("error"), imp
+        assert imp["meta"]["onCpuSamples"] == 3 and imp["meta"]["offCpuSamples"] == 1, imp["meta"]
+        bucket_ids = {b["id"] for b in imp["ec_breakdown"]}
+        assert {"gpu_driver", "emulator_runtime", "fex_jit"}.issubset(bucket_ids), bucket_ids
+        gpmu = imp.get("global_pmu", {})
+        assert abs(gpmu["cluster_0"]["ipc"] - 0.80) < 0.02 and gpmu["cluster_2"]["ipc"] > 1.5, gpmu
+        assert imp["top_waits"] and imp["top_waits"][0]["reason"] == "gpu", imp["top_waits"]
+
+        gpu_only = client.call_tool("profile_inspect", {"bucket": "gpu_driver"})
+        assert not gpu_only.get("error"), gpu_only
+        assert gpu_only["top_hotspots"] and all(h["bucket"] == "gpu_driver" for h in gpu_only["top_hotspots"]), gpu_only["top_hotspots"]
+        assert any(h["function"] == "vkQueueSubmit" for h in gpu_only["top_hotspots"]), gpu_only["top_hotspots"]
+    finally:
+        client.close()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def tc199_mcp_profiler_both_servers():
+    """Case 199 through the stdlib JSON-RPC server, then FastMCP when installed."""
+    _tc199_mcp_profiler(fastmcp=False)
+    try:
+        import mcp.server.fastmcp  # noqa: F401
+    except Exception:
+        print("    [199] mcp not installed: FastMCP pass skipped (pip install -r tools/requirements-mcp.txt)")
+        return
+    _tc199_mcp_profiler(fastmcp=True)
 
 
 EXTENDED_TESTS = [
@@ -3508,4 +3621,6 @@ EXTENDED_TESTS = [
      tc197_prof_live_wine),
     ("198. [Prof] ValkProf import-perf (PERFILE2 + ELF64 + kallsyms -> PMU clusters, EC buckets & gpu wait)",
      tc198_prof_import_perf_android_offline),
+    ("199. [MCP] [Prof] Agent drives profile_record, profile_inspect, profile_line_heat & profile_import_perf",
+     tc199_mcp_profiler_both_servers),
 ]

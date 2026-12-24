@@ -33,3 +33,10 @@ If ValkyrieDbg itself behaves wrongly (wrong line, bogus variable value, broken 
 2. If cheap, re-run once and record `reproduced="2/2"` or `"1/2"`.
 3. Tell the user in one clear line in your next message (including the `VDI-...` ID) when a `debugger_issue` was recorded (auto-detected or manually reported), and do **not** try to patch ValkyrieDbg inside another project's debugging session.
 4. Do **not** file reports for `environment` issues (agent unreachable, missing `adb forward`, stale PDB mismatch) or `target` crashes.
+
+## 6. Live & Offline Profiling (`ValkyrieProf`)
+Use the profiler MCP tools to measure CPU hotspots, off-CPU waits, ARM64EC/FEX buckets, and hardware PMU metrics without attaching a debugger:
+- **`profile_record(...)`**: launches (`program`/`args`/`cwd`, or a `.valkyrie/profiles.json` `profile`) or attaches (`pid`, `duration_ms`) via `ValkProf.exe record` (Protocol v5 monitor mode). Set `android_pmu=True` for root Android `simpleperf` grouped ARMv8 PMU + off-CPU merging over `adb`. Returns a compact summary (`ec_breakdown`, `global_pmu`, `top_hotspots`, `top_call_edges`, `top_waits`, `threads`) and saves the `.valkprof.json` file (which can also be opened in Visual Studio's native ValkyrieProf viewer).
+- **`profile_inspect(filter=..., bucket=...)`**: queries the last recorded/imported profile (or any explicit `profile_path`) filtered by function/module/file substring or EC bucket (`native_arm64ec`, `ec_thunk`, `fex_jit`, `emulator_runtime`, `x64_pe`, `wine_unix`, `gpu_driver`, `kernel`).
+- **`profile_line_heat(file_filter=..., include_source=True)`**: returns the hottest source lines with source excerpts from allowed roots so you can jump straight to the slow line.
+- **`profile_import_perf(perf_data_path=...)`**: converts an offline Android `simpleperf` / Linux `perf.data` (`PERFILE2`) plus optional `kallsyms_path` and `so_dirs` into a `valkprof-v1` JSON profile and returns its summary.

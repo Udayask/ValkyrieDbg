@@ -88,6 +88,166 @@ def _resolve_adapter_path(explicit: str = "") -> str:
     return cand
 
 
+def _resolve_profiler_path(adapter_path: str = "", explicit: str = "") -> str:
+    if explicit:
+        return os.path.abspath(explicit)
+    if adapter_path:
+        sib = os.path.join(os.path.dirname(os.path.abspath(adapter_path)), "ValkProf.exe")
+        if os.path.isfile(sib):
+            return sib
+    env_root = os.environ.get("VALKYRIEDBG_ROOT", "").strip()
+    if env_root:
+        cand = os.path.join(env_root, "build", "bin", "Release", "ValkProf.exe")
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(_REPO_ROOT, "build", "bin", "Release", "ValkProf.exe")
+
+
+def _resolve_agent_path(adapter_path: str = "") -> str:
+    if adapter_path:
+        sib = os.path.join(os.path.dirname(os.path.abspath(adapter_path)), "ValkAgent.exe")
+        if os.path.isfile(sib):
+            return sib
+    env_root = os.environ.get("VALKYRIEDBG_ROOT", "").strip()
+    if env_root:
+        cand = os.path.join(env_root, "build", "bin", "Release", "ValkAgent.exe")
+        if os.path.isfile(cand):
+            return cand
+    return os.path.join(_REPO_ROOT, "build", "bin", "Release", "ValkAgent.exe")
+
+
+def _classify_profiler_error(msg: str) -> Tuple[str, str]:
+    low = msg.lower()
+    if any(k in low for k in (
+        "connect", "refused", "timed out", "timeout", "unreachable", "hello", "handshake",
+        "protocol", "auto-start", "valkagent", "not found", "cannot find", "no such file",
+        "adb", "simpleperf", "device", "offline", "unauthorized", "permission denied", "root",
+        "createprocess", "openprocess", "pid",
+    )):
+        hint = "Check that ValkAgent.exe is running/reachable (or pass auto_start_agent=True) and target/adb paths exist."
+        if "adb" in low or "simpleperf" in low or "root" in low:
+            hint = "Check adb device connectivity (`adb devices`), root access (`adb root`), and simpleperf on device."
+        elif "protocol" in low:
+            hint = "ValkAgent.exe on target is an older protocol version; redeploy matching Protocol v5 ValkAgent.exe."
+        return "environment", hint
+    return "usage", ""
+
+
+def _summarize_valkprof_doc(
+    doc: Dict[str, Any],
+    profile_path: str,
+    top_n: int = 15,
+    filter_str: str = "",
+    bucket: str = "",
+    include_call_edges: bool = True,
+    include_threads: bool = True,
+    include_waits: bool = True,
+) -> Dict[str, Any]:
+    cap = max(1, min(int(top_n), 50))
+    flt = (filter_str or "").strip().lower()
+    bkt = (bucket or "").strip().lower()
+
+    raw_hotspots = doc.get("hotspots") or []
+    filtered_hs: List[Dict[str, Any]] = []
+    for h in raw_hotspots:
+        if not isinstance(h, dict):
+            continue
+        if bkt:
+            bid = str(h.get("bucketId") or "").lower()
+            bnm = str(h.get("bucket") or "").lower()
+            if bkt != bid and bkt not in bnm:
+                continue
+        if flt:
+            hay = " ".join(str(h.get(k) or "") for k in ("function", "module", "key", "sourceFile")).lower()
+            if flt not in hay:
+                continue
+        item: Dict[str, Any] = {
+            "function": h.get("function", ""),
+            "module": h.get("module", ""),
+            "file": h.get("sourceFile", ""),
+            "line": int(h.get("line") or 0),
+            "bucket": h.get("bucketId", ""),
+            "self_pct": h.get("selfPct", 0.0),
+            "total_pct": h.get("totalPct", 0.0),
+            "self_samples": int(h.get("selfSamples") or 0),
+            "total_samples": int(h.get("totalSamples") or 0),
+        }
+        if h.get("pmu"):
+            item["pmu"] = h["pmu"]
+        filtered_hs.append(item)
+
+    ec_rows = [
+        {
+            "id": b.get("id", ""),
+            "name": b.get("name", ""),
+            "pct": b.get("pct", 0.0),
+            "samples": int(b.get("samples") or 0),
+        }
+        for b in (doc.get("ecBreakdown") or [])
+        if isinstance(b, dict)
+    ]
+
+    res: Dict[str, Any] = {
+        "profile_path": profile_path,
+        "schema": doc.get("schema", ""),
+        "meta": doc.get("meta") or {},
+        "ec_breakdown": ec_rows,
+        "top_hotspots": filtered_hs[:cap],
+        "total_hotspots": len(filtered_hs),
+    }
+    if doc.get("globalPmu"):
+        res["global_pmu"] = doc["globalPmu"]
+
+    if include_call_edges:
+        edges: List[Dict[str, Any]] = []
+        for e in (doc.get("callEdges") or []):
+            if not isinstance(e, dict):
+                continue
+            if flt:
+                hay = f"{e.get('caller', '')} {e.get('callee', '')}".lower()
+                if flt not in hay:
+                    continue
+            edges.append({
+                "caller": e.get("caller", ""),
+                "callee": e.get("callee", ""),
+                "pct": e.get("pct", 0.0),
+                "samples": int(e.get("samples") or 0),
+            })
+        res["top_call_edges"] = edges[:cap]
+
+    if include_waits:
+        waits = [
+            {
+                "reason": w.get("reason", ""),
+                "pct": w.get("pct", 0.0),
+                "samples": int(w.get("samples") or 0),
+            }
+            for w in (doc.get("topWaits") or [])
+            if isinstance(w, dict)
+        ]
+        res["top_waits"] = waits[:cap]
+
+    if include_threads:
+        threads: List[Dict[str, Any]] = []
+        for t in (doc.get("threads") or [])[:32]:
+            if not isinstance(t, dict):
+                continue
+            ti: Dict[str, Any] = {
+                "pid": int(t.get("pid") or 0),
+                "tid": int(t.get("tid") or 0),
+                "name": t.get("name", ""),
+                "on_cpu_samples": int(t.get("onCpuSamples") or 0),
+                "off_cpu_samples": int(t.get("offCpuSamples") or 0),
+                "off_cpu_pct": t.get("offCpuPct", 0.0),
+            }
+            if t.get("waitMsByReason"):
+                ti["wait_ms_by_reason"] = t["waitMsByReason"]
+            threads.append(ti)
+        res["threads"] = threads
+
+    return res
+
+
 def _resolve_text_anchor(file_path: str, text: str, occurrence: int = 1) -> Tuple[Optional[int], Optional[str]]:
     if not os.path.isfile(file_path):
         return None, f"source file not found: {file_path}"
@@ -207,14 +367,19 @@ class ValkyrieMcpSession:
         issues_dir: str = "",
         log_dir: str = "",
         android_triage: bool = False,
+        profiler_path: str = "",
+        profiles_dir: str = "",
     ) -> None:
         self._lock = threading.Lock()
         self.adapter_path = _resolve_adapter_path(adapter_path)
+        self.profiler_path = _resolve_profiler_path(self.adapter_path, profiler_path)
         self.extra_source_roots = [os.path.abspath(r) for r in (source_roots or []) if r]
         self.profiles_path = profiles_path
         self.issues_dir = issues_dir or os.path.join(_default_local_appdata_dir(), "issues")
         self.log_dir = log_dir or os.path.join(_default_local_appdata_dir(), "logs")
+        self.profiles_dir = profiles_dir or os.path.join(_default_local_appdata_dir(), "profiles")
         self.android_triage = android_triage
+        self._last_profile_path: str = ""
 
         self._dap: Optional[DapClient] = None
         self._state: str = "idle"  # idle | starting | stopped | running | exited
@@ -1878,6 +2043,9 @@ class ValkyrieMcpSession:
                 "state": self._state,
                 "adapter_path": self.adapter_path,
                 "adapter_pid": self._adapter_pid,
+                "profiler_path": self.profiler_path,
+                "profiles_dir": self.profiles_dir,
+                "last_profile_path": self._last_profile_path,
                 "agent_info": self._agent_info_line,
                 "log_dir": self.log_dir,
                 "issues_dir": self.issues_dir,
@@ -1983,6 +2151,345 @@ class ValkyrieMcpSession:
                     "path": bdir,
                 })
             return {"issues": items[:100]}
+
+    # ------------------------------------------------------------------
+    # ValkyrieProf MCP tools (§8.6)
+    # ------------------------------------------------------------------
+
+    def _add_session_roots(self, paths: List[str]) -> None:
+        seen = {_norm_path(p) for p in self._session_roots}
+        for p in paths:
+            if not p or not os.path.exists(p):
+                continue
+            ap = os.path.abspath(p)
+            np = _norm_path(ap)
+            if np not in seen:
+                self._session_roots.append(ap)
+                seen.add(np)
+
+    def _make_profile_out_path(self, stem: str, out_path: str = "") -> str:
+        if out_path:
+            ap = os.path.abspath(out_path)
+            parent = os.path.dirname(ap)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            return ap
+        os.makedirs(self.profiles_dir, exist_ok=True)
+        safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (stem or "profile")).strip("._") or "profile"
+        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+        return os.path.join(self.profiles_dir, f"{safe}_{ts}.valkprof.json")
+
+    def _load_valkprof_file(self, profile_path: str = "") -> Tuple[Optional[Dict[str, Any]], str, Optional[Dict[str, Any]]]:
+        with self._lock:
+            target = (profile_path or "").strip() or self._last_profile_path
+        if not target:
+            return None, "", {"class": "usage", "error": "No profile_path specified and no profile recorded in this session yet"}
+        ap = os.path.abspath(target)
+        if not os.path.isfile(ap):
+            return None, ap, {"class": "environment", "error": f"Profile file not found: {ap}"}
+        try:
+            with open(ap, "r", encoding="utf-8") as f:
+                doc = json.load(f)
+        except Exception as ex:
+            return None, ap, {"class": "usage", "error": f"Failed to parse profile JSON {ap}: {ex}"}
+        if not isinstance(doc, dict) or doc.get("schema") != "valkprof-v1":
+            return None, ap, {"class": "usage", "error": f"Not a valkprof-v1 JSON file: {ap}"}
+        return doc, ap, None
+
+    def profile_record(
+        self,
+        program: str = "",
+        args: Optional[List[str]] = None,
+        cwd: str = "",
+        pid: Optional[int] = None,
+        symbol_paths: Optional[List[str]] = None,
+        host: str = "127.0.0.1",
+        port: int = 47110,
+        auto_start_agent: bool = True,
+        rate_hz: int = 1000,
+        duration_ms: int = 0,
+        stack_bytes: int = 4096,
+        arm64ec: bool = False,
+        android_pmu: bool = False,
+        adb_serial: str = "",
+        pmu_events: str = "",
+        no_pmu: bool = False,
+        no_offcpu: bool = False,
+        out_path: str = "",
+        top_n: int = 15,
+        timeout_s: float = 120.0,
+        profile: Optional[str] = None,
+        worktree: str = "",
+    ) -> Dict[str, Any]:
+        if profile:
+            prof = self._load_profile(profile, worktree=worktree)
+            if not program and pid is None:
+                program = prof.get("program", "")
+            if args is None and "args" in prof:
+                args = list(prof["args"])
+            if not cwd:
+                cwd = prof.get("cwd", "")
+            if symbol_paths is None and "symbol_paths" in prof:
+                symbol_paths = list(prof["symbol_paths"])
+            if host == "127.0.0.1" and "host" in prof:
+                host = prof["host"]
+            if port == 47110 and "port" in prof:
+                port = int(prof["port"])
+            if auto_start_agent and "auto_start_agent" in prof:
+                auto_start_agent = bool(prof["auto_start_agent"])
+
+        if not program and (pid is None or int(pid) <= 0):
+            return {"class": "usage", "error": "Provide either 'program' (launch) or 'pid' (attach), or a launch 'profile'"}
+        if not os.path.isfile(self.profiler_path):
+            return {"class": "environment", "error": f"ValkProf.exe not found at {self.profiler_path}"}
+
+        stem = os.path.splitext(os.path.basename(program))[0] if program else f"pid_{int(pid or 0)}"
+        final_out = self._make_profile_out_path(stem, out_path)
+
+        cmd: List[str] = [self.profiler_path, "record"]
+        if auto_start_agent:
+            cmd.append("--auto-start-agent")
+            agent_exe = _resolve_agent_path(self.adapter_path)
+            if os.path.isfile(agent_exe):
+                cmd.extend(["--agent-path", agent_exe])
+            # Avoid colliding with an existing listener on default port 47110 when auto-starting
+            eff_port = 0 if int(port) == 47110 else int(port)
+            cmd.extend(["--port", str(eff_port)])
+        else:
+            cmd.extend(["--host", host, "--port", str(int(port))])
+
+        if program:
+            cmd.extend(["--program", program])
+            if args:
+                cmd.extend(["--args", subprocess.list2cmdline([str(a) for a in args])])
+            if cwd:
+                cmd.extend(["--cwd", cwd])
+        else:
+            cmd.extend(["--pid", str(int(pid or 0))])
+
+        eff_duration = int(duration_ms)
+        if not program and eff_duration <= 0:
+            eff_duration = 5000  # Prevent an unbounded attach capture when duration_ms is omitted
+        if eff_duration > 0:
+            cmd.extend(["--duration", str(eff_duration)])
+
+        cmd.extend(["--rate", str(max(50, min(int(rate_hz), 10000)))])
+        cmd.extend(["--stack-bytes", str(max(512, min(int(stack_bytes), 65536)))])
+
+        sym_list = [str(s) for s in (symbol_paths or []) if s]
+        for sp in sym_list:
+            cmd.extend(["--symbol-path", sp])
+        if arm64ec:
+            cmd.append("--arm64ec")
+        if android_pmu:
+            cmd.append("--android")
+            if adb_serial:
+                cmd.extend(["--adb-serial", adb_serial])
+            if pmu_events:
+                cmd.extend(["--pmu-events", pmu_events])
+            if no_pmu:
+                cmd.append("--no-pmu")
+            if no_offcpu:
+                cmd.append("--no-offcpu")
+
+        cmd.extend(["--out", final_out, "--quiet"])
+
+        run_timeout = max(float(timeout_s), (eff_duration / 1000.0) + 30.0)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=run_timeout)
+        except subprocess.TimeoutExpired:
+            return {
+                "class": "environment",
+                "error": f"ValkProf.exe record timed out after {run_timeout:.1f}s",
+                "hint": "Increase duration_ms/timeout_s or check whether the target process exited cleanly.",
+            }
+        except OSError as ex:
+            return {"class": "environment", "error": f"Failed to execute ValkProf.exe: {ex}"}
+
+        if proc.returncode != 0 or not os.path.isfile(final_out):
+            err_txt = (proc.stderr or proc.stdout or f"ValkProf.exe exited with code {proc.returncode}").strip()
+            cls, hint = _classify_profiler_error(err_txt)
+            res_err: Dict[str, Any] = {"class": cls, "error": err_txt[:800]}
+            if hint:
+                res_err["hint"] = hint
+            return res_err
+
+        doc, ap, load_err = self._load_valkprof_file(final_out)
+        if load_err or doc is None:
+            return load_err or {"error": "Failed to load recorded profile"}
+
+        roots_to_add = list(sym_list)
+        if cwd:
+            roots_to_add.append(cwd)
+        if worktree:
+            roots_to_add.append(worktree)
+        if program and os.path.exists(os.path.dirname(program)):
+            roots_to_add.append(os.path.dirname(program))
+        roots_to_add.append(_REPO_ROOT)
+
+        summary = _summarize_valkprof_doc(doc, ap, top_n=top_n)
+        with self._lock:
+            self._last_profile_path = ap
+            self._add_session_roots(roots_to_add)
+            self._record_tool_call("profile_record", {"program": program, "pid": pid, "out_path": ap}, summary)
+        return summary
+
+    def profile_import_perf(
+        self,
+        perf_data_path: str,
+        kallsyms_path: str = "",
+        so_dirs: Optional[List[str]] = None,
+        symbol_paths: Optional[List[str]] = None,
+        cluster_map: str = "",
+        target_name: str = "",
+        pid: Optional[int] = None,
+        arm64ec: bool = True,
+        out_path: str = "",
+        top_n: int = 15,
+        timeout_s: float = 60.0,
+    ) -> Dict[str, Any]:
+        if not perf_data_path or not os.path.isfile(perf_data_path):
+            return {"class": "environment", "error": f"perf.data file not found: {perf_data_path}"}
+        if not os.path.isfile(self.profiler_path):
+            return {"class": "environment", "error": f"ValkProf.exe not found at {self.profiler_path}"}
+
+        stem = os.path.splitext(os.path.basename(target_name or perf_data_path))[0]
+        final_out = self._make_profile_out_path(stem, out_path)
+
+        cmd: List[str] = [self.profiler_path, "import-perf", "--perf-data", os.path.abspath(perf_data_path)]
+        if kallsyms_path:
+            cmd.extend(["--kallsyms", os.path.abspath(kallsyms_path)])
+        for sd in (so_dirs or []):
+            if sd:
+                cmd.extend(["--so-dir", sd])
+        for sp in (symbol_paths or []):
+            if sp:
+                cmd.extend(["--symbol-path", sp])
+        if cluster_map:
+            cmd.extend(["--cluster-map", cluster_map])
+        if target_name:
+            cmd.extend(["--target", target_name])
+        if pid is not None and int(pid) > 0:
+            cmd.extend(["--pid", str(int(pid))])
+        if arm64ec:
+            cmd.append("--arm64ec")
+        cmd.extend(["--out", final_out, "--quiet"])
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=max(5.0, float(timeout_s)))
+        except subprocess.TimeoutExpired:
+            return {"class": "environment", "error": f"ValkProf.exe import-perf timed out after {timeout_s:.1f}s"}
+        except OSError as ex:
+            return {"class": "environment", "error": f"Failed to execute ValkProf.exe: {ex}"}
+
+        if proc.returncode != 0 or not os.path.isfile(final_out):
+            err_txt = (proc.stderr or proc.stdout or f"ValkProf.exe exited with code {proc.returncode}").strip()
+            cls, hint = _classify_profiler_error(err_txt)
+            res_err: Dict[str, Any] = {"class": cls, "error": err_txt[:800]}
+            if hint:
+                res_err["hint"] = hint
+            return res_err
+
+        doc, ap, load_err = self._load_valkprof_file(final_out)
+        if load_err or doc is None:
+            return load_err or {"error": "Failed to load imported profile"}
+
+        summary = _summarize_valkprof_doc(doc, ap, top_n=top_n)
+        with self._lock:
+            self._last_profile_path = ap
+            self._add_session_roots(list(symbol_paths or []) + list(so_dirs or []) + [_REPO_ROOT])
+            self._record_tool_call("profile_import_perf", {"perf_data_path": perf_data_path, "out_path": ap}, summary)
+        return summary
+
+    def profile_inspect(
+        self,
+        profile_path: str = "",
+        filter: str = "",
+        bucket: str = "",
+        top_n: int = 20,
+        include_call_edges: bool = True,
+        include_threads: bool = True,
+        include_waits: bool = True,
+    ) -> Dict[str, Any]:
+        doc, ap, err = self._load_valkprof_file(profile_path)
+        if err or doc is None:
+            return err or {"error": "Failed to load profile"}
+        summary = _summarize_valkprof_doc(
+            doc,
+            ap,
+            top_n=top_n,
+            filter_str=filter,
+            bucket=bucket,
+            include_call_edges=include_call_edges,
+            include_threads=include_threads,
+            include_waits=include_waits,
+        )
+        with self._lock:
+            self._last_profile_path = ap
+            self._record_tool_call("profile_inspect", {"profile_path": ap, "filter": filter, "bucket": bucket}, summary)
+        return summary
+
+    def profile_line_heat(
+        self,
+        profile_path: str = "",
+        file_filter: str = "",
+        min_pct: float = 0.0,
+        top_lines: int = 25,
+        include_source: bool = True,
+        context_lines: int = 2,
+    ) -> Dict[str, Any]:
+        doc, ap, err = self._load_valkprof_file(profile_path)
+        if err or doc is None:
+            return err or {"error": "Failed to load profile"}
+
+        flt = (file_filter or "").strip().lower()
+        cap = max(1, min(int(top_lines), 100))
+        radius = max(0, min(int(context_lines), 5))
+        min_p = float(min_pct or 0.0)
+
+        matched_files: List[str] = []
+        rows: List[Dict[str, Any]] = []
+        for fentry in (doc.get("lineHeat") or []):
+            if not isinstance(fentry, dict):
+                continue
+            fpath = str(fentry.get("file") or "")
+            if flt and flt not in fpath.lower():
+                continue
+            matched_files.append(fpath)
+            for lentry in (fentry.get("lines") or []):
+                if not isinstance(lentry, dict):
+                    continue
+                spct = float(lentry.get("selfPct") or 0.0)
+                if spct < min_p:
+                    continue
+                rows.append({
+                    "file": fpath,
+                    "line": int(lentry.get("line") or 0),
+                    "self_pct": spct,
+                    "self_samples": int(lentry.get("selfSamples") or 0),
+                })
+
+        rows.sort(key=lambda r: (-r["self_pct"], -r["self_samples"], r["file"], r["line"]))
+        total_matching = len(rows)
+        top_rows = rows[:cap]
+
+        if include_source:
+            with self._lock:
+                for r in top_rows:
+                    excerpt = self._read_source_excerpt(r["file"], r["line"], radius=radius)
+                    if excerpt:
+                        r["excerpt"] = excerpt
+
+        res: Dict[str, Any] = {
+            "profile_path": ap,
+            "matched_files": matched_files[:50],
+            "total_matching_lines": total_matching,
+            "lines": top_rows,
+        }
+        with self._lock:
+            self._last_profile_path = ap
+            self._record_tool_call("profile_line_heat", {"profile_path": ap, "file_filter": file_filter}, res)
+        return res
 
     def cleanup_on_exit(self) -> None:
         # Never block up to 600s behind an in-flight FastMCP worker wait when stdin closes (§7 review). Closing the
@@ -2274,6 +2781,93 @@ def _build_tool_specs(sess: ValkyrieMcpSession) -> List[Tuple[str, str, Callable
                 },
             },
         ),
+        (
+            "profile_record",
+            "Capture a live monitor-mode CPU/wait/PMU profile via ValkProf.exe (Protocol v5, optional Android simpleperf --android) and return a compact summary (EC buckets, per-cluster PMU, top hotspots, call edges, waits, threads) plus the saved .valkprof.json path.",
+            sess.profile_record,
+            {
+                "type": "object",
+                "properties": {
+                    "profile": {"type": ["string", "null"]},
+                    "worktree": {"type": "string"},
+                    "program": {"type": "string"},
+                    "args": {"type": "array", "items": {"type": "string"}},
+                    "cwd": {"type": "string"},
+                    "pid": {"type": ["integer", "null"]},
+                    "symbol_paths": {"type": "array", "items": {"type": "string"}},
+                    "host": {"type": "string"},
+                    "port": {"type": "integer"},
+                    "auto_start_agent": {"type": "boolean"},
+                    "rate_hz": {"type": "integer"},
+                    "duration_ms": {"type": "integer"},
+                    "stack_bytes": {"type": "integer"},
+                    "arm64ec": {"type": "boolean"},
+                    "android_pmu": {"type": "boolean"},
+                    "adb_serial": {"type": "string"},
+                    "pmu_events": {"type": "string"},
+                    "no_pmu": {"type": "boolean"},
+                    "no_offcpu": {"type": "boolean"},
+                    "out_path": {"type": "string"},
+                    "top_n": {"type": "integer"},
+                    "timeout_s": {"type": "number"},
+                },
+            },
+        ),
+        (
+            "profile_import_perf",
+            "Convert an offline Android simpleperf / Linux perf.data (PERFILE2) plus optional kallsyms and .so directories into a valkprof-v1 JSON file and return its compact summary.",
+            sess.profile_import_perf,
+            {
+                "type": "object",
+                "required": ["perf_data_path"],
+                "properties": {
+                    "perf_data_path": {"type": "string"},
+                    "kallsyms_path": {"type": "string"},
+                    "so_dirs": {"type": "array", "items": {"type": "string"}},
+                    "symbol_paths": {"type": "array", "items": {"type": "string"}},
+                    "cluster_map": {"type": "string"},
+                    "target_name": {"type": "string"},
+                    "pid": {"type": ["integer", "null"]},
+                    "arm64ec": {"type": "boolean"},
+                    "out_path": {"type": "string"},
+                    "top_n": {"type": "integer"},
+                    "timeout_s": {"type": "number"},
+                },
+            },
+        ),
+        (
+            "profile_inspect",
+            "Query a recorded valkprof-v1 JSON profile (defaults to the last profile recorded/imported in this session) with optional function/module/file filter and EC bucket filter.",
+            sess.profile_inspect,
+            {
+                "type": "object",
+                "properties": {
+                    "profile_path": {"type": "string"},
+                    "filter": {"type": "string"},
+                    "bucket": {"type": "string"},
+                    "top_n": {"type": "integer"},
+                    "include_call_edges": {"type": "boolean"},
+                    "include_threads": {"type": "boolean"},
+                    "include_waits": {"type": "boolean"},
+                },
+            },
+        ),
+        (
+            "profile_line_heat",
+            "Return the hottest source lines from a valkprof-v1 JSON profile (defaults to the last recorded/imported profile), optionally filtered by filename and enriched with source code excerpts from allowed roots.",
+            sess.profile_line_heat,
+            {
+                "type": "object",
+                "properties": {
+                    "profile_path": {"type": "string"},
+                    "file_filter": {"type": "string"},
+                    "min_pct": {"type": "number"},
+                    "top_lines": {"type": "integer"},
+                    "include_source": {"type": "boolean"},
+                    "context_lines": {"type": "integer"},
+                },
+            },
+        ),
     ]
 
 
@@ -2425,8 +3019,10 @@ def _run_fastmcp(sess: ValkyrieMcpSession) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="ValkyrieDbg MCP Server (stdio)")
     ap.add_argument("--adapter", default="", help="Path to dbg_adapter.exe")
+    ap.add_argument("--profiler", default="", help="Path to ValkProf.exe")
     ap.add_argument("--source-root", action="append", default=[], help="Allowed root for source excerpts")
     ap.add_argument("--profiles", default="", help="Optional user-level launch profiles JSON")
+    ap.add_argument("--profiles-dir", default="", help="Override %%LocalAppData%%\\ValkyrieDbg\\profiles directory")
     ap.add_argument("--issues-dir", default="", help="Override %%LocalAppData%%\\ValkyrieDbg\\issues directory")
     ap.add_argument("--log-dir", default="", help="Override %%LocalAppData%%\\ValkyrieDbg\\logs directory")
     ap.add_argument("--android-triage", action="store_true", help="Capture adb ps snapshot on issue bundles")
@@ -2440,6 +3036,8 @@ def main() -> int:
         issues_dir=args.issues_dir,
         log_dir=args.log_dir,
         android_triage=args.android_triage,
+        profiler_path=args.profiler,
+        profiles_dir=args.profiles_dir,
     )
     atexit.register(sess.cleanup_on_exit)
 
